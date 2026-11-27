@@ -10,6 +10,9 @@ static size_t expectedSize = 0, written = 0;
 static unsigned long opened = 0, started = 0;
 static bool armed = false, active = false, complete = false, failed = false, staged = false;
 static br_sha256_context digest;
+// Hold the last four bytes until all request-level checks have passed.
+static constexpr size_t tailSize = 4;
+static uint8_t imageTail[tailSize];
 static bool hex64(const String &s) {
   if (s.length() != 64) return false;
   for (unsigned i=0;i<64;i++) if (!((s[i]>='0' && s[i]<='9') || (s[i]>='a' && s[i]<='f'))) return false;
@@ -43,7 +46,14 @@ static bool authorize(const String &line, const char *version, bool safe) {
   if (size<1024 || size>2097152UL || size>ESP.getFreeSketchSpace()) return false;
   expectedHash=hash; expectedSize=size; opened=millis(); armed=true; return true;
 }
-static void abortUpload() { if (active) Update.abort(); active=false; complete=false; failed=true; }
+static void abortUpload() {
+  // ESP8266 core 3.1.2 has no abort(). An incomplete end(false) clears
+  // the updater without staging a boot command. Never end a full image here.
+  if (active && Update.isRunning() && !Update.isFinished()) {
+    (void)Update.end(false);
+  }
+  active=false; complete=false; failed=true;
+}
 static String hashHex() {
   uint8_t bytes[32]; br_sha256_out(&digest,bytes); String result; result.reserve(64);
   const char *hex="0123456789abcdef";
@@ -65,6 +75,9 @@ static void registerRoute(Server &server, Safe safe, Auth auth) {
       abortUpload(); server.send(403,"text/plain","Maintenance upload rejected"); return;
     }
     // Exact length and physical digest checked before core RSA signature verification.
+    if (Update.write(imageTail,tailSize)!=tailSize) {
+      abortUpload(); server.send(422,"text/plain","Final image write failed"); return;
+    }
     active=false; complete=false;
     if (!Update.end(false)) { failed=true; server.send(422,"text/plain","Signed image verification failed"); return; }
     staged=true; server.send(200,"text/plain","SIGNED_IMAGE_STAGED_USB_REBOOT_REQUIRED");
@@ -81,7 +94,16 @@ static void registerRoute(Server &server, Safe safe, Auth auth) {
       if (!active || failed) return;
       if (!safe() || millis()-started>180000UL || upload.currentSize>expectedSize-written) { abortUpload(); return; }
       br_sha256_update(&digest,upload.buf,upload.currentSize);
-      if (Update.write(upload.buf,upload.currentSize)!=upload.currentSize) { abortUpload(); return; }
+      const size_t bodyLimit=expectedSize-tailSize;
+      const size_t bodyRemaining=written<bodyLimit ? bodyLimit-written : 0;
+      const size_t bodyCount=upload.currentSize<bodyRemaining ? upload.currentSize : bodyRemaining;
+      if (bodyCount && Update.write(upload.buf,bodyCount)!=bodyCount) { abortUpload(); return; }
+      const size_t tailCount=upload.currentSize-bodyCount;
+      if (tailCount) {
+        const size_t tailOffset=written+bodyCount-bodyLimit;
+        if (tailOffset>=tailSize || tailCount>tailSize-tailOffset) { abortUpload(); return; }
+        memcpy(imageTail+tailOffset,upload.buf+bodyCount,tailCount);
+      }
       written+=upload.currentSize; yield();
     } else if (upload.status==UPLOAD_FILE_END) {
       if (active && !failed && written==expectedSize) complete=true; else abortUpload();

@@ -3882,8 +3882,7 @@ void setup() {
 #endif
   server.on("/", HTTP_GET, handleRoot);
 #if __has_include("esg_peer_secret_local.h")
-  const char *peerHeaders[] = {"X-ESG-Nonce", "X-ESG-Mac"};
-  server.collectHeaders(peerHeaders, 2);
+  server.collectHeaders("X-ESG-Nonce", "X-ESG-Mac");
   server.on("/peer/challenge", HTTP_GET, esgPeerChallenge);
 #endif
   server.on("/trigger", HTTP_GET, handleTrigger);
