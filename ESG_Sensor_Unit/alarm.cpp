@@ -10,7 +10,17 @@
 #include "wifi.h"
 #include <ESP8266WiFi.h>
 #include <ESP8266HTTPClient.h>
+#if __has_include("esg_tls_secret_local.h")
+#include <WiFiClientSecureBearSSL.h>
+struct EsgTlsPeer { const char *ip; const char *publicKey; };
+#if __has_include("esg_peer_tls_secret_local.h")
+#include "esg_peer_tls_secret_local.h"
+#endif
+#endif
 #include <time.h>
+#if __has_include("esg_peer_table_secret_local.h") || __has_include("esg_peer_secret_local.h")
+#include "esg_peer_protocol.h"
+#endif
 
 namespace Alarm {
 
@@ -20,7 +30,12 @@ static unsigned long alarmDurationMs = 0;
 static uint32_t triggerCount = 0;
 static unsigned long lastTriggerMillis = 0;
 
-static bool slotReachable[MAX_BUZZER_UNITS] = {true, true, true, true, true};
+static bool slotReachable[MAX_BUZZER_UNITS] = {false, false, false, false, false};
+static int lastTargets = 0;
+static int lastAcknowledged = 0;
+int deliveryTargets() { return lastTargets; }
+int deliveryAcknowledged() { return lastAcknowledged; }
+bool deliveryComplete() { return lastTargets > 0 && lastAcknowledged == lastTargets; }
 static unsigned long lastHeartbeatMillis = 0;
 
 // Connect/disconnect history per buzzer slot — last 2 sessions, plus
@@ -48,44 +63,106 @@ static void recordConnStateChange(int i, bool nowOk) {
   }
 }
 
-static bool sendRemote(const String &ip, const String &path, unsigned long timeoutMs = 1500) {
-  if (ip.length() == 0) return false;
-  WiFiClient client;
-  HTTPClient http;
-  client.setTimeout(timeoutMs);
-  http.setTimeout(timeoutMs);
-  String url = "http://" + ip + path;
-  bool ok = false;
-  if (http.begin(client, url)) {
-    int code = http.GET(); yield();
-    ok = (code > 0);
-    if (!ok) {
-      Serial.print("[ALARM] Buzzer unreachable: ");
-      Serial.println(ip);
-    }
-    http.end();
-  } else {
-    Serial.println("[ALARM] Failed to start request to remote buzzer.");
-  }
+#if __has_include("esg_peer_table_secret_local.h") || __has_include("esg_peer_secret_local.h")
+static bool sendAuthenticated(const String &ip, const String &path, unsigned long timeoutMs) {
+  using namespace EsgPeer;
+  // Each target has an independent wired-provisioned key.
+  // Never downgrade to legacy if the secure peer is missing or rejects a request.
+  const uint8_t *secret = keyFor(ip);
+  if (!secret || WiFi.status() != WL_CONNECTED) return false;
+  String request = canonical(path);
+  if (!request.length() || request.length() > 768) return false;
+  String clientNonce = nonce();
+  if (!isHex(clientNonce, 32)) return false;
+  String proof = mac(secret, "challenge:" + clientNonce);
+  if (!isHex(proof, 64)) return false;
+#if __has_include("esg_tls_secret_local.h")
+#if __has_include("esg_peer_tls_secret_local.h")
+  const char *publicPem = nullptr;
+  for (const auto &entry : ESG_TLS_PEERS) if (ip == entry.ip) publicPem = entry.publicKey;
+  if (!publicPem) return false;
+  BearSSL::PublicKey peerKey(publicPem);
+  BearSSL::WiFiClientSecure challengeClient;
+  challengeClient.setKnownKey(&peerKey);
+  String root = "https://" + ip;
+#else
+  return false;
+  WiFiClient challengeClient;
+  String root;
+#endif
+#else
+  String root = "http://" + ip;
+  WiFiClient challengeClient;
+#endif
+  HTTPClient challenge;
+  challenge.setTimeout(timeoutMs);
+  if (!challenge.begin(challengeClient, root + "/peer/challenge?client=" + clientNonce + "&proof=" + proof)) return false;
+  int status = challenge.GET();
+  String response;
+  if (status == 200 && challenge.getSize() == 97) response = challenge.getString();
+  challenge.end();
+  challengeClient.stop();
+  if (response.length() != 97 || response[32] != '|') return false;
+  String serverNonce = response.substring(0, 32);
+  if (!isHex(serverNonce, 32) || !equal(response.substring(33), mac(secret, "server:" + clientNonce + ":" + serverNonce), 64)) return false;
+  String commandMac = mac(secret, "request:" + serverNonce + ":" + request);
+  if (!isHex(commandMac, 64)) return false;
+  HTTPClient command;
+  command.setTimeout(timeoutMs);
+  const char *headers[] = {"X-ESG-Ack"};
+  if (!command.begin(challengeClient, root + path)) return false;
+  command.collectHeaders(headers, 1);
+  command.addHeader("X-ESG-Nonce", serverNonce);
+  command.addHeader("X-ESG-Mac", commandMac);
+  int code = command.GET();
+  bool ok = code == 200 && equal(command.header("X-ESG-Ack"), mac(secret, "ack:" + serverNonce + ":" + request + ":200"), 64);
+  command.end();
   return ok;
+}
+#endif
+
+static bool sendRemote(const String &ip, const String &path, unsigned long timeoutMs = 1500) {
+#if __has_include("esg_peer_table_secret_local.h") || __has_include("esg_peer_secret_local.h")
+  return sendAuthenticated(ip, path, timeoutMs);
+#else
+  (void)ip; (void)path; (void)timeoutMs;
+  return false;  // Never silently send an unauthenticated alarm.
+#endif
 }
 
 // Sends the given path+query to every configured, non-empty buzzer slot.
 static void broadcastToBuzzers(const Settings &settings, const String &pathAndQuery) {
+  lastTargets = 0;
+  lastAcknowledged = 0;
   for (int i = 0; i < MAX_BUZZER_UNITS; i++) {
     if (strlen(settings.buzzerIps[i]) > 0) {
-      sendRemote(settings.buzzerIps[i], pathAndQuery);
+      lastTargets++;
+      if (sendRemote(settings.buzzerIps[i], pathAndQuery)) lastAcknowledged++;
+      yield();
     }
   }
+  Serial.printf("[ALARM] Peer acknowledgements: %d/%d (not proof of audible output)\n", lastAcknowledged, lastTargets);
 }
 
 // Extra "&sensorName=X&sensorId=Y" suffix so a buzzer that hasn't received
 // an /announce yet (e.g. right after its own reboot) still knows WHICH
 // sensor triggered it, immediately, without waiting for the next
 // heartbeat/announce cycle.
+static String esgUrlEncode(const String &value) {
+  String out;
+  const char hex[] = "0123456789ABCDEF";
+  out.reserve(value.length() * 3);
+  for (unsigned int i = 0; i < value.length(); ++i) {
+    unsigned char c = (unsigned char)value[i];
+    if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+        (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~') out += (char)c;
+    else { out += '%'; out += hex[c >> 4]; out += hex[c & 15]; }
+  }
+  return out;
+}
 static String identitySuffix(const Settings &settings) {
-  String name = String(settings.deviceName); name.replace(" ", "%20");
-  String id = String(settings.deviceId); id.replace(" ", "%20");
+  String name = esgUrlEncode(String(settings.deviceName));
+  String id = esgUrlEncode(String(settings.deviceId));
   return "&sensorName=" + name + "&sensorId=" + id;
 }
 
@@ -103,6 +180,7 @@ void update() {
 }
 
 void trigger(const Settings &settings) {
+  lastTargets = lastAcknowledged = 0;
   triggerCount++;
   lastTriggerMillis = millis();
   Serial.print("[ALARM] INTRUDER EVENT #");
@@ -124,12 +202,13 @@ void trigger(const Settings &settings) {
   broadcastToBuzzers(settings, "/trigger?duration=" + String(alarmDurationMs) +
                       "&pattern=" + String(settings.shortTermBuzzerPattern) +
                       identitySuffix(settings));
-  Serial.print("[ALARM] Buzzers triggered for ");
+  Serial.print("[ALARM] Trigger requested for ");
   Serial.print(durationSec);
   Serial.println("s.");
 }
 
 void triggerSustained(const Settings &settings) {
+  lastTargets = lastAcknowledged = 0;
   Serial.println("[ALARM] SUSTAINED / STRONG ACTIVITY DETECTED.");
 
   if (!settings.buzzerMasterEnabled) {
@@ -145,12 +224,13 @@ void triggerSustained(const Settings &settings) {
   broadcastToBuzzers(settings, "/pulse?duration=" + String(alarmDurationMs) +
                      "&pattern=" + String(settings.longTermBuzzerPattern) +
                      identitySuffix(settings));
-  Serial.print("[ALARM] Buzzers pulsed for ");
+  Serial.print("[ALARM] Pulse requested for ");
   Serial.print(durationSec);
   Serial.println("s.");
 }
 
 void testBuzzer(const Settings &settings) {
+  lastTargets = lastAcknowledged = 0;
   if (!settings.buzzerMasterEnabled) {
     Serial.println("[ALARM] Buzzer hardware muted — test skipped.");
     return;
@@ -162,7 +242,7 @@ void testBuzzer(const Settings &settings) {
 void emergencyStop(const Settings &settings) {
   active = false;
   broadcastToBuzzers(settings, "/stop");
-  Serial.println("[ALARM] EMERGENCY STOP sent to all buzzers.");
+  Serial.println(deliveryComplete() ? "[ALARM] STOP acknowledged by all configured peers." : "[ALARM] STOP not fully acknowledged; check buzzers immediately.");
 }
 
 bool isActive() {
@@ -178,8 +258,8 @@ unsigned long getLastTriggerMillis() {
 }
 
 static String buildAnnouncePath(const Settings &settings) {
-  String name = String(settings.deviceName); name.replace(" ", "%20");
-  String id = String(settings.deviceId); id.replace(" ", "%20");
+  String name = esgUrlEncode(String(settings.deviceName));
+  String id = esgUrlEncode(String(settings.deviceId));
   String ownIp = WiFiManager::getIPAddress();
   return "/announce?name=" + name + "&id=" + id + "&ip=" + ownIp +
     "&shortPattern=" + String(settings.shortTermBuzzerPattern) +
@@ -241,7 +321,7 @@ void checkHeartbeat(const Settings &settings) {
     // well under a second, instead of round-tripping through a full
     // false-alarm Telegram message pair.
     if (!ok) {
-      for (int retry = 0; retry < 10 && !ok; retry++) {
+      for (int retry = 0; retry < 2 && !ok; retry++) {
         delay(150);
         ok = sendRemote(settings.buzzerIps[i], announcePath, 250);
       }
@@ -294,6 +374,7 @@ void getBuzzerHistory(int index, int n, uint32_t &connectEpoch, uint32_t &discon
 }
 
 void resetAll() {
+  lastTargets = lastAcknowledged = 0;
   active = false;
   alarmStartMillis = 0;
   alarmDurationMs = 0;

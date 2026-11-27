@@ -84,7 +84,9 @@
 
 // Fallback device identity — dashboard-editable, persisted (Danger Zone).
 #define DEFAULT_DEVICE_NAME "Unnamed Device"
-#define DEFAULT_DEVICE_ID   "Unnamed ID"
+// DEFAULT_DEVICE_ID removed — replaced by generateDeviceId() in
+// storage.cpp, which derives a unique 4-letter+4-digit ID per chip
+// instead of every fresh device sharing the same literal string.
 
 // Dashboard login — CHANGE THESE from the dashboard's Danger Zone after
 // first boot. These are only the factory-default fallback values.
@@ -93,11 +95,7 @@
 #define DEFAULT_DASHBOARD_USERNAME "admin"
 #define DEFAULT_DASHBOARD_PASSWORD "admin"
 
-// Master/recovery login — permanent, NOT editable from the dashboard,
-// works even if the user-changeable credentials above are changed or
-// forgotten. Never displayed/removable via any UI control.
-#define MASTER_DASHBOARD_USERNAME "user_esg"
-#define MASTER_DASHBOARD_PASSWORD "pass_esg"
+// Recovery is physical; no universal master login.
 
 // How often the main ESP pings the remote buzzer unit to confirm it's
 // still reachable (heartbeat check) — Telegram alerts on state change.

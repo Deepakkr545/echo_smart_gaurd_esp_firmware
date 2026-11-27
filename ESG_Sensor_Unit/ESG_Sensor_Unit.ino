@@ -113,7 +113,20 @@ void clearBootCycleCounterIfStable() {
   Serial.println("[BOOTCYCLE] Stable for 10s — rapid-restart counter reset to 0.");
 }
 
+// Optional locally provisioned public key. No private key belongs in firmware.
+#if __has_include("esg_ota_public_key.h")
+#include "esg_ota_public_key.h"
+#include <Updater.h>
+#include <WiFiClientSecureBearSSL.h>
+static BearSSL::PublicKey esgOtaKey(ESG_OTA_PUBLIC_KEY);
+static BearSSL::HashSHA256 esgOtaHash;
+static BearSSL::SigningVerifier esgOtaVerifier(&esgOtaKey);
+#endif
+
 void setup() {
+#if __has_include("esg_ota_public_key.h")
+  Update.installSignature(&esgOtaHash, &esgOtaVerifier);
+#endif
   Serial.begin(SERIAL_BAUD_RATE);
   delay(200); // Give the serial monitor time to attach after upload
 
@@ -209,7 +222,11 @@ void setup() {
 
   DashboardServer::begin(&settings, &armed, &armedByNightMode, &lastDistanceCm,
                           &emergencyStopActive, &emergencyStopStartMillis, &muteStartMillis);
+#if __has_include("esg_tls_secret_local.h")
+  String dashboardUrl = "https://" + WiFiManager::getIPAddress();
+#else
   String dashboardUrl = "http://" + WiFiManager::getIPAddress();
+#endif
   Serial.print("[MAIN] Dashboard available at: ");
   Serial.println(dashboardUrl);
   Notify::sendTextMessage("✅ A Sensor device is back online\n\nDashboard: " + dashboardUrl);
@@ -263,6 +280,8 @@ void checkSerialCommands() {
     return;
   }
 
+  if (DashboardServer::maintenanceCommand(line)) return;
+
   if (line == "APMODE") {
     Serial.println("[MAIN] Manual command — switching to Access Point (WiFi setup) mode now.");
     WiFiManager::forceAccessPoint();
@@ -310,11 +329,23 @@ void checkSerialCommands() {
     return;
   }
 
+  // Physical USB provisioning only. Never print the entered secret.
+  if (line.startsWith("SETLOGIN:")) {
+    String value = line.substring(9);
+    int split = value.indexOf(',');
+    String user = split > 0 ? value.substring(0, split) : String();
+    String pass = split > 0 ? value.substring(split + 1) : String();
+    if (user.length() == 0 || user.indexOf(':') >= 0 || pass.length() < 12 ||
+        user.length() >= sizeof(settings.dashboardUsername) || pass.length() >= sizeof(settings.dashboardPassword)) {
+      Serial.println("[AUTH] Invalid login. Use SETLOGIN:user,password (12+ password characters)"); return;
+    }
+    user.toCharArray(settings.dashboardUsername, sizeof(settings.dashboardUsername));
+    pass.toCharArray(settings.dashboardPassword, sizeof(settings.dashboardPassword));
+    Serial.println(Storage::save(settings) ? "[AUTH] Login saved" : "[AUTH] Persistence failed; review before use");
+    return;
+  }
   if (line == "RESETLOGIN") {
-    strncpy(settings.dashboardUsername, DEFAULT_DASHBOARD_USERNAME, sizeof(settings.dashboardUsername)-1);
-    strncpy(settings.dashboardPassword, DEFAULT_DASHBOARD_PASSWORD, sizeof(settings.dashboardPassword)-1);
-    Storage::save(settings);
-    Serial.println("[MAIN] Dashboard login reset to factory default (see config.h DEFAULT_DASHBOARD_USERNAME/PASSWORD).");
+    Serial.println("[AUTH] Factory login reset disabled. Use USB SETLOGIN:user,password to recover access.");
     return;
   }
 

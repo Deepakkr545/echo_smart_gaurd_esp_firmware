@@ -8,6 +8,30 @@
 #include "config.h"
 #include <EEPROM.h>
 
+// Generates a short, genuinely-unique-per-device ID (4 letters + 4
+// digits, e.g. "QXNK4821") from the ESP8266's own hardware chip ID —
+// every physical chip has a different one, so this needs no true RNG
+// and produces the same ID again on every boot (stable, not
+// re-randomized each time), while still being unique across units.
+// Only used to fill in a fresh device's default — never overwrites an
+// ID the user has already customized.
+static String generateDeviceId() {
+  uint32_t seed = ESP.getChipId();
+  String id = "";
+  // 4 letters — different bit-slices of the seed, mixed with distinct
+  // odd multipliers so they don't all just track the same low bits.
+  for (int i = 0; i < 4; i++) {
+    uint32_t v = (seed >> (i * 5)) * (2654435761UL + i * 40503UL);
+    id += (char)('A' + (v % 26));
+  }
+  // 4 digits — same idea, different mixing constants.
+  for (int i = 0; i < 4; i++) {
+    uint32_t v = (seed >> (i * 3 + 2)) * (2246822519UL + i * 3266489917UL);
+    id += (char)('0' + (v % 10));
+  }
+  return id;
+}
+
 #define STORAGE_MAGIC        "SSS1"
 #define STORAGE_VERSION      15
 #define EEPROM_SIZE          880
@@ -301,7 +325,7 @@ static Settings defaults() {
   s.sustainedThresholdSec = DEFAULT_SUSTAINED_THRESHOLD_SEC;
   strncpy(s.buzzerDeviceIp, DEFAULT_BUZZER_DEVICE_IP, sizeof(s.buzzerDeviceIp)-1);
   strncpy(s.deviceName, DEFAULT_DEVICE_NAME, sizeof(s.deviceName)-1);
-  strncpy(s.deviceId, DEFAULT_DEVICE_ID, sizeof(s.deviceId)-1);
+  generateDeviceId().toCharArray(s.deviceId, sizeof(s.deviceId));
   strncpy(s.dashboardUsername, DEFAULT_DASHBOARD_USERNAME, sizeof(s.dashboardUsername)-1);
   strncpy(s.dashboardPassword, DEFAULT_DASHBOARD_PASSWORD, sizeof(s.dashboardPassword)-1);
   s.shortTermBuzzerPattern = 1; // Continuous

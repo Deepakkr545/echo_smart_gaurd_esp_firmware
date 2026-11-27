@@ -12,5 +12,6 @@ namespace DashboardServer {
              bool *emergencyStopActivePtr, unsigned long *emergencyStopStartMillisPtr,
              unsigned long *muteStartMillisPtr);
   void handleClient();
+  bool maintenanceCommand(const String &line);
 }
 #endif

@@ -8,11 +8,23 @@
 #include "display.h"
 #include "stats.h"
 #include <ESP8266WebServer.h>
-#include <ESP8266HTTPUpdateServer.h> // OTA firmware updates via /update — see the app's OTA_FIRMWARE_SETUP.md
 #include <time.h>
 
+#if __has_include("esg_identity_secret_local.h")
+#include "esg_identity_protocol.h"
+#endif
+#if __has_include("esg_tls_secret_local.h")
+#include <ESP8266WebServerSecure.h>
+#include "esg_tls_secret_local.h"
+static BearSSL::X509List esgTlsCert(ESG_TLS_CERT);
+static BearSSL::PrivateKey esgTlsKey(ESG_TLS_KEY);
+static BearSSL::ESP8266WebServerSecure httpServer(443);
+#else
 static ESP8266WebServer httpServer(80);
-static ESP8266HTTPUpdateServer httpUpdater; // Handles the entire /update OTA upload internally
+#endif
+#if __has_include("esg_tls_secret_local.h") && __has_include("esg_ota_public_key.h")
+#include "esg_maintenance_ota.h"
+#endif
 static Settings *gSettings = nullptr;
 static bool *gArmed = nullptr;
 static bool *gArmedByNightMode = nullptr;
@@ -1029,7 +1041,7 @@ function toast(msg,type){
   const box=document.getElementById('toastBox');
   const t=document.createElement('div');
   t.className='toast t-'+type;
-  t.innerHTML='<span class="t-ic"><svg class="i i-sm"><use href="'+toastIcon(type)+'"/></svg></span><span>'+msg+'</span>';
+  t.innerHTML='<span class="t-ic"><svg class="i i-sm"><use href="'+toastIcon(type)+'"/></svg></span><span>'+esgHtml(msg)+'</span>';
   box.appendChild(t);
   setTimeout(function(){
     t.classList.add('leaving');
@@ -1063,7 +1075,7 @@ function renderTimelineInto(el, list, newestId){
     const grp = isSameDay(e.date, today) ? 'Today' : 'Earlier';
     if(grp!==lastGroup){ html+='<div class="act-group-lbl">'+grp+'</div>'; lastGroup=grp; }
     const cls = (e.id===newestId) ? ' act-new' : '';
-    html += '<div class="act-item'+cls+'"><span class="act-mk '+markerClass(e.kind)+'"></span><span class="act-time">'+e.time+'</span><span>'+e.msg+'</span></div>';
+    html += '<div class="act-item'+cls+'"><span class="act-mk '+markerClass(e.kind)+'"></span><span class="act-time">'+esgHtml(e.time)+'</span><span>'+esgHtml(e.msg)+'</span></div>';
   });
   el.innerHTML=html;
 }
@@ -1126,7 +1138,9 @@ function fmtSec(s){
   if(m>0)return m+'m '+sec+'s';
   return sec+'s';
 }
+const esgHtml = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 function row(icon,label,value,cls){
+  label=esgHtml(label); value=esgHtml(value);
   return '<div class="row"><span class="k"><span class="ic">'+icon+'</span>'+label+'</span><span class="v'+(cls?' '+cls:'')+'">'+value+'</span></div>';
 }
 function buzzerConnLabel(d){
@@ -1417,7 +1431,14 @@ async function refreshStats(){
 }
 
 function refresh(){ refreshLive(); refreshStats(); }
-async function post(path,msg,kind,type){ await fetch(path,{method:'POST'}); if(msg){toast(msg,type||'info');logEvent(msg,kind||'settings');} refresh(); }
+async function post(path,msg,kind,type){
+  try {
+    const r=await fetch(path,{method:'POST',redirect:'error'});
+    if(!r.ok){toast('Command rejected (HTTP '+r.status+')','error');return;}
+    if(msg){toast(msg,type||'info');logEvent(msg,kind||'settings');}
+  } catch(e){toast('Command outcome unknown — check device status','warn');}
+  finally{refresh();}
+}
 
 async function testBuzzer(){
   toast('Buzzer sounding for 3 seconds','info'); logEvent('Buzzer test started','settings');
@@ -1537,11 +1558,14 @@ async function saveBuzzerIps(){
   toast('Buzzer units updated','success'); logEvent('Buzzer unit list updated ('+lines.length+' device(s))','settings');
   refresh();
 }
+function esgValidIp(ip){
+  return typeof ip==='string' && /^(0|[1-9][0-9]{0,2})(\.(0|[1-9][0-9]{0,2})){3}$/.test(ip) && ip.split('.').every(x=>Number(x)<=255);
+}
 function getSiblingEntries(){
   const raw=lastStatus.siblingDevices||'';
   return raw.split(';').map(function(s){return s.trim();}).filter(Boolean).map(function(e){
     const p=e.split(','); return {ip:p[0]||'', user:p[1]||'', pass:p[2]||''};
-  });
+  }).filter(e=>esgValidIp(e.ip));
 }
 function saveSiblingEntries(entries){
   const list=entries.map(function(e){return e.ip+','+e.user+','+e.pass;}).join(';');
@@ -1551,7 +1575,7 @@ async function addSibling(){
   const ip=document.getElementById('sibIp').value.trim();
   const user=document.getElementById('sibUser').value;
   const pass=document.getElementById('sibPass').value;
-  if(!ip||!user){toast('Enter IP and username','warn');return;}
+  if(!esgValidIp(ip)||!user){toast('Enter valid IPv4 and username','warn');return;}
   const entries=getSiblingEntries();
   if(entries.some(function(e){return e.ip===ip;})){toast('That IP is already added','warn');return;}
   entries.push({ip:ip,user:user,pass:pass});
@@ -1590,8 +1614,8 @@ async function refreshSiblings(){
         const statusText=(d.alarmActive?'ALARM · ':'')+(d.armed?(d.armedByNightMode?'Armed (Night Mode)':'Armed'):'Disarmed')+' · '+(d.distanceValid?d.distanceCm.toFixed(1)+'cm':'no reading');
         const cls=d.alarmActive?'bad':(d.armed?'good':'warn');
         html += '<div class="sensor-block">'+
-          '<div class="row"><span>Name</span><span class="v">'+(d.deviceName||'Unknown')+'</span></div>'+
-          '<div class="row"><span>ID</span><span class="v">'+(d.deviceId||'')+'</span></div>'+
+          '<div class="row"><span>Name</span><span class="v">'+esgHtml(d.deviceName||'Unknown')+'</span></div>'+
+          '<div class="row"><span>ID</span><span class="v">'+esgHtml(d.deviceId||'')+'</span></div>'+
           '<div class="row"><span>IP</span><span class="v">'+ip+'</span></div>'+
           '<div class="row"><span>Status</span><span class="v '+cls+'">'+statusText+'</span></div>'+
           '</div>';
@@ -1616,7 +1640,7 @@ function fmtDurSec(s){
   return m+'m';
 }
 async function refreshBuzzerDevices(){
-  const ips=lastStatus.buzzerIps||[];
+  const ips=(lastStatus.buzzerIps||[]).filter(esgValidIp);
   if(ips.length===0){
     document.getElementById('buzzerDevicesBox').innerHTML='<div class="row"><span class="k">No buzzers configured</span></div>';
     return;
@@ -1638,7 +1662,7 @@ async function refreshBuzzerDevices(){
       } else { label=ip; statusText='Unreachable'; cls='bad'; }
     }catch(err){ label=ip; statusText='Offline / unreachable'; cls='bad'; }
 
-    html += '<div class="row"><span class="k">'+label+'</span>'+
+    html += '<div class="row"><span class="k">'+esgHtml(label)+'</span>'+
             '<span style="display:flex;align-items:center;gap:8px;">'+
             '<span class="v'+(cls?' '+cls:'')+'">'+statusText+'</span>'+
             '<button class="btn" style="padding:5px 10px;font-size:11px;" onclick="testOneBuzzer(\''+ip+'\')">Test</button>'+
@@ -1743,11 +1767,13 @@ static void recordShutdownTimestamp() {
 }
 
 static bool checkAuth() {
-  // Master/recovery login: permanent, not editable, always works —
-  // separate from the user-changeable credentials so changing those
-  // can never accidentally lock out recovery access.
-  if (httpServer.authenticate(gSettings->dashboardUsername, gSettings->dashboardPassword) ||
-      httpServer.authenticate(MASTER_DASHBOARD_USERNAME, MASTER_DASHBOARD_PASSWORD)) {
+  // Factory and empty credentials are not accepted for operational routes.
+  if (!strlen(gSettings->dashboardUsername) || !strlen(gSettings->dashboardPassword) ||
+      strcmp(gSettings->dashboardPassword, DEFAULT_DASHBOARD_PASSWORD) == 0) {
+    httpServer.send(403, "text/plain", "Physical USB SETLOGIN required"); return false;
+  }
+  // Configured dashboard credentials only; no universal recovery bypass.
+  if (httpServer.authenticate(gSettings->dashboardUsername, gSettings->dashboardPassword)) {
     return true;
   }
   httpServer.requestAuthentication();
@@ -1796,14 +1822,27 @@ static void handleStatusOptions() {
   // with a custom Authorization header (used when another device's
   // dashboard polls THIS device's /status for the "Other Devices" card).
   // No auth check here — preflight requests never carry credentials.
-  httpServer.sendHeader("Access-Control-Allow-Origin", "*");
-  httpServer.sendHeader("Access-Control-Allow-Methods", "GET");
-  httpServer.sendHeader("Access-Control-Allow-Headers", "Authorization, Content-Type");
+
+
+
   httpServer.send(204);
 }
 
+static String esgJsonEscape(const String &value) {
+  String out;
+  out.reserve(value.length() + 8);
+  const char hex[] = "0123456789abcdef";
+  for (unsigned int i = 0; i < value.length(); ++i) {
+    unsigned char c = (unsigned char)value[i];
+    if (c == '"' || c == '\\') { out += '\\'; out += (char)c; }
+    else if (c < 32) { out += "\\u00"; out += hex[c >> 4]; out += hex[c & 15]; }
+    else { out += (char)c; }
+  }
+  return out;
+}
+
 static void handleStatus() {
-  httpServer.sendHeader("Access-Control-Allow-Origin", "*");
+
   if (!checkAuth()) return;
   float distanceCm = (gLastDistanceCm != nullptr) ? *gLastDistanceCm : -1.0f;
   bool distanceValid = (distanceCm > 0);
@@ -1822,8 +1861,19 @@ static void handleStatus() {
   long lastAlert = Notify::getLastAlertMillis()>0 ? (millis()-Notify::getLastAlertMillis())/1000 : -1;
 
   String json = "{";
+  json.reserve(2400);
   json += "\"firmwareName\":\"" + String(FIRMWARE_NAME) + "\",";
   json += "\"firmwareVersion\":\"" + String(FIRMWARE_VERSION) + "\",";
+#if __has_include("esg_peer_table_secret_local.h")
+  json += "\"peerAuthMode\":\"multi-peer-hmac-candidate\",";
+#elif __has_include("esg_peer_secret_local.h")
+  json += "\"peerAuthMode\":\"provisioned-hmac-candidate\",";
+#else
+  json += "\"peerAuthMode\":\"unprovisioned-blocked\",";
+#endif
+  json += "\"freeHeapBytes\":" + String(ESP.getFreeHeap()) + ",";
+  json += "\"uptimeSeconds\":" + String(millis() / 1000UL) + ",";
+  json += "\"testMode\":" + String(Notify::isTestMode() ? "true" : "false") + ",";
   json += "\"armed\":" + String(*gArmed ? "true":"false") + ",";
   json += "\"alarmEnabled\":" + String(gSettings->alarmEnabled ? "true":"false") + ","; // Telegram mute state — despite the field's historical name, this ONLY gates Telegram alerts, not the buzzer
   json += "\"displaySkin\":" + String(gSettings->displaySkin) + ",";
@@ -1831,6 +1881,8 @@ static void handleStatus() {
   json += "\"displaySkinCount\":" + String(DISPLAY_SKIN_COUNT) + ",";
   json += "\"armedByNightMode\":" + String(*gArmedByNightMode ? "true":"false") + ",";
   json += "\"alarmActive\":" + String(Alarm::isActive() ? "true":"false") + ",";
+  json += "\"alarmTargets\":" + String(Alarm::deliveryTargets()) + ",";
+  json += "\"alarmAcknowledged\":" + String(Alarm::deliveryAcknowledged()) + ",";
   json += "\"distanceValid\":" + String(distanceValid ? "true":"false") + ",";
   json += "\"distanceCm\":" + String(distanceCm,4) + ",";
   json += "\"calibrated\":" + String(calibrated ? "true":"false") + ",";
@@ -1840,7 +1892,7 @@ static void handleStatus() {
   json += "\"triggerCount\":" + String(Alarm::getTriggerCount()) + ",";
   json += "\"wifiMode\":\"" + wifiModeStr + "\",";
   json += "\"ipAddress\":\"" + WiFiManager::getIPAddress() + "\",";
-  json += "\"ssid\":\"" + String(gSettings->wifiSSID) + "\",";
+  json += "\"ssid\":\"" + esgJsonEscape(String(gSettings->wifiSSID)) + "\",";
   json += "\"rssi\":" + String(WiFiManager::getRSSI()) + ",";
   json += "\"uptimeSec\":" + String(millis()/1000) + ",";
   json += "\"nightMode\":" + String(gSettings->nightMode ? "true":"false") + ",";
@@ -1872,14 +1924,14 @@ static void handleStatus() {
   json += "\"sustainedThresholdSec\":" + String(gSettings->sustainedThresholdSec) + ",";
   json += "\"shortBuzzerPattern\":" + String(gSettings->shortTermBuzzerPattern) + ",";
   json += "\"longBuzzerPattern\":" + String(gSettings->longTermBuzzerPattern) + ",";
-  json += "\"deviceName\":\"" + String(gSettings->deviceName) + "\",";
-  json += "\"deviceId\":\"" + String(gSettings->deviceId) + "\",";
-  json += "\"currentMode\":\"" + String(gSettings->currentMode) + "\",";
+  json += "\"deviceName\":\"" + esgJsonEscape(String(gSettings->deviceName)) + "\",";
+  json += "\"deviceId\":\"" + esgJsonEscape(String(gSettings->deviceId)) + "\",";
+  json += "\"currentMode\":\"" + esgJsonEscape(String(gSettings->currentMode)) + "\",";
   json += "\"notifyOtherEnabled\":" + String(gSettings->notifyOtherEnabled ? "true" : "false") + ",";
   json += "\"nightStartHour\":" + String(gSettings->nightStartHour) + ",";
   json += "\"nightEndHour\":" + String(gSettings->nightEndHour) + ",";
-  json += "\"telegramChatId2\":\"" + String(gSettings->telegramChatId2) + "\",";
-  json += "\"telegramChatId3\":\"" + String(gSettings->telegramChatId3) + "\",";
+  json += "\"telegramChatId2\":\"" + esgJsonEscape(String(gSettings->telegramChatId2)) + "\",";
+  json += "\"telegramChatId3\":\"" + esgJsonEscape(String(gSettings->telegramChatId3)) + "\",";
   json += "\"exitDelaySec\":" + String(gSettings->exitDelaySec) + ",";
   json += "\"entryDelaySec\":" + String(gSettings->entryDelaySec) + ",";
   json += "\"sensitivityProfile\":" + String(gSettings->sensitivityProfile) + ",";
@@ -1891,7 +1943,7 @@ static void handleStatus() {
     for (int i = 0; i < MAX_BUZZER_UNITS; i++) {
       if (strlen(gSettings->buzzerIps[i]) == 0) continue;
       if (!first) { ipsArr += ","; reachArr += ","; sinceArr += ","; hist1Arr += ","; hist2Arr += ","; }
-      ipsArr += "\"" + String(gSettings->buzzerIps[i]) + "\"";
+      ipsArr += "\"" + esgJsonEscape(String(gSettings->buzzerIps[i])) + "\"";
       reachArr += Alarm::isBuzzerSlotReachable(i) ? "true" : "false";
       sinceArr += String((long)Alarm::getBuzzerConnectedSince(i));
 
@@ -1910,7 +1962,7 @@ static void handleStatus() {
     json += "\"buzzerHistory2\":" + hist2Arr + ",";
   }
 
-  json += "\"siblingDevices\":\"" + String(gSettings->siblingDevices) + "\",";
+  json += "\"siblingDevices\":\"" + esgJsonEscape(String(gSettings->siblingDevices)) + "\",";
   json += "\"buzzerReachable\":" + String(Alarm::isBuzzerReachable() ? "true":"false") + ",";
 
   // --- Diagnostics ---
@@ -1939,11 +1991,43 @@ static void handleStatus() {
 extern unsigned long entryGraceUntilMillis;
 extern unsigned long exitGraceUntilMillis;
 extern bool exitGraceConfirmPending;
-static void handleArm() { if (!checkAuth()) return;
+#if __has_include("esg_identity_secret_local.h")
+static String esgControlNonce;
+static unsigned long esgControlAt = 0;
+static String esgControlAction;
+static String esgControlRequestNonce;
+static bool esgControlSilent = false;
+static bool esgControlAuthorized = false;
+static void esgControlReply(int code, const char *message) {
+  if (!esgControlAuthorized) { httpServer.send(code, "text/plain", message); return; }
+  const String status = String(code);
+  const String proof = EsgIdentity::sign("esg-control-ack-v1:sensor:" + esgControlRequestNonce + ":" + esgControlAction + ":" + (esgControlSilent ? "1" : "0") + ":" + status);
+  if (proof.length() != 64) { httpServer.send(503, "text/plain", "Proof unavailable"); return; }
+  httpServer.sendHeader("Cache-Control", "no-store");
+  httpServer.sendHeader("X-ESG-Control-Ack", proof);
+  httpServer.send(code, "text/plain", message);
+}
+#else
+static void esgControlReply(int code, const char *message) { httpServer.send(code, "text/plain", message); }
+#endif
+static bool esgControlAuth() {
+#if __has_include("esg_identity_secret_local.h")
+  if (esgControlAuthorized) return true;
+#endif
+  return checkAuth();
+}
+static bool esgSilentControl() {
+#if __has_include("esg_identity_secret_local.h")
+  if (esgControlAuthorized) return esgControlSilent;
+#endif
+  return httpServer.hasArg("silent");
+}
+
+static void handleArm() { if (!esgControlAuth()) return;
   bool wasArmed = *gArmed;
-  *gArmed = true; *gArmedByNightMode = false; gSettings->armed = true; Storage::save(*gSettings);
-  httpServer.send(200,"text/plain","OK");
-  bool silent = httpServer.hasArg("silent"); // set by the app during a mode-change, which sends its own single consolidated message instead
+  *gArmed = true; *gArmedByNightMode = false; gSettings->armed = true; if (!Storage::save(*gSettings)) { esgControlReply(503, "Persistence failed; RAM state may have changed"); return; }
+  esgControlReply(200, "OK");
+  bool silent = esgSilentControl(); // set by the app during a mode-change, which sends its own single consolidated message instead
   if (!wasArmed) {
     if (gSettings->exitDelaySec > 0) {
       exitGraceUntilMillis = millis() + (unsigned long)gSettings->exitDelaySec * 1000UL;
@@ -1956,11 +2040,11 @@ static void handleArm() { if (!checkAuth()) return;
     }
   }
 }
-static void handleDisarm() { if (!checkAuth()) return;
+static void handleDisarm() { if (!esgControlAuth()) return;
   bool wasArmed = *gArmed;
-  *gArmed = false; *gArmedByNightMode = false; gSettings->armed = false; Storage::save(*gSettings);
-  httpServer.send(200,"text/plain","OK");
-  bool silent = httpServer.hasArg("silent");
+  *gArmed = false; *gArmedByNightMode = false; gSettings->armed = false; if (!Storage::save(*gSettings)) { esgControlReply(503, "Persistence failed; RAM state may have changed"); return; }
+  esgControlReply(200, "OK");
+  bool silent = esgSilentControl();
   // Cancel any pending exit-delay window or entry-delay grace period —
   // disarming should always immediately stand everything down, not
   // leave a countdown quietly running toward an alarm that no longer
@@ -1981,7 +2065,7 @@ static void handleDisarm() { if (!checkAuth()) return;
 static void handleSetNotifyOther() { if (!checkAuth()) return;
   if (!httpServer.hasArg("value")) { httpServer.send(400,"text/plain","Missing value"); return; }
   gSettings->notifyOtherEnabled = httpServer.arg("value") == "1";
-  Storage::save(*gSettings);
+  if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; RAM state may have changed"); return; }
   httpServer.send(200,"text/plain","OK");
 }
 // Lets the app set a custom Night Mode window (default 22:00-07:00)
@@ -1998,7 +2082,7 @@ static void handleSetNightSchedule() { if (!checkAuth()) return;
   }
   gSettings->nightStartHour = (uint8_t)startHr;
   gSettings->nightEndHour = (uint8_t)endHr;
-  Storage::save(*gSettings);
+  if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; RAM state may have changed"); return; }
   httpServer.send(200,"text/plain","OK");
 }
 static void handleSetMode() { if (!checkAuth()) return;
@@ -2009,7 +2093,7 @@ static void handleSetMode() { if (!checkAuth()) return;
   }
   bool changed = String(gSettings->currentMode) != value;
   value.toCharArray(gSettings->currentMode, sizeof(gSettings->currentMode));
-  Storage::save(*gSettings);
+  if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; RAM state may have changed"); return; }
   httpServer.send(200,"text/plain","OK");
   if (!changed) return; // re-applying the same mode you're already in, nothing new to report
   String label = value == "off" ? "Off" : value == "home" ? "Home" :
@@ -2017,7 +2101,11 @@ static void handleSetMode() { if (!checkAuth()) return;
   String extra = value == "test" ? "\n\nWalk in front of the sensor to verify the full chain. Every alert while this is on is tagged as a test." : "";
   Notify::sendTextMessage("🔁 " + label + " Mode Activated" + extra);
 }
-static void handleTest() { if (!checkAuth()) return; Alarm::testBuzzer(*gSettings); httpServer.send(200,"text/plain","OK"); }
+static void sendAlarmDeliveryResult() {
+  httpServer.send(Alarm::deliveryComplete() ? 200 : 503, "text/plain",
+    "Peer acknowledgements: " + String(Alarm::deliveryAcknowledged()) + "/" + String(Alarm::deliveryTargets()) + "; physical output not verified");
+}
+static void handleTest() { if (!checkAuth()) return; Alarm::testBuzzer(*gSettings); sendAlarmDeliveryResult(); }
 extern unsigned long identifyUntilMillis;
 static void handleIdentify() { if (!checkAuth()) return;
   identifyUntilMillis = millis() + 3000;
@@ -2025,18 +2113,18 @@ static void handleIdentify() { if (!checkAuth()) return;
 }
 static void handlePanic() { if (!checkAuth()) return;
   Alarm::trigger(*gSettings);
-  httpServer.send(200,"text/plain","OK");
-  Notify::sendTextMessage("🆘 PANIC BUTTON PRESSED\n\nManually triggered from the app. Every connected buzzer is sounding now.\n\nTime: " + Notify::currentTimeString(), true, true);
+  sendAlarmDeliveryResult();
+  Notify::sendTextMessage("🆘 PANIC BUTTON PRESSED\n\nManually triggered from the app. Check peer delivery and physical buzzer output.\n\nTime: " + Notify::currentTimeString(), true, true);
 }
-static void handleStop() { if (!checkAuth()) return; Alarm::emergencyStop(*gSettings); httpServer.send(200,"text/plain","OK"); }
-static void handleBuzzerOn() { if (!checkAuth()) return; gSettings->buzzerMasterEnabled = true; Storage::save(*gSettings); httpServer.send(200,"text/plain","OK"); }
-static void handleBuzzerOff() { if (!checkAuth()) return; gSettings->buzzerMasterEnabled = false; Storage::save(*gSettings); httpServer.send(200,"text/plain","OK"); }
+static void handleStop() { if (!checkAuth()) return; Alarm::emergencyStop(*gSettings); sendAlarmDeliveryResult(); }
+static void handleBuzzerOn() { if (!checkAuth()) return; gSettings->buzzerMasterEnabled = true; if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; RAM state may have changed"); return; } httpServer.send(200,"text/plain","OK"); }
+static void handleBuzzerOff() { if (!checkAuth()) return; gSettings->buzzerMasterEnabled = false; if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; RAM state may have changed"); return; } httpServer.send(200,"text/plain","OK"); }
 static void handleOledOn() { if (!checkAuth()) return;
-  gSettings->oledOn = true; Storage::save(*gSettings); Display::setPower(true);
+  gSettings->oledOn = true; if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; RAM state may have changed"); return; } Display::setPower(true);
   httpServer.send(200,"text/plain","OK");
 }
 static void handleOledOff() { if (!checkAuth()) return;
-  gSettings->oledOn = false; Storage::save(*gSettings); Display::setPower(false);
+  gSettings->oledOn = false; if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; RAM state may have changed"); return; } Display::setPower(false);
   httpServer.send(200,"text/plain","OK");
 }
 static void handleRestart() { if (!checkAuth()) return;
@@ -2069,7 +2157,7 @@ static void handleSetTrigger() { if (!checkAuth()) return;
     httpServer.send(400,"text/plain","Out of range"); return;
   }
   gSettings->triggerDistanceCm = val;
-  Storage::save(*gSettings);
+  if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; RAM state may have changed"); return; }
   httpServer.send(200,"text/plain","OK");
 }
 
@@ -2083,7 +2171,7 @@ static void handleSetTrigger() { if (!checkAuth()) return;
 // list, so adding/renaming skins in a future firmware update doesn't
 // require an app update to match.
 static void handleSkins() {
-  httpServer.sendHeader("Access-Control-Allow-Origin", "*");
+
   if (!checkAuth()) return;
   String json = "{\"skins\":[";
   for (int i = 0; i < DISPLAY_SKIN_COUNT; i++) {
@@ -2101,7 +2189,7 @@ static void handleSetSkin() { if (!checkAuth()) return;
     httpServer.send(400,"text/plain","Out of range"); return;
   }
   gSettings->displaySkin = (uint8_t)val;
-  Storage::save(*gSettings);
+  if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; RAM state may have changed"); return; }
   Display::setSkin(gSettings->displaySkin);
   httpServer.send(200,"text/plain","OK");
 }
@@ -2118,7 +2206,7 @@ static void handleSetDeviceInfo() { if (!checkAuth()) return;
   }
   name.toCharArray(gSettings->deviceName, sizeof(gSettings->deviceName));
   id.toCharArray(gSettings->deviceId, sizeof(gSettings->deviceId));
-  Storage::save(*gSettings);
+  if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; RAM state may have changed"); return; }
   httpServer.send(200,"text/plain","OK");
 }
 
@@ -2134,7 +2222,7 @@ static void handleSetAuth() { if (!checkAuth()) return;
   }
   user.toCharArray(gSettings->dashboardUsername, sizeof(gSettings->dashboardUsername));
   pass.toCharArray(gSettings->dashboardPassword, sizeof(gSettings->dashboardPassword));
-  Storage::save(*gSettings);
+  if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; RAM state may have changed"); return; }
   httpServer.send(200,"text/plain","OK");
   Notify::sendTextMessage("🔐 Dashboard Login Updated\n\nUsername: " + user + "\n(Password changed — not shown for security.)");
 }
@@ -2171,7 +2259,7 @@ static void handleSetSiblings() { if (!checkAuth()) return;
     httpServer.send(400,"text/plain","Too long — remove a device or shorten entries"); return;
   }
   list.toCharArray(gSettings->siblingDevices, sizeof(gSettings->siblingDevices));
-  Storage::save(*gSettings);
+  if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; RAM state may have changed"); return; }
   httpServer.send(200,"text/plain","OK");
 }
 
@@ -2203,7 +2291,7 @@ static void handleSetBuzzerIps() { if (!checkAuth()) return;
   // Keep legacy single-IP field in sync (slot 0) for backward compatibility.
   strncpy(gSettings->buzzerDeviceIp, gSettings->buzzerIps[0], sizeof(gSettings->buzzerDeviceIp)-1);
 
-  Storage::save(*gSettings);
+  if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; RAM state may have changed"); return; }
   httpServer.send(200,"text/plain","OK");
 }
 
@@ -2228,7 +2316,7 @@ static void handleRemoveBuzzerIp() { if (!checkAuth()) return;
   }
   strncpy(gSettings->buzzerDeviceIp, gSettings->buzzerIps[0], sizeof(gSettings->buzzerDeviceIp)-1);
 
-  Storage::save(*gSettings);
+  if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; RAM state may have changed"); return; }
   httpServer.send(200,"text/plain","OK");
 }
 
@@ -2253,7 +2341,7 @@ static void handleSetBuzzerTimes() { if (!checkAuth()) return;
   gSettings->sustainedThresholdSec = thresholdSec;
   gSettings->shortTermBuzzerPattern = shortPattern;
   gSettings->longTermBuzzerPattern = longPattern;
-  Storage::save(*gSettings);
+  if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; RAM state may have changed"); return; }
   httpServer.send(200,"text/plain","OK");
 }
 
@@ -2269,7 +2357,7 @@ static void handleSetTelegram() { if (!checkAuth()) return;
   }
   token.toCharArray(gSettings->telegramBotToken, sizeof(gSettings->telegramBotToken));
   chatid.toCharArray(gSettings->telegramChatId, sizeof(gSettings->telegramChatId));
-  Storage::save(*gSettings);
+  if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; RAM state may have changed"); return; }
   httpServer.send(200,"text/plain","OK");
   Notify::sendTextMessage("✅ Telegram Bot Configuration Updated\n\nThis message confirms the new token/chat ID works.");
 }
@@ -2282,7 +2370,7 @@ static void handleRemoveTelegram() { if (!checkAuth()) return;
   gSettings->telegramChatId[0] = '\0';
   gSettings->telegramChatId2[0] = '\0';
   gSettings->telegramChatId3[0] = '\0';
-  Storage::save(*gSettings);
+  if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; RAM state may have changed"); return; }
   httpServer.send(200,"text/plain","OK");
 }
 
@@ -2302,7 +2390,7 @@ static void handleSetDelays() { if (!checkAuth()) return;
   }
   gSettings->exitDelaySec = (uint16_t)exitSec;
   gSettings->entryDelaySec = (uint16_t)entrySec;
-  Storage::save(*gSettings);
+  if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; RAM state may have changed"); return; }
   httpServer.send(200,"text/plain","OK");
 }
 // Sets the sensitivity profile: 0=Pet-Friendly, 1=Normal, 2=High.
@@ -2311,7 +2399,7 @@ static void handleSetSensitivity() { if (!checkAuth()) return;
   int value = httpServer.arg("value").toInt();
   if (value < 0 || value > 2) { httpServer.send(400,"text/plain","Must be 0, 1, or 2"); return; }
   gSettings->sensitivityProfile = (uint8_t)value;
-  Storage::save(*gSettings);
+  if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; RAM state may have changed"); return; }
   httpServer.send(200,"text/plain","OK");
 }
 static void handleSetExtraRecipients() { if (!checkAuth()) return;
@@ -2323,13 +2411,13 @@ static void handleSetExtraRecipients() { if (!checkAuth()) return;
   }
   chatid2.toCharArray(gSettings->telegramChatId2, sizeof(gSettings->telegramChatId2));
   chatid3.toCharArray(gSettings->telegramChatId3, sizeof(gSettings->telegramChatId3));
-  Storage::save(*gSettings);
+  if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; RAM state may have changed"); return; }
   httpServer.send(200,"text/plain","OK");
 }
 
 static void handleNightOn() { if (!checkAuth()) return;
   bool wasOff = !gSettings->nightMode; // edge-detect, Vacation/Home mode may call this repeatedly even when already on
-  gSettings->nightMode = true; Storage::save(*gSettings);
+  gSettings->nightMode = true; if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; RAM state may have changed"); return; }
   httpServer.send(200,"text/plain","OK");
   bool silent = httpServer.hasArg("silent");
   if (wasOff && !silent) {
@@ -2338,7 +2426,7 @@ static void handleNightOn() { if (!checkAuth()) return;
 }
 static void handleNightOff() { if (!checkAuth()) return;
   bool wasOn = gSettings->nightMode;
-  gSettings->nightMode = false; Storage::save(*gSettings);
+  gSettings->nightMode = false; if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; RAM state may have changed"); return; }
   httpServer.send(200,"text/plain","OK");
   bool silent = httpServer.hasArg("silent");
   if (wasOn && !silent) {
@@ -2367,7 +2455,7 @@ static String formatDuration(unsigned long totalSeconds) {
 static void handleMute() { if (!checkAuth()) return;
   gSettings->alarmEnabled = false;
   *gMuteStartMillis = millis();
-  Storage::save(*gSettings);
+  if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; RAM state may have changed"); return; }
   httpServer.send(200,"text/plain","OK");
   Notify::sendTextMessage("🔕 Telegram Alerts Paused\n\nPaused since: " + Notify::currentTimeString() +
                            "\nTelegram notifications are OFF until you resume them manually. The buzzer is unaffected, control it from the buzzer unit's own dashboard.", true);
@@ -2375,7 +2463,7 @@ static void handleMute() { if (!checkAuth()) return;
 static void handleUnmute() { if (!checkAuth()) return;
   unsigned long elapsed = (millis()-*gMuteStartMillis)/1000;
   gSettings->alarmEnabled = true;
-  Storage::save(*gSettings);
+  if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; RAM state may have changed"); return; }
   httpServer.send(200,"text/plain","OK");
   bool silent = httpServer.hasArg("silent");
   if (!silent) {
@@ -2433,7 +2521,7 @@ static void handleSetWifi() {
   }
   ssid.toCharArray(gSettings->wifiSSID, sizeof(gSettings->wifiSSID));
   password.toCharArray(gSettings->wifiPassword, sizeof(gSettings->wifiPassword));
-  Storage::save(*gSettings);
+  if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; RAM state may have changed"); return; }
   recordShutdownTimestamp();
   httpServer.send(200,"text/plain","OK - restarting");
   Notify::sendTextMessage("📶 WiFi Settings Updated\n\nNew SSID: " + ssid + "\nReconnecting now...");
@@ -2454,6 +2542,77 @@ void begin(Settings *settingsPtr, bool *armedPtr, bool *armedByNightModePtr, flo
   gEStopStartMillis = emergencyStopStartMillisPtr;
   gMuteStartMillis = muteStartMillisPtr;
 
+#if __has_include("esg_identity_secret_local.h")
+  httpServer.on("/pair/proof", HTTP_GET, []() {
+    String proof = EsgIdentity::proof("sensor", httpServer.arg("nonce"));
+    if (httpServer.args() != 1 || proof.length() != 64) { httpServer.send(400, "text/plain", "Invalid challenge"); return; }
+    httpServer.sendHeader("Cache-Control", "no-store");
+    httpServer.send(200, "text/plain", proof);
+  });
+#endif
+#if __has_include("esg_identity_secret_local.h")
+  httpServer.on("/pair/alarm", HTTP_GET, []() {
+    String n = httpServer.arg("nonce");
+    if (httpServer.args() != 2 || !EsgIdentity::validNonce(n) || !EsgIdentity::equalMac(httpServer.arg("proof"), EsgIdentity::sign("esg-alarm-query-v1:sensor:" + n))) { httpServer.send(403, "text/plain", "Authentication required"); return; }
+    String active = (Alarm::isActive()) ? "1" : "0";
+    String count = String((uint32_t)(Alarm::getTriggerCount()));
+    String proof = EsgIdentity::alarmProof("sensor", n, active, count);
+    if (proof.length() != 64) { httpServer.send(503, "text/plain", "Proof unavailable"); return; }
+    httpServer.sendHeader("Cache-Control", "no-store");
+    httpServer.send(200, "text/plain", active + "|" + count + "|" + proof);
+  });
+#endif
+#if __has_include("esg_identity_secret_local.h")
+  httpServer.on("/pair/alarm/v2", HTTP_GET, []() {
+    const String n = httpServer.arg("nonce");
+    if (httpServer.args() != 2 || !EsgIdentity::validNonce(n) ||
+        !EsgIdentity::equalMac(httpServer.arg("proof"), EsgIdentity::sign("esg-alarm-query-v2:sensor:" + n))) {
+      httpServer.send(403, "text/plain", "Authentication required"); return;
+    }
+    const String epoch = EsgIdentity::bootEpoch();
+    const String active = (Alarm::isActive()) ? "1" : "0";
+    const String count = String((uint32_t)(Alarm::getTriggerCount()));
+    const String proof = EsgIdentity::sign("esg-alarm-v2:sensor:" + n + ":" + epoch + ":" + active + ":" + count);
+    if (epoch.length() != 32 || proof.length() != 64) { httpServer.send(503, "text/plain", "Proof unavailable"); return; }
+    httpServer.sendHeader("Cache-Control", "no-store");
+    httpServer.send(200, "text/plain", epoch + "|" + active + "|" + count + "|" + proof);
+  });
+#endif
+#if __has_include("esg_identity_secret_local.h")
+  httpServer.on("/pair/control/challenge", HTTP_POST, []() {
+    const String client = httpServer.arg("client");
+    if (httpServer.args() != 2 || !EsgIdentity::validNonce(client) ||
+        !EsgIdentity::equalMac(httpServer.arg("proof"), EsgIdentity::sign("esg-control-challenge-v1:sensor:" + client))) {
+      httpServer.send(403, "text/plain", "Authentication required"); return;
+    }
+    if (esgControlNonce.length() && millis() - esgControlAt < 8000UL) { httpServer.send(409, "text/plain", "Challenge busy"); return; }
+    uint8_t raw[16]; ESP.random(raw, sizeof(raw));
+    const char hex[] = "0123456789abcdef";
+    esgControlNonce = "";
+    if (!esgControlNonce.reserve(32)) { httpServer.send(503, "text/plain", "Nonce unavailable"); return; }
+    for (size_t i=0; i<sizeof(raw); ++i) { esgControlNonce += hex[raw[i]>>4]; esgControlNonce += hex[raw[i]&15]; }
+    esgControlAt = millis();
+    const String proof = EsgIdentity::sign("esg-control-server-v1:sensor:" + client + ":" + esgControlNonce);
+    if (proof.length() != 64) { esgControlNonce = ""; httpServer.send(503, "text/plain", "Proof unavailable"); return; }
+    httpServer.sendHeader("Cache-Control", "no-store");
+    httpServer.send(200, "text/plain", esgControlNonce + "|" + proof);
+  });
+  httpServer.on("/pair/control", HTTP_POST, []() {
+    const String action = httpServer.arg("action");
+    const String silent = httpServer.arg("quiet");
+    const String nonce = httpServer.arg("nonce");
+    if (httpServer.args() != 4 || (action != "arm" && action != "disarm") || (silent != "0" && silent != "1") ||
+        !EsgIdentity::validNonce(nonce) || nonce != esgControlNonce || millis() - esgControlAt >= 8000UL ||
+        !EsgIdentity::equalMac(httpServer.arg("proof"), EsgIdentity::sign("esg-control-request-v1:sensor:" + nonce + ":" + action + ":" + silent))) {
+      httpServer.send(403, "text/plain", "Authentication required"); return;
+    }
+    esgControlNonce = "";
+    esgControlRequestNonce = nonce; esgControlAction = action; esgControlSilent = silent == "1";
+    esgControlAuthorized = true;
+    if (action == "arm") handleArm(); else if (action == "disarm") handleDisarm(); else {}
+    esgControlAuthorized = false; esgControlRequestNonce = ""; esgControlAction = "";
+  });
+#endif
   httpServer.on("/", HTTP_GET, handleRoot);
   httpServer.on("/status", HTTP_GET, handleStatus);
   httpServer.on("/status", HTTP_OPTIONS, handleStatusOptions);
@@ -2497,18 +2656,35 @@ void begin(Settings *settingsPtr, bool *armedPtr, bool *armedByNightModePtr, flo
   httpServer.on("/oled/off", HTTP_POST, handleOledOff);
   httpServer.on("/restart", HTTP_POST, handleRestart);
 
-  // OTA firmware update — registers BOTH GET /update (a plain HTML
-  // upload form, useful for testing straight from a browser) and
-  // POST /update (receives the .bin, flashes it, and auto-restarts).
-  // Uses the same master credentials as the dashboard — whoever can
-  // already log into the dashboard is already trusted with full device
-  // control, so this doesn't introduce a new, separate access tier.
-  httpUpdater.setup(&httpServer, "/update", MASTER_DASHBOARD_USERNAME, MASTER_DASHBOARD_PASSWORD);
+  // Unsigned network OTA blocked; wired service recovery only until signing is provisioned.
+  httpServer.on("/update", HTTP_ANY, []() { httpServer.send(503, "text/plain", "Legacy OTA disabled"); });
+#if __has_include("esg_tls_secret_local.h") && __has_include("esg_ota_public_key.h")
+  EsgMaintenance::registerRoute(httpServer, [](){ return gArmed && !*gArmed && WiFi.status()==WL_CONNECTED && WiFiManager::getMode()!=WiFiManager::MODE_ACCESS_POINT; }, [](){
+    return gSettings && strlen(gSettings->dashboardUsername) && strlen(gSettings->dashboardPassword) &&
+      strcmp(gSettings->dashboardPassword,DEFAULT_DASHBOARD_PASSWORD)!=0 && httpServer.authenticate(gSettings->dashboardUsername,gSettings->dashboardPassword);
+  });
+#endif
 
+#if __has_include("esg_tls_secret_local.h")
+  httpServer.getServer().setRSACert(&esgTlsCert, &esgTlsKey);
+#endif
   httpServer.begin();
   Serial.println("[WEB] Dashboard server started on port 80.");
 }
 
-void handleClient() { httpServer.handleClient(); }
+void handleClient() {
+  httpServer.handleClient();
+#if __has_include("esg_tls_secret_local.h") && __has_include("esg_ota_public_key.h")
+  EsgMaintenance::tick();
+#endif
+}
+bool maintenanceCommand(const String &line) {
+#if __has_include("esg_tls_secret_local.h") && __has_include("esg_ota_public_key.h")
+  bool safe=gArmed && !*gArmed && WiFi.status()==WL_CONNECTED && WiFiManager::getMode()!=WiFiManager::MODE_ACCESS_POINT;
+  if (line.startsWith("OTAARM:")) { Serial.println(EsgMaintenance::authorize(line,FIRMWARE_VERSION,safe)?"OTA_ARMED":"OTA_REJECTED"); return true; }
+  if (line=="OTAREBOOT") { if (safe && EsgMaintenance::staged) ESP.restart(); else Serial.println("OTA_REBOOT_REJECTED"); return true; }
+#endif
+  (void)line; return false;
+}
 
 }

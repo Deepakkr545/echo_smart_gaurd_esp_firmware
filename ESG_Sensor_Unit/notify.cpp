@@ -4,12 +4,14 @@
 #include "wifi.h"
 #include "stats.h"
 #include <WiFiClientSecure.h>
+#include "telegram_trust_anchor.h"
 #include <time.h>
 
 namespace Notify {
 
 static Settings *gSettings = nullptr;
 static bool gTestModeActive = false;
+bool isTestMode() { return gTestModeActive; }
 
 void setTestMode(bool active) {
   gTestModeActive = active;
@@ -110,8 +112,9 @@ void sendTextMessage(const String &text, bool ignorePause, bool isSecurityAlert)
   auto sendToOne = [&](const char *chatId) {
     if (chatId == nullptr || chatId[0] == '\0') return; // empty slot, not configured
 
+    BearSSL::X509List telegramTrust(ESG_TELEGRAM_ROOT_CA);
     WiFiClientSecure client;
-    client.setInsecure();
+    client.setTrustAnchors(&telegramTrust);
     client.setBufferSizes(512, 512); // Default BearSSL buffers (~16KB) can OOM-crash the ESP8266 right after boot when other modules already hold most of the heap. 512B is plenty for Telegram's small JSON responses.
     client.setTimeout(4000);
     bool connected = client.connect("api.telegram.org", 443);
@@ -239,8 +242,9 @@ void checkIncomingCommands() {
   if (now - lastPollMillis < TELEGRAM_POLL_INTERVAL_MS) return;
   lastPollMillis = now;
 
+  BearSSL::X509List telegramTrust(ESG_TELEGRAM_ROOT_CA);
   WiFiClientSecure client;
-  client.setInsecure();
+  client.setTrustAnchors(&telegramTrust);
   client.setBufferSizes(512, 512); // Default BearSSL buffers (~16KB) can OOM-crash the ESP8266 right after boot when other modules already hold most of the heap. 512B is plenty for Telegram's small JSON responses.
   client.setTimeout(3000);
   if (!client.connect("api.telegram.org", 443)) return;
@@ -252,7 +256,10 @@ void checkIncomingCommands() {
   String response;
   unsigned long t0 = millis();
   while ((client.connected() || client.available()) && millis() - t0 < TELEGRAM_POLL_MAX_WAIT_MS) {
-    while (client.available()) response += (char)client.read();
+    while (client.available()) {
+      if (response.length() >= 8192) { client.stop(); return; }
+      response += (char)client.read();
+    }
     yield();
   }
   client.stop();

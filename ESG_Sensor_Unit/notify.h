@@ -24,6 +24,7 @@ namespace Notify {
   // Telegram entirely (muting would defeat the point of a walk-test:
   // confirming the full sensor -> buzzer -> Telegram chain works).
   void setTestMode(bool active);
+  bool isTestMode();
 
   bool isConfigured();
   uint32_t getTotalSent();

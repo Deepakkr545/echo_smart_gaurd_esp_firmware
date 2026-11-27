@@ -23,7 +23,7 @@ static unsigned long lastRetryMillis = 0;
 // seconds; it just wastes power and floods the log.
 #define WIFI_RETRY_INTERVAL_MS 30000UL
 
-static void attemptConnect(const Settings &settings) {
+static void attemptConnect(const Settings &settings, bool waitAtBoot = false) {
   Serial.print("[WIFI] Attempting to connect to saved network: ");
   Serial.println(settings.wifiSSID);
 
@@ -43,7 +43,7 @@ static void attemptConnect(const Settings &settings) {
   WiFi.begin(settings.wifiSSID, settings.wifiPassword);
 
   unsigned long startAttempt = millis();
-  while (WiFi.status() != WL_CONNECTED &&
+  while (waitAtBoot && WiFi.status() != WL_CONNECTED &&
          (millis() - startAttempt) < WIFI_CONNECT_TIMEOUT_MS) {
     delay(300);
     Serial.print(".");
@@ -72,7 +72,7 @@ void begin(const Settings &settings) {
     return;
   }
 
-  attemptConnect(settings);
+  attemptConnect(settings, true);
 }
 
 void retry(const Settings &settings) {
@@ -85,6 +85,10 @@ void retry(const Settings &settings) {
     Serial.println("[WIFI] Connection dropped — will retry.");
   }
 
+  if (WiFi.status() == WL_CONNECTED) {
+    currentMode = MODE_STATION;
+    return;
+  }
   if (currentMode == MODE_STATION) return; // still connected, nothing to do
 
   if (strlen(settings.wifiSSID) == 0) return; // nothing to retry with
@@ -100,13 +104,12 @@ void forceAccessPoint() {
   WiFi.mode(WIFI_AP);
   bool apOk = WiFi.softAP(WIFI_AP_SSID, WIFI_AP_PASSWORD);
 
-  currentMode = MODE_ACCESS_POINT;
+  currentMode = apOk ? MODE_ACCESS_POINT : MODE_CONNECTING;
 
   if (apOk) {
     Serial.print("[WIFI] Access Point started. SSID: ");
     Serial.print(WIFI_AP_SSID);
-    Serial.print("  Password: ");
-    Serial.println(WIFI_AP_PASSWORD);
+    Serial.println();
     Serial.print("[WIFI] Connect to it, then browse to: ");
     Serial.println(WiFi.softAPIP());
   } else {

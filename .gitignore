@@ -1,2 +1,16 @@
 ESG_Sensor_Unit/build   
 ESG_Buzzer_Unit/build   
+# Local provisioning and signing secrets
+**/esg_*_secret_local.h
+**/esg_*_private*.h
+**/*.key
+**/*.pem
+**/*.p12
+**/*.pfx
+
+# Per-target peer key table (private)
+esg_peer_table_secret_local.h
+
+# Never export provisioned TLS private keys
+esg_tls_secret_local.h
+esg_peer_tls_secret_local.h

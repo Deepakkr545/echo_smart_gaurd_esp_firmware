@@ -24,20 +24,56 @@
 
 #include <ESP8266WiFi.h>
 #include <ESP8266WebServer.h>
-#include <ESP8266HTTPUpdateServer.h> // OTA firmware updates via /update — see the app's OTA_FIRMWARE_SETUP.md
 #include <WiFiClientSecure.h> // Telegram integration (added BZ06)
+#include "telegram_trust_anchor.h"
 #include <Wire.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 #include <math.h> // sin/cos/fmod — used by the Radar Sweep, Sonar Pulse, and Analog Gauge skins
 #include <EEPROM.h>
 #include <time.h>
+#if __has_include("esg_peer_secret_local.h")
+#include "esg_peer_protocol.h"
+#endif
+
+// Forward declarations — Arduino's automatic prototype generator
+// hoists function prototypes (like computeConfigChecksum() below,
+// which takes "const BuzzerConfig &") to the very top of the sketch,
+// before any of these structs are actually defined further down. That
+// auto-generated prototype only needs the TYPE NAME to exist at that
+// point (a reference parameter doesn't need the complete type until
+// the function body is compiled), so these forward declarations are
+// enough to satisfy it without moving the real struct definitions.
+struct BuzzerConfig;
+struct BuzzerConfigV4;
+struct BuzzerConfigV5;
+struct BuzzerConfigV6;
+struct BuzzerConfigV7;
+
+// Generates a short, genuinely-unique-per-device ID (4 letters + 4
+// digits, e.g. "QXNK4821") from the ESP8266's own hardware chip ID —
+// mirrors the Sensor Unit's generateDeviceId(), same reasoning: every
+// physical chip has a different chip ID, so this is stable across
+// reboots but unique across units, no true RNG needed.
+static String generateDeviceId() {
+  uint32_t seed = ESP.getChipId();
+  String id = "";
+  for (int i = 0; i < 4; i++) {
+    uint32_t v = (seed >> (i * 5)) * (2654435761UL + i * 40503UL);
+    id += (char)('A' + (v % 26));
+  }
+  for (int i = 0; i < 4; i++) {
+    uint32_t v = (seed >> (i * 3 + 2)) * (2246822519UL + i * 3266489917UL);
+    id += (char)('0' + (v % 10));
+  }
+  return id;
+}
 
 // ---------------------------------------------------------------------
 // Persisted config
 // ---------------------------------------------------------------------
 #define BUZZ_EEPROM_SIZE 700
-#define BUZZ_MAGIC "BZ07"
+#define BUZZ_MAGIC "BZ08"
 #define FIRMWARE_VERSION "1.1.0" // Buzzer Unit firmware version — exposed in /info for the app's OTA update-check
 #define MAX_MANUAL_SENSORS 5
 #define BUZZ_NTP_GMT_OFFSET_SEC 19800 // IST +5:30, same as main sensor ESP
@@ -76,6 +112,12 @@ struct BuzzerConfig {
   char telegramChatId[16];
   bool telegramEnabled;       // master mute for THIS device's Telegram alerts (independent of buzzerPaused)
   char currentMode[16];       // added BZ07 — "off"|"home"|"red_alert"|"test", set by the app's /setmode call. Same single-source-of-truth purpose as the Sensor Unit's currentMode field.
+  // --- Extra Telegram recipients (added BZ08) --- telegramChatId
+  // (above) is always recipient #1; these two are optional additional
+  // phones/chats, empty string = not set. Mirrors the Sensor Unit's
+  // telegramChatId2/3 exactly.
+  char telegramChatId2[16];
+  char telegramChatId3[16];
   uint16_t checksum;
 };
 BuzzerConfig cfg;
@@ -104,6 +146,33 @@ struct BuzzerConfigV6 {
   char telegramBotToken[48];
   char telegramChatId[16];
   bool telegramEnabled;
+  uint16_t checksum;
+};
+
+// BuzzerConfig exactly as it existed at BZ07 (before telegramChatId2/3
+// were added) — identical to V6 plus currentMode.
+struct BuzzerConfigV7 {
+  char magic[4];
+  char name[24];
+  char id[24];
+  char wifiSSID[32];
+  char wifiPassword[64];
+  char dashUsername[20];
+  char dashPassword[24];
+  ManualSensorEntry manualSensors[MAX_MANUAL_SENSORS];
+  bool buzzerPaused;
+  uint32_t sessionStartEpoch;
+  uint32_t lastAliveEpoch;
+  uint32_t historyStart[5];
+  uint32_t historyEnd[5];
+  uint8_t historyCount;
+  uint32_t wifiReconnectLog[5];
+  uint8_t wifiReconnectCount;
+  uint8_t displaySkin;
+  char telegramBotToken[48];
+  char telegramChatId[16];
+  bool telegramEnabled;
+  char currentMode[16];
   uint16_t checksum;
 };
 
@@ -174,23 +243,65 @@ static uint16_t computeConfigChecksumV6(const BuzzerConfigV6 &c) {
   for (size_t i = 0; i < offsetof(BuzzerConfigV6, checksum); i++) sum += b[i];
   return sum;
 }
+static uint16_t computeConfigChecksumV7(const BuzzerConfigV7 &c) {
+  const uint8_t *b = (const uint8_t*)&c;
+  uint16_t sum = 0;
+  for (size_t i = 0; i < offsetof(BuzzerConfigV7, checksum); i++) sum += b[i];
+  return sum;
+}
 static uint16_t computeConfigChecksumV4(const BuzzerConfigV4 &c) {
   const uint8_t *b = (const uint8_t*)&c;
   uint16_t sum = 0;
   for (size_t i = 0; i < offsetof(BuzzerConfigV4, checksum); i++) sum += b[i];
   return sum;
 }
-void saveConfig() {
+bool saveConfig() {
   memcpy(cfg.magic, BUZZ_MAGIC, 4);
   cfg.checksum = computeConfigChecksum(cfg);
   EEPROM.put(0, cfg);
-  EEPROM.commit();
+  bool ok = EEPROM.commit();
+  if (!ok) Serial.println("[CONFIG] EEPROM commit failed");
+  return ok;
 }
 void loadConfig() {
   EEPROM.begin(BUZZ_EEPROM_SIZE);
   EEPROM.get(0, cfg);
   if (memcmp(cfg.magic, BUZZ_MAGIC, 4) == 0 && cfg.checksum == computeConfigChecksum(cfg)) {
-    Serial.println("[CONFIG] Loaded config from EEPROM (BZ07).");
+    Serial.println("[CONFIG] Loaded config from EEPROM (BZ08).");
+    return;
+  }
+
+  // Current-version load failed — check whether this is actually a
+  // BZ07 device (the version right before telegramChatId2/3 were
+  // added) before assuming the EEPROM is genuinely blank/corrupted.
+  BuzzerConfigV7 v7;
+  EEPROM.get(0, v7);
+  if (memcmp(v7.magic, "BZ07", 4) == 0 && v7.checksum == computeConfigChecksumV7(v7)) {
+    Serial.println("[CONFIG] Migrating BZ07 -> BZ08 (all settings preserved, no extra Telegram recipients yet).");
+    memset(&cfg, 0, sizeof(cfg));
+    memcpy(cfg.name, v7.name, sizeof(cfg.name));
+    memcpy(cfg.id, v7.id, sizeof(cfg.id));
+    memcpy(cfg.wifiSSID, v7.wifiSSID, sizeof(cfg.wifiSSID));
+    memcpy(cfg.wifiPassword, v7.wifiPassword, sizeof(cfg.wifiPassword));
+    memcpy(cfg.dashUsername, v7.dashUsername, sizeof(cfg.dashUsername));
+    memcpy(cfg.dashPassword, v7.dashPassword, sizeof(cfg.dashPassword));
+    memcpy(cfg.manualSensors, v7.manualSensors, sizeof(cfg.manualSensors));
+    cfg.buzzerPaused = v7.buzzerPaused;
+    cfg.sessionStartEpoch = v7.sessionStartEpoch;
+    cfg.lastAliveEpoch = v7.lastAliveEpoch;
+    memcpy(cfg.historyStart, v7.historyStart, sizeof(cfg.historyStart));
+    memcpy(cfg.historyEnd, v7.historyEnd, sizeof(cfg.historyEnd));
+    cfg.historyCount = v7.historyCount;
+    memcpy(cfg.wifiReconnectLog, v7.wifiReconnectLog, sizeof(cfg.wifiReconnectLog));
+    cfg.wifiReconnectCount = v7.wifiReconnectCount;
+    cfg.displaySkin = v7.displaySkin;
+    memcpy(cfg.telegramBotToken, v7.telegramBotToken, sizeof(cfg.telegramBotToken));
+    memcpy(cfg.telegramChatId, v7.telegramChatId, sizeof(cfg.telegramChatId));
+    cfg.telegramEnabled = v7.telegramEnabled;
+    memcpy(cfg.currentMode, v7.currentMode, sizeof(cfg.currentMode));
+    // telegramChatId2/3 intentionally left empty (via the memset
+    // above) — this device never had extra recipients configured.
+    saveConfig();
     return;
   }
 
@@ -291,7 +402,7 @@ void loadConfig() {
   // to factory defaults, same as before.
   memset(&cfg, 0, sizeof(cfg));
   strncpy(cfg.name, "Unnamed Buzzer", sizeof(cfg.name) - 1);
-  strncpy(cfg.id, "Buzzer Unit", sizeof(cfg.id) - 1);
+  generateDeviceId().toCharArray(cfg.id, sizeof(cfg.id));
   cfg.displaySkin = 0;
   cfg.telegramEnabled = true;
   strncpy(cfg.currentMode, "home", sizeof(cfg.currentMode) - 1);
@@ -317,8 +428,18 @@ void loadConfig() {
 #define ALIVE_SAVE_INTERVAL_MS (300000UL)        // 5 minutes
 
 Adafruit_SSD1306 oled(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
+#if __has_include("esg_identity_secret_local.h")
+#include "esg_identity_protocol.h"
+#endif
+#if __has_include("esg_tls_secret_local.h")
+#include <ESP8266WebServerSecure.h>
+#include "esg_tls_secret_local.h"
+static BearSSL::X509List esgTlsCert(ESG_TLS_CERT);
+static BearSSL::PrivateKey esgTlsKey(ESG_TLS_KEY);
+static BearSSL::ESP8266WebServerSecure server(443);
+#else
 ESP8266WebServer server(80);
-ESP8266HTTPUpdateServer httpUpdater; // Handles the entire /update OTA upload internally
+#endif
 bool apMode = false;
 
 bool buzzerEStopActive = false;
@@ -353,6 +474,7 @@ int currentStep = 0;
 unsigned long stepStartMillis = 0;
 bool buzzerPinState = false;
 unsigned long lastBuzzMillis = 0;
+static uint32_t esgAlarmSequence = 0;
 bool buzzWasRealTrigger = false; // true only for handleTrigger()/handlePulse() (real sensor relays) — never for handleTest(), so dashboard test beeps don't spam Telegram
 
 // ---------------------------------------------------------------------
@@ -378,32 +500,43 @@ void sendTelegramMessage(const String &text) {
   if (buzzerTestModeActive) fullText = "🧪 TEST MODE\n\n" + fullText;
   fullText += "\n\n🔊 Device name: " + String(cfg.name) + ", ID: " + String(cfg.id);
 
-  WiFiClientSecure client;
-  client.setInsecure();
-  client.setBufferSizes(512, 512); // keeps BearSSL's heap footprint small — see the matching comment in the Sensor Unit's notify.cpp for why this matters on an ESP8266
-  client.setTimeout(4000);
-  bool connected = client.connect("api.telegram.org", 443);
-  if (!connected) {
+  // Sends fullText to one chat ID — each recipient needs its own fresh
+  // TLS connection (same reasoning as the Sensor Unit's notify.cpp).
+  auto sendToOne = [&](const char *chatId) {
+    if (chatId == nullptr || chatId[0] == '\0') return;
+
+    BearSSL::X509List telegramTrust(ESG_TELEGRAM_ROOT_CA);
+    WiFiClientSecure client;
+    client.setTrustAnchors(&telegramTrust);
+    client.setBufferSizes(512, 512); // keeps BearSSL's heap footprint small — see the matching comment in the Sensor Unit's notify.cpp for why this matters on an ESP8266
+    client.setTimeout(4000);
+    bool connected = client.connect("api.telegram.org", 443);
+    if (!connected) {
+      client.stop();
+      delay(600);
+      connected = client.connect("api.telegram.org", 443);
+    }
+    if (!connected) {
+      Serial.println("[TELEGRAM] Connect failed (after retry).");
+      return;
+    }
+    String msg = fullText;
+    msg.replace("\n", "%0A");
+    msg.replace(" ", "%20");
+    String url = "/bot" + String(cfg.telegramBotToken) + "/sendMessage?chat_id=" +
+                 String(chatId) + "&text=" + msg;
+    client.print(String("GET ") + url + " HTTP/1.1\r\nHost: api.telegram.org\r\nConnection: close\r\n\r\n");
+    unsigned long t0 = millis();
+    while (client.connected() && millis() - t0 < 5000) {
+      if (client.available()) client.read();
+      yield();
+    }
     client.stop();
-    delay(600);
-    connected = client.connect("api.telegram.org", 443);
-  }
-  if (!connected) {
-    Serial.println("[TELEGRAM] Connect failed (after retry).");
-    return;
-  }
-  String msg = fullText;
-  msg.replace("\n", "%0A");
-  msg.replace(" ", "%20");
-  String url = "/bot" + String(cfg.telegramBotToken) + "/sendMessage?chat_id=" +
-               String(cfg.telegramChatId) + "&text=" + msg;
-  client.print(String("GET ") + url + " HTTP/1.1\r\nHost: api.telegram.org\r\nConnection: close\r\n\r\n");
-  unsigned long t0 = millis();
-  while (client.connected() && millis() - t0 < 5000) {
-    if (client.available()) client.read();
-    yield();
-  }
-  client.stop();
+  };
+
+  sendToOne(cfg.telegramChatId);
+  sendToOne(cfg.telegramChatId2);
+  sendToOne(cfg.telegramChatId3);
   Serial.println("[TELEGRAM] Message sent.");
 }
 
@@ -2157,9 +2290,11 @@ void checkEstopAutoResume() {
 // Auth (optional — empty username = no login required)
 // ---------------------------------------------------------------------
 bool checkAuth() {
-  if (strlen(cfg.dashUsername) == 0) return true;
+  if (!strlen(cfg.dashUsername) || !strlen(cfg.dashPassword)) {
+    server.send(403, "text/plain", "Configure dashboard login via physical setup first");
+    return false;
+  }
   if (server.authenticate(cfg.dashUsername, cfg.dashPassword)) return true;
-  if (server.authenticate("user_esg", "pass_esg")) return true; // master fallback (permanent, never editable)
   server.requestAuthentication();
   return false;
 }
@@ -2170,7 +2305,7 @@ bool checkAuth() {
 unsigned long getDurationArg(unsigned long defaultMs) {
   if (server.hasArg("duration")) {
     long v = server.arg("duration").toInt();
-    if (v > 0) return (unsigned long)v;
+    if (v > 0 && v <= 300000L) return (unsigned long)v;
   }
   return defaultMs;
 }
@@ -2197,91 +2332,209 @@ void startPattern(int patternId, unsigned long durationMs) {
 void recordTriggerSource() {
   String ip = server.client().remoteIP().toString();
   int idx = findOrCreateSensorSlot(ip);
-  if (server.hasArg("sensorName")) sensors[idx].name = server.arg("sensorName");
-  if (server.hasArg("sensorId")) sensors[idx].id = server.arg("sensorId");
+  if (server.hasArg("sensorName")) sensors[idx].name = server.arg("sensorName").substring(0, 48);
+  if (server.hasArg("sensorId")) sensors[idx].id = server.arg("sensorId").substring(0, 32);
   sensors[idx].lastTriggerMillis = millis();
   lastTriggerSensorIdx = idx;
   logCaller(ip, sensors[idx].name, sensors[idx].id);
 }
 
+#if __has_include("esg_peer_secret_local.h")
+static String esgPendingNonce;
+static unsigned long esgNonceAt = 0;
+static String esgAck;
+
+static void esgPeerChallenge() {
+  using namespace EsgPeer;
+  String client = server.arg("client");
+  if (server.args() != 2 || !isHex(client, 32) ||
+      !equal(server.arg("proof"), mac("challenge:" + client), 64)) {
+    server.send(403, "text/plain", "Peer authentication required"); return;
+  }
+  if (esgPendingNonce.length() && millis() - esgNonceAt <= 8000UL) {
+    server.send(409, "text/plain", "Peer challenge already active"); return;
+  }
+  esgPendingNonce = nonce();
+  esgNonceAt = millis();
+  if (!isHex(esgPendingNonce, 32)) { server.send(503, "text/plain", "Nonce unavailable"); return; }
+  String proof = mac("server:" + client + ":" + esgPendingNonce);
+  if (!isHex(proof, 64)) { esgPendingNonce = ""; server.send(503, "text/plain", "Authentication unavailable"); return; }
+  server.send(200, "text/plain", esgPendingNonce + "|" + proof);
+}
+#endif
+
+static bool esgPeerAllowed(bool permitAdminTest = false) {
+#if __has_include("esg_peer_secret_local.h")
+  using namespace EsgPeer;
+  esgAck = "";
+  String n = server.header("X-ESG-Nonce");
+  String supplied = server.header("X-ESG-Mac");
+  if (permitAdminTest && !n.length() && !supplied.length()) {
+    if (strlen(cfg.dashUsername) && strlen(cfg.dashPassword) && server.authenticate(cfg.dashUsername, cfg.dashPassword)) return true;
+    server.requestAuthentication(); return false;
+  }
+  if (server.args() > 10 || !equal(n, esgPendingNonce, 32) || millis() - esgNonceAt > 8000UL) {
+    server.send(403, "text/plain", "Peer challenge expired or missing"); return false;
+  }
+  String request = field(server.uri());
+  for (int i = 0; i < server.args(); ++i) request += field(server.argName(i)) + field(server.arg(i));
+  if (request.length() > 768 || !equal(supplied, mac("request:" + n + ":" + request), 64)) {
+    server.send(403, "text/plain", "Peer command authentication failed"); return false;
+  }
+  esgPendingNonce = "";  // consume before performing any side effect
+  esgAck = mac("ack:" + n + ":" + request + ":200");
+  if (!isHex(esgAck, 64)) { server.send(503, "text/plain", "Authentication unavailable"); return false; }
+#else
+  // A fresh candidate without peer provisioning must not accept anonymous alarm commands.
+  if (permitAdminTest && strlen(cfg.dashUsername) && strlen(cfg.dashPassword) &&
+      server.authenticate(cfg.dashUsername, cfg.dashPassword)) return true;
+  server.send(503, "text/plain", "Peer provisioning required");
+  return false;
+#endif
+  return true;
+}
+
+static void esgPeerOk() {
+#if __has_include("esg_peer_secret_local.h")
+  if (esgAck.length() == 64) server.sendHeader("X-ESG-Ack", esgAck);
+  esgAck = "";
+#endif
+  server.send(200, "text/plain", "OK");
+}
+
 void handleTrigger() {
-  server.sendHeader("Access-Control-Allow-Origin", "*");
+  if (!esgPeerAllowed()) return;
+  if (cfg.buzzerPaused || buzzerEStopActive) {
+    server.send(409, "text/plain", "Buzzer paused or emergency stop active");
+    return;
+  }
+
   recordTriggerSource();
   unsigned long dur = getDurationArg(5000);
   int pattern = getPatternArg(1);
   startPattern(pattern, dur);
   buzzWasRealTrigger = true;
+  ++esgAlarmSequence;
   Serial.print("[BUZZ] Trigger — pattern "); Serial.print(pattern);
   Serial.print(" for "); Serial.print(dur); Serial.println("ms");
-  server.send(200, "text/plain", "OK");
+  esgPeerOk();
   int idx = lastTriggerSensorIdx;
   String from = (idx >= 0) ? sensors[idx].name + " (" + sensors[idx].id + ")" : "an unnamed sensor";
   sendTelegramMessage("🔊 Buzzer Sounding\n\nTriggered by: " + from);
 }
 
 void handleTest() {
-  server.sendHeader("Access-Control-Allow-Origin", "*");
+  if (!esgPeerAllowed(true)) return;
+  if (cfg.buzzerPaused || buzzerEStopActive) {
+    server.send(409, "text/plain", "Buzzer paused or emergency stop active");
+    return;
+  }
+
   unsigned long dur = getDurationArg(5000);
   int pattern = getPatternArg(1);
   startPattern(pattern, dur);
   buzzWasRealTrigger = false;
   Serial.println("[BUZZ] Test beep");
-  server.send(200, "text/plain", "OK");
+  esgPeerOk();
 }
 
 void handlePulse() {
-  server.sendHeader("Access-Control-Allow-Origin", "*");
+  if (!esgPeerAllowed()) return;
+  if (cfg.buzzerPaused || buzzerEStopActive) {
+    server.send(409, "text/plain", "Buzzer paused or emergency stop active");
+    return;
+  }
+
   recordTriggerSource();
   unsigned long dur = getDurationArg(10000);
   int pattern = getPatternArg(2);
   startPattern(pattern, dur);
   buzzWasRealTrigger = true;
+  ++esgAlarmSequence;
   Serial.print("[BUZZ] Pulse — pattern "); Serial.print(pattern);
   Serial.print(" for "); Serial.print(dur); Serial.println("ms");
-  server.send(200, "text/plain", "OK");
+  esgPeerOk();
   int idx = lastTriggerSensorIdx;
   String from = (idx >= 0) ? sensors[idx].name + " (" + sensors[idx].id + ")" : "an unnamed sensor";
   sendTelegramMessage("🔊 Buzzer Sounding\n\nTriggered by: " + from);
 }
 
 void handleStop() {
-  server.sendHeader("Access-Control-Allow-Origin", "*");
+  if (!esgPeerAllowed()) return;
+
   buzzActive = false;
   digitalWrite(PIN_BUZZER, LOW);
   Serial.println("[BUZZ] Stopped");
-  server.send(200, "text/plain", "OK");
+  esgPeerOk();
 }
 
 void handleAnnounce() {
-  String ip = server.hasArg("ip") ? server.arg("ip") : server.client().remoteIP().toString();
+  if (!esgPeerAllowed()) return;
+  // Never attribute a legacy announcement to a caller-selected address.
+  String ip = server.client().remoteIP().toString();
   int idx = findOrCreateSensorSlot(ip);
-  if (server.hasArg("name")) sensors[idx].name = server.arg("name");
-  if (server.hasArg("id")) sensors[idx].id = server.arg("id");
+  if (server.hasArg("name")) sensors[idx].name = server.arg("name").substring(0, 48);
+  if (server.hasArg("id")) sensors[idx].id = server.arg("id").substring(0, 32);
   if (server.hasArg("shortPattern")) sensors[idx].shortPattern = server.arg("shortPattern").toInt();
   if (server.hasArg("shortSec")) sensors[idx].shortSec = server.arg("shortSec").toInt();
   if (server.hasArg("longPattern")) sensors[idx].longPattern = server.arg("longPattern").toInt();
   if (server.hasArg("longSec")) sensors[idx].longSec = server.arg("longSec").toInt();
   if (server.hasArg("thresholdSec")) sensors[idx].thresholdSec = server.arg("thresholdSec").toInt();
   sensors[idx].lastAnnounceMillis = millis();
-  server.send(200, "text/plain", "OK");
+  esgPeerOk();
 }
 
 // --- Pause / Resume ---
+#if __has_include("esg_identity_secret_local.h")
+static String esgControlNonce;
+static unsigned long esgControlAt = 0;
+static String esgControlAction;
+static String esgControlRequestNonce;
+static bool esgControlSilent = false;
+static bool esgControlAuthorized = false;
+static void esgControlReply(int code, const char *message) {
+  if (!esgControlAuthorized) { server.send(code, "text/plain", message); return; }
+  const String status = String(code);
+  const String proof = EsgIdentity::sign("esg-control-ack-v1:buzzer:" + esgControlRequestNonce + ":" + esgControlAction + ":" + (esgControlSilent ? "1" : "0") + ":" + status);
+  if (proof.length() != 64) { server.send(503, "text/plain", "Proof unavailable"); return; }
+  server.sendHeader("Cache-Control", "no-store");
+  server.sendHeader("X-ESG-Control-Ack", proof);
+  server.send(code, "text/plain", message);
+}
+#else
+static void esgControlReply(int code, const char *message) { server.send(code, "text/plain", message); }
+#endif
+static bool esgControlAuth() {
+#if __has_include("esg_identity_secret_local.h")
+  if (esgControlAuthorized) return true;
+#endif
+  return checkAuth();
+}
+static bool esgSilentControl() {
+#if __has_include("esg_identity_secret_local.h")
+  if (esgControlAuthorized) return esgControlSilent;
+#endif
+  return server.hasArg("silent");
+}
+
 void handlePause() {
-  if (!checkAuth()) return;
+  if (!esgControlAuth()) return;
   cfg.buzzerPaused = true;
-  saveConfig();
-  server.send(200, "text/plain", "OK");
-  if (!server.hasArg("silent")) {
+  buzzActive = false;
+  buzzWasRealTrigger = false;
+  digitalWrite(PIN_BUZZER, LOW);
+  if (!saveConfig()) { esgControlReply(503, "Persistence failed; RAM state may have changed"); return; }
+  esgControlReply(200, "OK");
+  if (!esgSilentControl()) {
     sendTelegramMessage("🔕 Buzzer Paused\n\nThis device will not sound until resumed.");
   }
 }
 void handleResume() {
-  if (!checkAuth()) return;
+  if (!esgControlAuth()) return;
   cfg.buzzerPaused = false;
-  saveConfig();
-  server.send(200, "text/plain", "OK");
-  if (!server.hasArg("silent")) {
+  if (!saveConfig()) { esgControlReply(503, "Persistence failed; RAM state may have changed"); return; }
+  esgControlReply(200, "OK");
+  if (!esgSilentControl()) {
     sendTelegramMessage("🔔 Buzzer Resumed");
   }
 }
@@ -2343,7 +2596,7 @@ void handleAddSensor() {
   ip.toCharArray(cfg.manualSensors[freeSlot].ip, sizeof(cfg.manualSensors[freeSlot].ip));
   user.toCharArray(cfg.manualSensors[freeSlot].username, sizeof(cfg.manualSensors[freeSlot].username));
   pass.toCharArray(cfg.manualSensors[freeSlot].password, sizeof(cfg.manualSensors[freeSlot].password));
-  saveConfig();
+  if (!saveConfig()) { server.send(503, "text/plain", "Persistence failed; RAM state may have changed"); return; }
   server.send(200, "text/plain", "OK");
 }
 
@@ -2356,7 +2609,7 @@ void handleRemoveSensor() {
       memset(&cfg.manualSensors[i], 0, sizeof(ManualSensorEntry));
     }
   }
-  saveConfig();
+  if (!saveConfig()) { server.send(503, "text/plain", "Persistence failed; RAM state may have changed"); return; }
   server.send(200, "text/plain", "OK");
 }
 
@@ -2779,7 +3032,7 @@ let tlLog=[];
 const patNames=['','Continuous','Slow Pulse','Fast Pulse','Double-Beep Burst'];
 const toast = (m) => {
   const t=document.getElementById('toast');
-  t.innerHTML='<div class="toastmsg">'+m+'</div>';
+  t.innerHTML='<div class="toastmsg">'+esgHtml(m)+'</div>';
   setTimeout(()=>t.innerHTML='',2500);
 };
 const logEvent = (msg) => {
@@ -2788,7 +3041,7 @@ const logEvent = (msg) => {
   if(tlLog.length>10)tlLog.pop();
   const el=document.getElementById('timeline');
   el.innerHTML = tlLog.length
-    ? tlLog.map(e=>'<div class="tl-item"><span class="tl-time">'+e.time+'</span><span>'+e.msg+'</span></div>').join('')
+    ? tlLog.map(e=>'<div class="tl-item"><span class="tl-time">'+esgHtml(e.time)+'</span><span>'+esgHtml(e.msg)+'</span></div>').join('')
     : '<div class="tl-empty">Waiting for events...</div>';
 };
 const fmtAgo = (s) => {
@@ -2811,7 +3064,9 @@ const togglePwd = (id,toggleId) => {
   const p=document.getElementById(id); const t=document.getElementById(toggleId);
   if(p.type==='password'){p.type='text';t.innerText='HIDE';}else{p.type='password';t.innerText='SHOW';}
 };
+const esgHtml = value => String(value ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const sensorRow = (name,id,ip,shortP,shortS,longP,longS,thr,lastAgo) => {
+  name=esgHtml(name); id=esgHtml(id); ip=esgHtml(ip);
   return '<div class="sensor-block">'+
     '<div class="row"><span>Name</span><span class="v">'+name+'</span></div>'+
     '<div class="row"><span>ID</span><span class="v">'+id+'</span></div>'+
@@ -2842,7 +3097,7 @@ const refresh = async () => {
 
     const callers=(d.recentCallers||[]).filter(c=>c && c.ip && c.ip!=='0.0.0.0');
     document.getElementById('callers').innerHTML = callers.length
-      ? callers.map(c=>'<div class="row"><span>'+(c.name||'Sensor')+(c.id?' ('+c.id+')':'')+'</span><span class="v">'+c.ip+' · '+fmtEpoch(c.epoch)+'</span></div>').join('')
+      ? callers.map(c=>'<div class="row"><span>'+esgHtml(c.name||'Sensor')+(c.id?' ('+esgHtml(c.id)+')':'')+'</span><span class="v">'+esgHtml(c.ip)+' · '+fmtEpoch(c.epoch)+'</span></div>').join('')
       : '<div class="row"><span>No calls received yet</span></div>';
 
     const sensorsList=d.sensors||[];
@@ -2879,32 +3134,39 @@ const refresh = async () => {
     }
   }catch(e){}
 };
+const commandAck = async (path, options={}) => {
+  try {
+    const r=await fetch(path,{...options,redirect:'error'});
+    if(!r.ok){toast('Command rejected (HTTP '+r.status+')');return false;}
+    return true;
+  }catch(e){toast('Command outcome unknown — check device status');return false;}
+};
 const testBuzz = async () => {
   const p=document.getElementById('testPattern').value;
-  toast('Testing pattern '+p+'...'); logEvent('🔊 Test pattern '+p);
-  await fetch('/test?duration=5000&pattern='+p); refresh();
+  if(await commandAck('/test?duration=5000&pattern='+p)){toast('Test acknowledged');logEvent('🔊 Test pattern '+p);}
+  refresh();
 };
 const toggleOled = async () => {
   const on = lastInfo.oledOn;
-  await fetch(on?'/oled/off':'/oled/on',{method:'POST'});
+  if(!await commandAck(on?'/oled/off':'/oled/on',{method:'POST'})){refresh();return;}
   logEvent('💡 OLED '+(on?'turned off':'turned on'));
   refresh();
 };
 const togglePause = async () => {
   const willPause = !lastInfo.buzzerPaused;
-  await fetch(willPause?'/pause':'/resume',{method:'POST'});
+  if(!await commandAck(willPause?'/pause':'/resume',{method:'POST'})){refresh();return;}
   toast(willPause?'Buzzer paused':'Buzzer resumed'); logEvent('⏸️ Buzzer '+(willPause?'paused':'resumed'));
   refresh();
 };
 const toggleEstop = async () => {
-  await fetch('/estop/toggle',{method:'POST'});
+  if(!await commandAck('/estop/toggle',{method:'POST'})){refresh();return;}
   toast('Emergency stop toggled'); logEvent('⛔ Emergency Stop toggled');
   refresh();
 };
 const saveIdentity = async () => {
   const n=document.getElementById('nameIn').value, i=document.getElementById('idIn').value;
   if(!n||!i){toast('Enter both name and ID');return;}
-  await fetch('/setinfo',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'name='+encodeURIComponent(n)+'&id='+encodeURIComponent(i)});
+  if(!await commandAck('/setinfo',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'name='+encodeURIComponent(n)+'&id='+encodeURIComponent(i)})){refresh();return;}
   toast('Identity saved'); logEvent('🏷️ Identity updated');
   filled=false;
   refresh();
@@ -2917,7 +3179,7 @@ const saveWifi = async () => {
 };
 const saveAuth = async () => {
   const u=document.getElementById('dashUserIn').value, p=document.getElementById('dashPassIn').value;
-  await fetch('/setauth',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'username='+encodeURIComponent(u)+'&password='+encodeURIComponent(p)});
+  if(!await commandAck('/setauth',{method:'POST',headers:{'Content-Type':'application/x-www-form-urlencoded'},body:'username='+encodeURIComponent(u)+'&password='+encodeURIComponent(p)})){refresh();return;}
   toast(u? 'Login enabled' : 'Login disabled'); filled=false;
 };
 const restartDevice = async () => {
@@ -2945,13 +3207,26 @@ void handleRoot() {
 }
 
 void handleInfoOptions() {
-  server.sendHeader("Access-Control-Allow-Origin", "*");
-  server.sendHeader("Access-Control-Allow-Methods", "GET");
+
+
   server.send(204);
 }
 
+static String esgJsonEscape(const String &value) {
+  String out;
+  out.reserve(value.length() + 8);
+  const char hex[] = "0123456789abcdef";
+  for (unsigned int i = 0; i < value.length(); ++i) {
+    unsigned char c = (unsigned char)value[i];
+    if (c == '"' || c == '\\') { out += '\\'; out += (char)c; }
+    else if (c < 32) { out += "\\u00"; out += hex[c >> 4]; out += hex[c & 15]; }
+    else { out += (char)c; }
+  }
+  return out;
+}
+
 void handleInfo() {
-  server.sendHeader("Access-Control-Allow-Origin", "*");
+
   String json = "{";
   // Reserved upfront so the ~30 "+=" concatenations below reuse this one
   // buffer instead of repeatedly reallocating — this handler is hit every
@@ -2960,10 +3235,18 @@ void handleInfo() {
   // to crash the device every few minutes. 1800 bytes comfortably covers
   // the worst case (5 sensors + 5 manual sensors + history arrays).
   json.reserve(1800);
-  json += "\"name\":\"" + String(cfg.name) + "\",";
-  json += "\"id\":\"" + String(cfg.id) + "\",";
+  json += "\"name\":\"" + esgJsonEscape(String(cfg.name)) + "\",";
+  json += "\"id\":\"" + esgJsonEscape(String(cfg.id)) + "\",";
   json += "\"firmwareVersion\":\"" + String(FIRMWARE_VERSION) + "\",";
-  json += "\"currentMode\":\"" + String(cfg.currentMode) + "\",";
+#if __has_include("esg_peer_secret_local.h")
+  json += "\"peerAuthMode\":\"provisioned-hmac-candidate\",";
+#else
+  json += "\"peerAuthMode\":\"unprovisioned-blocked\",";
+#endif
+  json += "\"freeHeapBytes\":" + String(ESP.getFreeHeap()) + ",";
+  json += "\"uptimeSeconds\":" + String(millis() / 1000UL) + ",";
+  json += "\"testMode\":" + String(buzzerTestModeActive ? "true" : "false") + ",";
+  json += "\"currentMode\":\"" + esgJsonEscape(String(cfg.currentMode)) + "\",";
   json += "\"buzzActive\":" + String(buzzActive ? "true" : "false") + ",";
   json += "\"buzzerPaused\":" + String(cfg.buzzerPaused ? "true" : "false") + ",";
   json += "\"estopActive\":" + String(buzzerEStopActive ? "true" : "false") + ",";
@@ -2982,13 +3265,13 @@ void handleInfo() {
       if (recentCallers[i].ip.length() == 0) continue;
       if (!firstCaller) json += ",";
       firstCaller = false;
-      json += "{\"ip\":\"" + recentCallers[i].ip + "\",\"name\":\"" + recentCallers[i].name +
-              "\",\"id\":\"" + recentCallers[i].id + "\",\"epoch\":" + String(recentCallers[i].epoch) + "}";
+      json += "{\"ip\":\"" + esgJsonEscape(recentCallers[i].ip) + "\",\"name\":\"" + esgJsonEscape(recentCallers[i].name) +
+              "\",\"id\":\"" + esgJsonEscape(recentCallers[i].id) + "\",\"epoch\":" + String(recentCallers[i].epoch) + "}";
     }
   }
   json += "],";
   json += "\"wifiConnected\":" + String(WiFi.status() == WL_CONNECTED ? "true" : "false") + ",";
-  json += "\"currentSsid\":\"" + (WiFi.status() == WL_CONNECTED ? WiFi.SSID() : String("--")) + "\",";
+  json += "\"currentSsid\":\"" + esgJsonEscape(WiFi.status() == WL_CONNECTED ? WiFi.SSID() : String("--")) + "\",";
   json += "\"dashboardIp\":\"" + (WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : String("--")) + "\",";
   json += "\"loginEnabled\":" + String(strlen(cfg.dashUsername) > 0 ? "true" : "false") + ",";
   json += "\"sensors\":[";
@@ -2999,9 +3282,9 @@ void handleInfo() {
       if (!first) json += ",";
       first = false;
       json += "{";
-      json += "\"ip\":\"" + sensors[i].ip + "\",";
-      json += "\"name\":\"" + sensors[i].name + "\",";
-      json += "\"id\":\"" + sensors[i].id + "\",";
+      json += "\"ip\":\"" + esgJsonEscape(sensors[i].ip) + "\",";
+      json += "\"name\":\"" + esgJsonEscape(sensors[i].name) + "\",";
+      json += "\"id\":\"" + esgJsonEscape(sensors[i].id) + "\",";
       json += "\"shortPattern\":" + String(sensors[i].shortPattern) + ",";
       json += "\"shortSec\":" + String(sensors[i].shortSec) + ",";
       json += "\"longPattern\":" + String(sensors[i].longPattern) + ",";
@@ -3019,9 +3302,7 @@ void handleInfo() {
       if (strlen(cfg.manualSensors[i].ip) == 0) continue;
       if (!first) json += ",";
       first = false;
-      json += "{\"ip\":\"" + String(cfg.manualSensors[i].ip) + "\",";
-      json += "\"username\":\"" + String(cfg.manualSensors[i].username) + "\",";
-      json += "\"password\":\"" + String(cfg.manualSensors[i].password) + "\"}";
+      json += "{\"ip\":\"" + esgJsonEscape(String(cfg.manualSensors[i].ip)) + "\"}";
     }
   }
   json += "],";
@@ -3070,7 +3351,7 @@ void handleSetInfo() {
   }
   n.toCharArray(cfg.name, sizeof(cfg.name));
   i.toCharArray(cfg.id, sizeof(cfg.id));
-  saveConfig();
+  if (!saveConfig()) { server.send(503, "text/plain", "Persistence failed; RAM state may have changed"); return; }
   Serial.println("[CONFIG] Identity updated via dashboard.");
   server.send(200, "text/plain", "OK");
 }
@@ -3086,13 +3367,13 @@ void handleSetSkin() {
     server.send(400, "text/plain", "Out of range"); return;
   }
   cfg.displaySkin = (uint8_t)val;
-  saveConfig();
+  if (!saveConfig()) { server.send(503, "text/plain", "Persistence failed; RAM state may have changed"); return; }
   server.send(200, "text/plain", "OK");
 }
 
 // GET /skins — lists every available idle-screen skin (index + name).
 void handleSkins() {
-  server.sendHeader("Access-Control-Allow-Origin", "*");
+
   if (!checkAuth()) return;
   String json = "{\"skins\":[";
   for (int i = 0; i < DISPLAY_SKIN_COUNT; i++) {
@@ -3120,7 +3401,7 @@ void handleSetTelegram() {
   }
   token.toCharArray(cfg.telegramBotToken, sizeof(cfg.telegramBotToken));
   chatid.toCharArray(cfg.telegramChatId, sizeof(cfg.telegramChatId));
-  saveConfig();
+  if (!saveConfig()) { server.send(503, "text/plain", "Persistence failed; RAM state may have changed"); return; }
   server.send(200, "text/plain", "OK");
   sendTelegramMessage("✅ Telegram Bot Configuration Updated\n\nThis message confirms the new token/chat ID works.");
 }
@@ -3130,7 +3411,7 @@ void handleRemoveTelegram() {
   sendTelegramMessage("🔌 Telegram Bot Disconnected\n\nThis device will no longer send Telegram notifications until reconfigured.");
   cfg.telegramBotToken[0] = '\0';
   cfg.telegramChatId[0] = '\0';
-  saveConfig();
+  if (!saveConfig()) { server.send(503, "text/plain", "Persistence failed; RAM state may have changed"); return; }
   server.send(200, "text/plain", "OK");
 }
 
@@ -3140,13 +3421,13 @@ void handleRemoveTelegram() {
 void handleMuteTelegram() {
   if (!checkAuth()) return;
   cfg.telegramEnabled = false;
-  saveConfig();
+  if (!saveConfig()) { server.send(503, "text/plain", "Persistence failed; RAM state may have changed"); return; }
   server.send(200, "text/plain", "OK");
 }
 void handleUnmuteTelegram() {
   if (!checkAuth()) return;
   cfg.telegramEnabled = true;
-  saveConfig();
+  if (!saveConfig()) { server.send(503, "text/plain", "Persistence failed; RAM state may have changed"); return; }
   server.send(200, "text/plain", "OK");
 }
 void handleTestModeOn() {
@@ -3164,6 +3445,22 @@ void handleIdentify() {
   identifyUntilMillis = millis() + 3000;
   server.send(200, "text/plain", "OK");
 }
+// Manages the 2 EXTRA Telegram recipients (the primary one is
+// configured via the Telegram Bot setup already in place). Mirrors
+// the Sensor Unit's /setextrarecipients exactly.
+void handleSetExtraRecipients() {
+  if (!checkAuth()) return;
+  String chatid2 = server.hasArg("chatid2") ? server.arg("chatid2") : String(cfg.telegramChatId2);
+  String chatid3 = server.hasArg("chatid3") ? server.arg("chatid3") : String(cfg.telegramChatId3);
+  if (chatid2.length() >= sizeof(cfg.telegramChatId2) ||
+      chatid3.length() >= sizeof(cfg.telegramChatId3)) {
+    server.send(400, "text/plain", "Too long"); return;
+  }
+  chatid2.toCharArray(cfg.telegramChatId2, sizeof(cfg.telegramChatId2));
+  chatid3.toCharArray(cfg.telegramChatId3, sizeof(cfg.telegramChatId3));
+  if (!saveConfig()) { server.send(503, "text/plain", "Persistence failed; RAM state may have changed"); return; }
+  server.send(200, "text/plain", "OK");
+}
 // Records which mode the app just applied — same purpose as the Sensor
 // Unit's /setmode, purely a label for /info to report back later.
 void handleSetMode() {
@@ -3175,7 +3472,7 @@ void handleSetMode() {
   }
   bool changed = String(cfg.currentMode) != value;
   value.toCharArray(cfg.currentMode, sizeof(cfg.currentMode));
-  saveConfig();
+  if (!saveConfig()) { server.send(503, "text/plain", "Persistence failed; RAM state may have changed"); return; }
   server.send(200, "text/plain", "OK");
   if (!changed) return;
   String label = value == "off" ? "Off" : value == "home" ? "Home" :
@@ -3193,22 +3490,23 @@ void handleSetWifi() {
   }
   ssid.toCharArray(cfg.wifiSSID, sizeof(cfg.wifiSSID));
   password.toCharArray(cfg.wifiPassword, sizeof(cfg.wifiPassword));
-  saveConfig();
+  if (!saveConfig()) { server.send(503, "text/plain", "Persistence failed; RAM state may have changed"); return; }
   server.send(200, "text/plain", "OK - restarting");
   delay(400);
   ESP.restart();
 }
 
 void handleSetAuth() {
+  // Initial login must be set by USB SETLOGIN; network changes require current login.
   if (!checkAuth()) return;
   String user = server.hasArg("username") ? server.arg("username") : "";
   String pass = server.hasArg("password") ? server.arg("password") : "";
-  if (user.length() >= sizeof(cfg.dashUsername) || pass.length() >= sizeof(cfg.dashPassword)) {
+  if (user.length() == 0 || pass.length() == 0 || user.length() >= sizeof(cfg.dashUsername) || pass.length() >= sizeof(cfg.dashPassword)) {
     server.send(400, "text/plain", "Too long"); return;
   }
   user.toCharArray(cfg.dashUsername, sizeof(cfg.dashUsername));
   pass.toCharArray(cfg.dashPassword, sizeof(cfg.dashPassword));
-  saveConfig();
+  if (!saveConfig()) { server.send(503, "text/plain", "Persistence failed; RAM state may have changed"); return; }
   Serial.println(user.length() ? "[CONFIG] Dashboard login enabled." : "[CONFIG] Dashboard login disabled.");
   server.send(200, "text/plain", "OK");
 }
@@ -3217,7 +3515,7 @@ void recordShutdownTimestamp() {
   time_t t = time(nullptr);
   if (t > 100000 && cfg.sessionStartEpoch > 0) {
     cfg.lastAliveEpoch = (uint32_t)t;
-    saveConfig();
+    if (!saveConfig()) { server.send(503, "text/plain", "Persistence failed; RAM state may have changed"); return; }
   }
 }
 
@@ -3238,8 +3536,8 @@ void handleFactoryReset() {
   sendTelegramMessage("♻️ Factory Reset Initiated\n\nAll settings (WiFi, name, login) will be erased and restored to defaults. Device restarting now.");
   memset(&cfg, 0, sizeof(cfg));
   strncpy(cfg.name, "Unnamed Buzzer", sizeof(cfg.name) - 1);
-  strncpy(cfg.id, "Buzzer Unit", sizeof(cfg.id) - 1);
-  saveConfig();
+  generateDeviceId().toCharArray(cfg.id, sizeof(cfg.id));
+  if (!saveConfig()) { server.send(503, "text/plain", "Persistence failed; RAM state may have changed"); return; }
   delay(300);
   ESP.restart();
 }
@@ -3247,17 +3545,41 @@ void handleFactoryReset() {
 // ---------------------------------------------------------------------
 // Serial commands
 // ---------------------------------------------------------------------
+#if __has_include("esg_tls_secret_local.h") && __has_include("esg_ota_public_key.h")
+#include "esg_maintenance_ota.h"
+static bool esgMaintenanceSafe() { return cfg.buzzerPaused && !buzzActive && !apMode && WiFi.status()==WL_CONNECTED; }
+#endif
 void checkSerialCommands() {
   if (!Serial.available()) return;
   String line = Serial.readStringUntil('\n');
   line.trim();
   if (line.length() == 0) return;
+#if __has_include("esg_tls_secret_local.h") && __has_include("esg_ota_public_key.h")
+  if (line.startsWith("OTAARM:")) { Serial.println(EsgMaintenance::authorize(line,FIRMWARE_VERSION,esgMaintenanceSafe())?"OTA_ARMED":"OTA_REJECTED"); return; }
+  if (line=="OTAREBOOT") { if (esgMaintenanceSafe() && EsgMaintenance::staged) ESP.restart(); else Serial.println("OTA_REBOOT_REJECTED"); return; }
+#endif
 
+  // Physical USB provisioning only. Never print the entered secret.
+  if (line.startsWith("SETLOGIN:")) {
+    String value = line.substring(9);
+    int split = value.indexOf(',');
+    String user = split > 0 ? value.substring(0, split) : String();
+    String pass = split > 0 ? value.substring(split + 1) : String();
+    if (user.length() == 0 || user.indexOf(':') >= 0 || pass.length() < 12 ||
+        user.length() >= sizeof(cfg.dashUsername) || pass.length() >= sizeof(cfg.dashPassword)) {
+      Serial.println("[AUTH] Invalid login. Use SETLOGIN:user,password (12+ password characters)"); return;
+    }
+    user.toCharArray(cfg.dashUsername, sizeof(cfg.dashUsername));
+    pass.toCharArray(cfg.dashPassword, sizeof(cfg.dashPassword));
+    Serial.println(saveConfig() ? "[AUTH] Login saved" : "[AUTH] Persistence failed; review before use");
+    return;
+  }
   if (line == "RESETLOGIN") {
     cfg.dashUsername[0] = '\0';
     cfg.dashPassword[0] = '\0';
     saveConfig();
-    Serial.println("[MAIN] Dashboard login cleared — no login required now.");
+    Serial.println("[MAIN] Login cleared. Set a new login in physical setup mode.");
+    forceApMode();
     return;
   }
   if (line == "APMODE") {
@@ -3274,7 +3596,7 @@ void checkSerialCommands() {
 // ---------------------------------------------------------------------
 bool wifiConnectingMode = false; // true = have saved creds but not connected yet, retrying in background
 
-static void attemptConnect() {
+static void attemptConnect(bool waitAtBoot = false) {
   Serial.print("[WIFI] Connecting to "); Serial.println(cfg.wifiSSID);
   WiFi.mode(WIFI_STA);
   // Disables WiFi modem-sleep power-saving — see the matching comment in
@@ -3286,7 +3608,7 @@ static void attemptConnect() {
   WiFi.setSleepMode(WIFI_NONE_SLEEP);
   WiFi.begin(cfg.wifiSSID, cfg.wifiPassword);
   unsigned long start = millis();
-  while (WiFi.status() != WL_CONNECTED && millis() - start < 20000) {
+  while (waitAtBoot && WiFi.status() != WL_CONNECTED && millis() - start < 20000) {
     delay(300);
     Serial.print(".");
   }
@@ -3392,7 +3714,7 @@ void connectWifi() {
     forceApMode();
     return;
   }
-  attemptConnect();
+  attemptConnect(true);
   if (WiFi.status() == WL_CONNECTED) {
     sendTelegramMessage("✅ A Buzzer device is back online\n\nDashboard: http://" + WiFi.localIP().toString());
   }
@@ -3408,6 +3730,13 @@ void retryWifiIfNeeded() {
   if (!wifiConnectingMode && WiFi.status() != WL_CONNECTED) {
     wifiConnectingMode = true; // was connected, just dropped
     Serial.println("[WIFI] Connection dropped — will retry.");
+  }
+  if (WiFi.status() == WL_CONNECTED) {
+    if (wifiConnectingMode) {
+      wifiConnectingMode = false;
+      configTime(BUZZ_NTP_GMT_OFFSET_SEC, 0, "pool.ntp.org", "time.nist.gov");
+    }
+    return;
   }
   if (!wifiConnectingMode) return; // still connected, nothing to do
   if (strlen(cfg.wifiSSID) == 0) return;
@@ -3429,7 +3758,20 @@ void logWifiEvent() {
 }
 
 // ---------------------------------------------------------------------
+// Optional locally provisioned public key. No private key belongs in firmware.
+#if __has_include("esg_ota_public_key.h")
+#include "esg_ota_public_key.h"
+#include <Updater.h>
+#include <WiFiClientSecureBearSSL.h>
+static BearSSL::PublicKey esgOtaKey(ESG_OTA_PUBLIC_KEY);
+static BearSSL::HashSHA256 esgOtaHash;
+static BearSSL::SigningVerifier esgOtaVerifier(&esgOtaKey);
+#endif
+
 void setup() {
+#if __has_include("esg_ota_public_key.h")
+  Update.installSignature(&esgOtaHash, &esgOtaVerifier);
+#endif
   Serial.begin(115200);
   delay(200);
 
@@ -3467,7 +3809,83 @@ void setup() {
   bootIpShownAt = millis();
   bootAnimStart = millis();
 
+#if __has_include("esg_identity_secret_local.h")
+  server.on("/pair/proof", HTTP_GET, []() {
+    String proof = EsgIdentity::proof("buzzer", server.arg("nonce"));
+    if (server.args() != 1 || proof.length() != 64) { server.send(400, "text/plain", "Invalid challenge"); return; }
+    server.sendHeader("Cache-Control", "no-store");
+    server.send(200, "text/plain", proof);
+  });
+#endif
+#if __has_include("esg_identity_secret_local.h")
+  server.on("/pair/alarm", HTTP_GET, []() {
+    String n = server.arg("nonce");
+    if (server.args() != 2 || !EsgIdentity::validNonce(n) || !EsgIdentity::equalMac(server.arg("proof"), EsgIdentity::sign("esg-alarm-query-v1:buzzer:" + n))) { server.send(403, "text/plain", "Authentication required"); return; }
+    String active = (buzzActive && buzzWasRealTrigger) ? "1" : "0";
+    String count = String((uint32_t)(esgAlarmSequence));
+    String proof = EsgIdentity::alarmProof("buzzer", n, active, count);
+    if (proof.length() != 64) { server.send(503, "text/plain", "Proof unavailable"); return; }
+    server.sendHeader("Cache-Control", "no-store");
+    server.send(200, "text/plain", active + "|" + count + "|" + proof);
+  });
+#endif
+#if __has_include("esg_identity_secret_local.h")
+  server.on("/pair/alarm/v2", HTTP_GET, []() {
+    const String n = server.arg("nonce");
+    if (server.args() != 2 || !EsgIdentity::validNonce(n) ||
+        !EsgIdentity::equalMac(server.arg("proof"), EsgIdentity::sign("esg-alarm-query-v2:buzzer:" + n))) {
+      server.send(403, "text/plain", "Authentication required"); return;
+    }
+    const String epoch = EsgIdentity::bootEpoch();
+    const String active = (buzzActive && buzzWasRealTrigger) ? "1" : "0";
+    const String count = String((uint32_t)(esgAlarmSequence));
+    const String proof = EsgIdentity::sign("esg-alarm-v2:buzzer:" + n + ":" + epoch + ":" + active + ":" + count);
+    if (epoch.length() != 32 || proof.length() != 64) { server.send(503, "text/plain", "Proof unavailable"); return; }
+    server.sendHeader("Cache-Control", "no-store");
+    server.send(200, "text/plain", epoch + "|" + active + "|" + count + "|" + proof);
+  });
+#endif
+#if __has_include("esg_identity_secret_local.h")
+  server.on("/pair/control/challenge", HTTP_POST, []() {
+    const String client = server.arg("client");
+    if (server.args() != 2 || !EsgIdentity::validNonce(client) ||
+        !EsgIdentity::equalMac(server.arg("proof"), EsgIdentity::sign("esg-control-challenge-v1:buzzer:" + client))) {
+      server.send(403, "text/plain", "Authentication required"); return;
+    }
+    if (esgControlNonce.length() && millis() - esgControlAt < 8000UL) { server.send(409, "text/plain", "Challenge busy"); return; }
+    uint8_t raw[16]; ESP.random(raw, sizeof(raw));
+    const char hex[] = "0123456789abcdef";
+    esgControlNonce = "";
+    if (!esgControlNonce.reserve(32)) { server.send(503, "text/plain", "Nonce unavailable"); return; }
+    for (size_t i=0; i<sizeof(raw); ++i) { esgControlNonce += hex[raw[i]>>4]; esgControlNonce += hex[raw[i]&15]; }
+    esgControlAt = millis();
+    const String proof = EsgIdentity::sign("esg-control-server-v1:buzzer:" + client + ":" + esgControlNonce);
+    if (proof.length() != 64) { esgControlNonce = ""; server.send(503, "text/plain", "Proof unavailable"); return; }
+    server.sendHeader("Cache-Control", "no-store");
+    server.send(200, "text/plain", esgControlNonce + "|" + proof);
+  });
+  server.on("/pair/control", HTTP_POST, []() {
+    const String action = server.arg("action");
+    const String silent = server.arg("quiet");
+    const String nonce = server.arg("nonce");
+    if (server.args() != 4 || (action != "pause" && action != "resume") || (silent != "0" && silent != "1") ||
+        !EsgIdentity::validNonce(nonce) || nonce != esgControlNonce || millis() - esgControlAt >= 8000UL ||
+        !EsgIdentity::equalMac(server.arg("proof"), EsgIdentity::sign("esg-control-request-v1:buzzer:" + nonce + ":" + action + ":" + silent))) {
+      server.send(403, "text/plain", "Authentication required"); return;
+    }
+    esgControlNonce = "";
+    esgControlRequestNonce = nonce; esgControlAction = action; esgControlSilent = silent == "1";
+    esgControlAuthorized = true;
+    if (action == "pause") handlePause(); else if (action == "resume") handleResume(); else {}
+    esgControlAuthorized = false; esgControlRequestNonce = ""; esgControlAction = "";
+  });
+#endif
   server.on("/", HTTP_GET, handleRoot);
+#if __has_include("esg_peer_secret_local.h")
+  const char *peerHeaders[] = {"X-ESG-Nonce", "X-ESG-Mac"};
+  server.collectHeaders(peerHeaders, 2);
+  server.on("/peer/challenge", HTTP_GET, esgPeerChallenge);
+#endif
   server.on("/trigger", HTTP_GET, handleTrigger);
   server.on("/test", HTTP_GET, handleTest);
   server.on("/pulse", HTTP_GET, handlePulse);
@@ -3490,6 +3908,7 @@ void setup() {
   server.on("/testmode/on", HTTP_POST, handleTestModeOn);
   server.on("/testmode/off", HTTP_POST, handleTestModeOff);
   server.on("/setmode", HTTP_POST, handleSetMode);
+  server.on("/setextrarecipients", HTTP_POST, handleSetExtraRecipients);
   server.on("/identify", HTTP_POST, handleIdentify);
   server.on("/unmute", HTTP_POST, handleUnmuteTelegram);
   server.on("/estop/toggle", HTTP_POST, handleEstopToggle);
@@ -3498,10 +3917,16 @@ void setup() {
   server.on("/restart", HTTP_POST, handleRestart);
   server.on("/factoryreset", HTTP_POST, handleFactoryReset);
 
-  // OTA firmware update — see the matching comment in the Sensor Unit's
-  // webserver.cpp for the full rationale. Uses the same permanent master
-  // credentials as this device's own dashboard fallback login.
-  httpUpdater.setup(&server, "/update", "user_esg", "pass_esg");
+  // Unsigned network OTA blocked; wired service recovery only until signing is provisioned.
+  server.on("/update", HTTP_ANY, []() { server.send(503, "text/plain", "Legacy OTA disabled"); });
+#if __has_include("esg_tls_secret_local.h") && __has_include("esg_ota_public_key.h")
+  EsgMaintenance::registerRoute(server, [](){ return esgMaintenanceSafe(); }, [](){
+    return strlen(cfg.dashUsername) && strlen(cfg.dashPassword) && server.authenticate(cfg.dashUsername,cfg.dashPassword);
+  });
+#endif
+#if __has_include("esg_tls_secret_local.h")
+  server.getServer().setRSACert(&esgTlsCert, &esgTlsKey);
+#endif
   server.begin();
   Serial.println("[WEB] Server started on port 80.");
   Serial.println("[MAIN] Commands: RESETLOGIN");
@@ -3514,6 +3939,9 @@ void loop() {
   clearBootCycleCounterIfStable(); // Clears the rapid-power-cycle counter once we've been up 10s
 
   server.handleClient();
+#if __has_include("esg_tls_secret_local.h") && __has_include("esg_ota_public_key.h")
+  EsgMaintenance::tick();
+#endif
   updateBuzzer();
   checkButton();
   checkSerialCommands();

@@ -62,6 +62,9 @@ namespace Alarm {
 
   // True if the buzzer is currently sounding.
   bool isActive();
+  int deliveryTargets();
+  int deliveryAcknowledged();
+  bool deliveryComplete();
 
   // Call periodically (e.g. every loop) — internally rate-limited to
   // BUZZER_HEARTBEAT_INTERVAL_MS. Pings the remote buzzer unit; sends a
