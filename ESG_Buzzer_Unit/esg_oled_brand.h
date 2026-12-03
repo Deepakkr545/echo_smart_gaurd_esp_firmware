@@ -2,16 +2,11 @@
 #include <Arduino.h>
 #include <Adafruit_SSD1306.h>
 #include "esg_setup_code.h"
+#include "esg_runtime_provision.h"
 
 // Common 128x64 OLED identity and physical onboarding renderer.
 namespace EsgOled {
-inline bool privateBuild() {
-#if __has_include("esg_identity_secret_local.h") && __has_include("esg_tls_secret_local.h")
-  return true;
-#else
-  return false;
-#endif
-}
+inline bool privateBuild() { return EsgRuntime::ready(); }
 inline void center(Adafruit_SSD1306 &d, const char *text, int16_t y, uint8_t size = 1) {
   d.setTextSize(size);
   d.setTextColor(SSD1306_WHITE);
@@ -51,8 +46,8 @@ inline void setup(Adafruit_SSD1306 &d, const char *role, const char *ssid) {
   d.ssd1306_command(SSD1306_DISPLAYON);
   frame(d, role);
   if (!privateBuild()) {
-    center(d, "PRIVATE BUILD NEEDED", 33);
-    center(d, "Use private sketch", 52);
+    center(d, "PROVISION REQUIRED", 33);
+    center(d, "Use factory USB", 52);
   } else if (EsgSetupCode::display()[0]) {
     center(d, EsgSetupCode::display(), 28, 2);
     center(d, "ESG app > Add Device", 47);

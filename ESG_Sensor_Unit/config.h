@@ -22,8 +22,8 @@
 // FIRMWARE IDENTITY
 // ---------------------------------------------------------------------
 #define FIRMWARE_NAME     "Echo Smart Gaurd"
-#define FIRMWARE_VERSION  "1.1.6"
-#define ESG_BUILD_ID "ESG-P15-AUDIT-SENSOR"
+#define FIRMWARE_VERSION  "1.2.0"
+#define ESG_BUILD_ID "ESG-RUNTIME-SENSOR"
 
 #define NTP_GMT_OFFSET_SEC 19800   // IST (+5:30)
   // NIGHT_START_HOUR/NIGHT_END_HOUR removed — now configurable at
@@ -179,7 +179,7 @@
 // for how to get them from BotFather). Kept as compile-time constants
 // here (not in Settings/EEPROM) specifically so this feature can't ever
 // trigger a struct-layout change that would wipe your saved calibration.
-#define TELEGRAM_BOT_TOKEN  ""
-#define TELEGRAM_CHAT_ID    ""
+#define TELEGRAM_BOT_TOKEN  "" // provision per device at runtime
+#define TELEGRAM_CHAT_ID    "" // provision per device at runtime
 
 #endif // CONFIG_H

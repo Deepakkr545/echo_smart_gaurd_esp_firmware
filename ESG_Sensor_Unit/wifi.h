@@ -51,7 +51,8 @@ namespace WiFiManager {
   // manually forced into Access Point mode), retries the saved network
   // every WIFI_RETRY_INTERVAL_MS. Safe/cheap to call constantly — it
   // internally rate-limits itself.
-  void retry(const Settings &settings, bool safeRouterProbe=false);
+  void retry(const Settings &settings, bool safeRouterProbe=false, bool deliveryPending=false);
+  bool selectDirectPeer(const String &label);
 
   // Manually switch to Access Point mode right now, regardless of
   // current state. Used by rapid power-cycle detection and any manual

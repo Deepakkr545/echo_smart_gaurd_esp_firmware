@@ -1,0 +1,18 @@
+{
+  "devices": [
+    {
+      "role": "sensor",
+      "chip": "a1b2c3"
+    },
+    {
+      "role": "buzzer",
+      "chip": "d4e5f6"
+    }
+  ],
+  "links": [
+    {
+      "sensor": "a1b2c3",
+      "buzzer": "d4e5f6"
+    }
+  ]
+}

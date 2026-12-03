@@ -35,6 +35,8 @@ namespace Alarm {
 
   // Sets up the buzzer pin. Call once in setup().
   void begin();
+  String peerLabelForAddress(const String &value);
+  String peerDisplayAddress(const String &value);
 
   // MUST be called every loop() iteration. Non-blocking — turns the
   // buzzer off automatically once the current alarm's duration elapses.

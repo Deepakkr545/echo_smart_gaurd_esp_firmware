@@ -6,10 +6,11 @@
 
 #include "storage.h"
 #include "esg_part06_journal.h"
+#include "esg_atomic_record.h"
 #include "esg_part06_legacy.h"
 #include "config.h"
 #include <EEPROM.h>
-#if __has_include("esg_identity_secret_local.h") && __has_include("esg_tls_secret_local.h")
+#if 1 && 1
 #include "esg_identity_protocol.h"
 #endif
 
@@ -21,20 +22,7 @@
 // Only used to fill in a fresh device's default — never overwrites an
 // ID the user has already customized.
 static String generateDeviceId() {
-  uint32_t seed = ESP.getChipId();
-  String id = "";
-  // 4 letters — different bit-slices of the seed, mixed with distinct
-  // odd multipliers so they don't all just track the same low bits.
-  for (int i = 0; i < 4; i++) {
-    uint32_t v = (seed >> (i * 5)) * (2654435761UL + i * 40503UL);
-    id += (char)('A' + (v % 26));
-  }
-  // 4 digits — same idea, different mixing constants.
-  for (int i = 0; i < 4; i++) {
-    uint32_t v = (seed >> (i * 3 + 2)) * (2246822519UL + i * 3266489917UL);
-    id += (char)('0' + (v % 10));
-  }
-  return id;
+  char id[8];snprintf(id,sizeof(id),"S%06lX",(unsigned long)ESP.getChipId());return String(id);
 }
 
 #define STORAGE_MAGIC        "ESF1"
@@ -295,7 +283,8 @@ struct SettingsV14 {
 };
 
 namespace Storage {
-static Esg06::Journal<Settings,0x45530616UL> journal;
+static Esg06::Journal<Settings,0x45530616UL> journal; // legacy recovery only
+static Esg18::AtomicRecord<Settings,0x45531916UL> configRecord("/esg-config19.bin","/esg-config19.tmp");
 static bool recoveryRequired=false;
 static bool writesBlocked=false;
 bool persistenceBlocked(){return recoveryRequired || writesBlocked;}
@@ -330,8 +319,7 @@ static Settings defaults() {
   s.alarmDurationSec = DEFAULT_SHORT_TERM_BUZZER_SEC;
   s.armed = false;
   s.oledOn = true;
-  strncpy(s.telegramBotToken, TELEGRAM_BOT_TOKEN, sizeof(s.telegramBotToken)-1);
-  strncpy(s.telegramChatId, TELEGRAM_CHAT_ID, sizeof(s.telegramChatId)-1);
+  // No factory Telegram credentials; use per-device dashboard settings.
   s.buzzerMasterEnabled = true;
   s.longTermBuzzerDurationSec = DEFAULT_LONG_TERM_BUZZER_SEC;
   s.sustainedThresholdSec = DEFAULT_SUSTAINED_THRESHOLD_SEC;
@@ -339,13 +327,14 @@ static Settings defaults() {
   strncpy(s.deviceName, DEFAULT_DEVICE_NAME, sizeof(s.deviceName)-1);
   generateDeviceId().toCharArray(s.deviceId, sizeof(s.deviceId));
   // Private identity supplies a unique default login; public builds stay locked.
-#if __has_include("esg_identity_secret_local.h") && __has_include("esg_tls_secret_local.h")
+#if 1 && 1
   strncpy(s.dashboardUsername, "admin", sizeof(s.dashboardUsername)-1);
   EsgIdentity::sign("esg-admin-v1").substring(0,20).toCharArray(s.dashboardPassword, sizeof(s.dashboardPassword));
 #endif
   s.shortTermBuzzerPattern = 1; // Continuous
   s.longTermBuzzerPattern = 2;  // Slow Pulse
-  strncpy(s.buzzerIps[0], s.buzzerDeviceIp, sizeof(s.buzzerIps[0])-1);
+  for(size_t i=0;i<EsgRuntime::peerCount()&&i<MAX_BUZZER_UNITS;++i)strncpy(s.buzzerIps[i],EsgRuntime::peer(i)->label,sizeof(s.buzzerIps[i])-1);
+  strncpy(s.buzzerDeviceIp,s.buzzerIps[0],sizeof(s.buzzerDeviceIp)-1);
   s.sessionStartEpoch = 0;
   s.lastAliveEpoch = 0;
   s.historyCount = 0;
@@ -1123,9 +1112,9 @@ static bool persistMigration(Settings &v) {
   if (!migratedSettingsValid(v)) return false;
   memcpy(v.magic,STORAGE_MAGIC,4); v.version=STORAGE_VERSION; v.checksum=checksumOf(v);
   // A migration must not erase the only copy. No formatting or raw sector guess.
-  if (!journal.preserveVerified(v)) return false;
-  EEPROM.put(EEPROM_START_ADDR,v);
-  return EEPROM.commit();
+  Settings existing;
+  if (configRecord.read(existing)!=Esg18::ReadResult::Missing) return false;
+  return configRecord.commit(v);
 }
 bool migratePhysical(uint8_t version,const char *tag) {
   if(!recoveryRequired || version<1 || version>15 || !tag || strlen(tag)!=4) return false;
@@ -1142,52 +1131,41 @@ void begin() {
 }
 
 Settings load() {
-  Settings s;
-  EEPROM.get(EEPROM_START_ADDR, s);
-  const bool currentMagic=memcmp(s.magic,STORAGE_MAGIC,4)==0;
-  if (currentMagic && s.version==STORAGE_VERSION && s.checksum==checksumOf(s)) {
-    // Establish/refresh backup before rapid-boot writes. Never erase if backup fails.
-    if (!journal.preserve(s)) { writesBlocked=true; Serial.println(F("[STORAGE] Backup unavailable; current valid configuration retained, persistence blocked")); }
+  Settings s{};
+  const auto state=configRecord.read(s);
+  if(state==Esg18::ReadResult::Valid && memcmp(s.magic,STORAGE_MAGIC,4)==0 && s.version==STORAGE_VERSION && s.checksum==checksumOf(s))return s;
+  if(state!=Esg18::ReadResult::Missing){
+    recoveryRequired=true;Serial.println(F("[STORAGE] Authoritative record inaccessible/invalid; no stale EEPROM fallback"));return defaults();
+  }
+  EEPROM.get(EEPROM_START_ADDR,s);
+  // First upgrade only: prefer valid EEPROM over the former pre-commit backup.
+  if(memcmp(s.magic,STORAGE_MAGIC,4)==0 && s.version==STORAGE_VERSION && s.checksum==checksumOf(s)){
+    if(!configRecord.commit(s)){writesBlocked=true;Serial.println(F("[STORAGE] Migration failed; persistence blocked"));}
     return s;
   }
-  Settings backup;
-  if (journal.recover(backup) && memcmp(backup.magic,STORAGE_MAGIC,4)==0 &&
-      backup.version==STORAGE_VERSION && backup.checksum==checksumOf(backup)) {
-    if (save(backup)) { Serial.println(F("[STORAGE] Valid journal backup restored")); return backup; }
-    recoveryRequired=true; return defaults();
+  Settings backup{};
+  if(journal.recover(backup) && memcmp(backup.magic,STORAGE_MAGIC,4)==0 && backup.version==STORAGE_VERSION && backup.checksum==checksumOf(backup)){
+    if(!configRecord.commit(backup)){writesBlocked=true;Serial.println(F("[STORAGE] Legacy backup migration failed; persistence blocked"));}
+    return backup;
   }
-  // Unknown legacy media and version changes require deliberate physical selection.
-  // Do not auto-guess the old layout or persist defaults over a nonblank record.
-  // A nonblank invalid/unknown record must never be silently overwritten.
-  bool blank = true;
-  for (size_t i=0; i<880; ++i) if (EEPROM.read(i) != 0xff) { blank = false; break; }
-  if (!blank) {
-    Serial.println(F("[STORAGE] Unsupported or corrupt record; read-only recovery mode, no overwrite"));
-    recoveryRequired=true; return defaults();
-  }
-  Settings d = defaults();
-  for (size_t i=0; i<880; ++i) EEPROM.write(i, 0);
-  if (!save(d)) { recoveryRequired=true; Serial.println(F("[STORAGE] Factory defaults could not be persisted.")); }
+  bool blank=true;
+  for(size_t i=0;i<880;++i)if(EEPROM.read(i)!=0xff){blank=false;break;}
+  if(!blank){recoveryRequired=true;Serial.println(F("[STORAGE] Unknown legacy record; physical recovery required"));return defaults();}
+  Settings d=defaults();
+  if(!save(d)){recoveryRequired=true;Serial.println(F("[STORAGE] Defaults not persisted"));}
   return d;
 }
 
 bool save(Settings &settings) {
-  memcpy(settings.magic, STORAGE_MAGIC, 4);
-  settings.version = STORAGE_VERSION;
-  settings.checksum = checksumOf(settings);
-  if (persistenceBlocked()) return false;
-  if (!journal.preserve(settings)) {writesBlocked=true; return false;}
-  EEPROM.put(EEPROM_START_ADDR, settings);
-  bool ok = EEPROM.commit();
-  if (!ok) { writesBlocked=true; Serial.println(F("[STORAGE] ERROR: EEPROM.commit() failed; persistence blocked.")); }
-  return ok;
+  if(persistenceBlocked())return false;
+  memcpy(settings.magic,STORAGE_MAGIC,4);settings.version=STORAGE_VERSION;settings.checksum=checksumOf(settings);
+  if(!configRecord.commit(settings)){writesBlocked=true;Serial.println(F("[STORAGE] Atomic commit failed; persistence blocked"));return false;}
+  return true;
 }
 
 bool factoryReset() {
-  Settings d = defaults();
-  memcpy(d.magic, STORAGE_MAGIC, 4); d.version=STORAGE_VERSION; d.checksum=checksumOf(d);
-  if(persistenceBlocked() || !journal.replaceAll(d)) return false;
-  for(size_t i=0;i<880;++i) EEPROM.write(i,0);
+  // Logical reset; flash wear-leveling is not secure physical erasure.
+  Settings d=defaults();
   return save(d);
 }
 

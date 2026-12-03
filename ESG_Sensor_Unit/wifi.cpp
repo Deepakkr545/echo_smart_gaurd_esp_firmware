@@ -23,12 +23,42 @@ static uint32_t directAttemptAt=0, directLinkAt=0;
 static Esg14Policy::Loss routerLoss;
 static uint32_t autoDirectAt=0, routerProbeAt=0;
 static bool probeFromLinked=false;
+static const uint8_t *selectedDirectKey=nullptr;
 static const uint8_t *directKey() {
-#if __has_include("esg_peer_table_secret_local.h")
-  return sizeof(ESG_PEERS)/sizeof(ESG_PEERS[0])==1 ? ESG_PEERS[0].key : nullptr;
+#if 1
+  if(Esg13Direct::enabled())return EsgRuntime::peerCount()==1?EsgRuntime::peer(0)->key:nullptr;
+  return selectedDirectKey;
 #else
   return nullptr;
 #endif
+}
+static const uint8_t *keyForDirectLabel(const String &label){
+#if 1 && 1
+  return EsgPeer::keyFor(label);
+#else
+  (void)label;return nullptr;
+#endif
+}
+static const uint8_t *firstConfiguredKey(const Settings &settings){
+  const uint8_t *first=nullptr;
+  for(int i=0;i<MAX_BUZZER_UNITS;++i){
+    if(!settings.buzzerIps[i][0])continue;
+    const uint8_t *key=keyForDirectLabel(settings.buzzerIps[i]);
+    if(!key)return nullptr;
+    for(int j=0;j<i;++j)if(settings.buzzerIps[j][0] && memcmp(key,keyForDirectLabel(settings.buzzerIps[j]),32)==0)return nullptr;
+    if(!first)first=key;
+  }
+  return first;
+}
+bool selectDirectPeer(const String &label){
+  if(!Esg14::active() || Esg14::probing())return false;
+  const uint8_t *key=keyForDirectLabel(label);
+  if(!key || !Esg14::eligible(key))return false;
+  if(selectedDirectKey!=key){
+    selectedDirectKey=key;autoDirectAt=millis();currentMode=MODE_CONNECTING;
+    Esg14::directStation(key);return false;
+  }
+  return Esg13Direct::linked(key);
 }
 static void directStation() {
   directAttemptAt=millis(); currentMode=MODE_CONNECTING;
@@ -99,28 +129,29 @@ void begin(const Settings &settings) {
     return;
   }
 
-  attemptConnect(settings, true);
+  attemptConnect(settings, false); // Do not delay local sensing while waiting for the router.
 }
 
-void retry(const Settings &settings, bool safeRouterProbe) {
-  if (!Esg13Direct::enabled() && currentMode!=MODE_ACCESS_POINT && settings.wifiSSID[0] && directKey()) {
-    uint8_t targets=0;for(int i=0;i<MAX_BUZZER_UNITS;++i)if(settings.buzzerIps[i][0])++targets;
+void retry(const Settings &settings, bool safeRouterProbe, bool deliveryPending) {
+  if (!Esg13Direct::enabled() && currentMode!=MODE_ACCESS_POINT && settings.wifiSSID[0]) {
+    const uint8_t *first=firstConfiguredKey(settings);
+    if(!Esg14::active())selectedDirectKey=first;
     const uint32_t now=millis();
-    if(targets==1 && Esg14::eligible(directKey())) {
+    if(first && Esg14::eligible(directKey())) {
       if(Esg14::active()) {
         if(Esg14::probing()) {
           if(EsgConnectivity::hasLease() && WiFi.SSID()==settings.wifiSSID) {
             Esg14::active()=false;Esg14::probing()=false;routerLoss=Esg14Policy::Loss();currentMode=MODE_STATION;
             Serial.println(F("[HANDOVER] Router DHCP restored"));return;
           }
-          if((probeFromLinked && !safeRouterProbe) || Esg14Policy::elapsed(now,routerProbeAt,Esg14Policy::probeWindowMs)) {
+          if(deliveryPending || (probeFromLinked && !safeRouterProbe) || Esg14Policy::elapsed(now,routerProbeAt,Esg14Policy::probeWindowMs)) {
             Esg14::probing()=false;autoDirectAt=now;currentMode=MODE_CONNECTING;Esg14::directStation(directKey());
           }
           return;
         }
         const bool linked=Esg13Direct::linked(directKey());
         currentMode=linked?MODE_STATION:MODE_CONNECTING;
-        if(Esg14Policy::probeAllowed(linked,safeRouterProbe,now,routerProbeAt)) {
+        if(!deliveryPending && Esg14Policy::probeAllowed(linked,safeRouterProbe,now,routerProbeAt)) {
           routerProbeAt=now;probeFromLinked=linked;Esg14::probing()=true;attemptConnect(settings,false);return;
         }
         if(!linked && Esg14Policy::elapsed(now,autoDirectAt,Esg14Policy::directRetryMs)) {
@@ -183,7 +214,7 @@ void forceAccessPoint() {
   currentMode = apOk ? MODE_ACCESS_POINT : MODE_CONNECTING;
 
   if (apOk) {
-#if __has_include("esg_identity_secret_local.h") && __has_include("esg_tls_secret_local.h")
+#if 1 && 1
     Serial.println(F("[SETUP] Private TLS build; OLED pairing code active (10 min, 5 attempts)"));
 #else
     Serial.println(F("[SETUP] Public build: private sketch required for pairing"));

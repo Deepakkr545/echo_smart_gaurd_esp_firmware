@@ -1,12 +1,7 @@
 #pragma once
 #include <Arduino.h>
 #include <bearssl/bearssl.h>
-#if __has_include("esg_peer_table_secret_local.h")
-struct EsgPeerEntry { const char *ip; uint8_t key[32]; };
-#include "esg_peer_table_secret_local.h"
-#else
-#include "esg_peer_secret_local.h"
-#endif
+#include "esg_runtime_provision.h"
 
 namespace EsgPeer {
 static String hex(const uint8_t *bytes, size_t size) {
@@ -42,14 +37,8 @@ static String mac(const uint8_t *secret, const String &message) {
   br_hmac_out(&ctx, digest);
   return hex(digest, sizeof(digest));
 }
-static const uint8_t *keyFor(const String &ip) {
-#if __has_include("esg_peer_table_secret_local.h")
-  for (size_t i = 0; i < sizeof(ESG_PEERS)/sizeof(ESG_PEERS[0]); ++i)
-    if (ip == ESG_PEERS[i].ip) return ESG_PEERS[i].key;
-  return nullptr;
-#else
-  return ip == ESG_PEER_BUZZER_IP ? ESG_PEER_KEY : nullptr;
-#endif
+static const uint8_t *keyFor(const String &label) {
+  const auto *p=EsgRuntime::peerByLabel(label);return p?p->key:nullptr;
 }
 static String field(const String &s) { return String(s.length()) + ":" + s; }
 static int digit(char c) {

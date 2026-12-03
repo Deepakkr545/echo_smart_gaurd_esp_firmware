@@ -6,14 +6,16 @@
 
 */
 
-#if !__has_include("esg_tls_secret_local.h") || !__has_include("esg_identity_secret_local.h") || !__has_include("esg_peer_table_secret_local.h") || !__has_include("esg_peer_tls_secret_local.h")
+#if !1 || !1 || !1 || !1
 #error "ESG production Sensor requires local TLS, identity and peer material; no HTTP fallback"
 #endif
 #include "config.h"
+#include "esg_runtime_provision.h"
 #include "esg_part15_policy.h"
 #include "display.h"
 #include "sensor.h"
 #include "storage.h"
+#include "esg_atomic_record.h"
 #include "wifi.h"
 #include "calibration.h"
 #include "alarm.h"
@@ -26,7 +28,7 @@
 #include "esg_part06_serial.h"
 #include <time.h>
 #include <EEPROM.h>
-#if __has_include("esg_identity_secret_local.h") && __has_include("esg_tls_secret_local.h")
+#if 1 && 1
 #include "esg_identity_protocol.h"
 #endif
 
@@ -80,6 +82,7 @@ struct BootCycleData {
   uint8_t magic;
   uint8_t count;
 };
+static Esg18::AtomicRecord<BootCycleData,0x455319BCUL> bootRecord("/esg-boot19.bin","/esg-boot19.tmp");
 
 bool forceApModeRequested = false;
 unsigned long bootMillisMark = 0;
@@ -88,7 +91,9 @@ bool bootCycleCounterCleared = false;
 void checkRapidBootCycle() {
   static_assert(BOOTCYCLE_EEPROM_ADDR + sizeof(BootCycleData) <= BOOTCYCLE_EEPROM_SIZE, "Boot counter out of range");
   BootCycleData data;
-  EEPROM.get(BOOTCYCLE_EEPROM_ADDR, data);
+  const auto state=bootRecord.read(data);
+  if(state==Esg18::ReadResult::Missing)EEPROM.get(BOOTCYCLE_EEPROM_ADDR,data);
+  else if(state!=Esg18::ReadResult::Valid){bootCycleCounterCleared=true;Serial.println(F("[BOOTCYCLE] Counter inaccessible; use physical setup command"));return;}
   if (data.magic != BOOTCYCLE_MAGIC) {
     data.magic = BOOTCYCLE_MAGIC;
     data.count = 0;
@@ -103,8 +108,7 @@ void checkRapidBootCycle() {
     Serial.println(F("[BOOTCYCLE] 3 rapid power-cycles detected — will force Access Point (WiFi setup) mode."));
   }
 
-  EEPROM.put(BOOTCYCLE_EEPROM_ADDR, data);
-  // Committed together with boot history before normal startup.
+  if(!bootRecord.commit(data)){forceApModeRequested=false;bootCycleCounterCleared=true;Serial.println(F("[BOOTCYCLE] Atomic count commit failed"));return;}
   bootMillisMark = millis();
 }
 
@@ -114,9 +118,8 @@ void clearBootCycleCounterIfStable() {
   BootCycleData data;
   data.magic = BOOTCYCLE_MAGIC;
   data.count = 0;
-  EEPROM.put(BOOTCYCLE_EEPROM_ADDR, data);
-  bootCycleCounterCleared = true; // no flash-erase retry storm on failure
-  if (!Storage::save(settings)) { Serial.println(F("[BOOTCYCLE] Counter clear failed")); return; }
+  bootCycleCounterCleared=true;
+  if(!bootRecord.commit(data)){Serial.println(F("[BOOTCYCLE] Counter clear failed"));return;}
   Serial.println(F("[BOOTCYCLE] Stable for 10s — rapid-restart counter reset to 0."));
 }
 
@@ -136,6 +139,9 @@ void setup() {
 #endif
   Serial.begin(SERIAL_BAUD_RATE);
   delay(200); // Give the serial monitor time to attach after upload
+  if(!EsgRuntime::begin()){
+    displayAvailable=Display::begin();if(displayAvailable)Display::showMessage("PROVISION REQUIRED","Factory USB only");return;
+  }
 
 
   Serial.println();
@@ -230,23 +236,18 @@ void setup() {
   } else {
     WiFiManager::begin(settings);
   }
-  if (WiFiManager::isConnected()) {
-    Stats::recordWifiConnected();
-    Alarm::announceNow(settings); // Push identity to buzzers immediately (was: wait up to 60s)
-  }
 
   if (!Esg13Direct::enabled()) DashboardServer::begin(&settings, &armed, &armedByNightMode, &lastDistanceCm,
                           &emergencyStopActive, &emergencyStopStartMillis, &muteStartMillis);
-#if __has_include("esg_tls_secret_local.h")
+#if 1
   String dashboardUrl = "https://" + WiFiManager::getIPAddress();
 #else
   String dashboardUrl = "http://" + WiFiManager::getIPAddress();
 #endif
   if(Esg13Direct::enabled())Serial.println(F("[DIRECT BENCH] Dashboard and Internet unavailable; peer alarm transport only"));
   else {
-    Serial.print(F("[MAIN] Dashboard available at: "));
+    Serial.print(F("[MAIN] Dashboard transport starting; current address: "));
     Serial.println(dashboardUrl);
-    Notify::sendTextMessage("✅ A Sensor device is back online\n\nDashboard: " + dashboardUrl);
   }
 
   if (!Esg13Direct::enabled() && (WiFiManager::getMode() != WiFiManager::MODE_ACCESS_POINT || settings.wifiSSID[0] != 0)) {
@@ -295,6 +296,7 @@ void checkSerialCommands() {
 
   String line;
   if (!Esg06::readSerialLine(line)) return;
+  if(line=="ESG_FACTORY_STATUS"){EsgRuntime::printStatus();return;}
 
   if (line.length() == 0) {
     return;
@@ -369,7 +371,7 @@ void checkSerialCommands() {
     return;
   }
   if (line == "RESETLOGIN") {
-#if __has_include("esg_identity_secret_local.h") && __has_include("esg_tls_secret_local.h")
+#if 1 && 1
     strncpy(settings.dashboardUsername, "admin", sizeof(settings.dashboardUsername)-1);
     EsgIdentity::sign("esg-admin-v1").substring(0,20).toCharArray(settings.dashboardPassword, sizeof(settings.dashboardPassword));
     Serial.println(Storage::save(settings) ? "[AUTH] Private factory login restored" : "[AUTH] Persistence failed");
@@ -475,10 +477,12 @@ static void serviceGrace() {
   }
 }
 void loop() {
+  if(!EsgRuntime::ready()){EsgRuntime::service();return;}
   if (Storage::needsRecovery()) {
     String command;
     if (Esg06::readSerialLine(command)) {
-      if(command=="RECOVERY_STATUS") Serial.println(F("CONFIG_INVALID NOT_PROTECTING NO_WRITES"));
+      if(command=="ESG_FACTORY_STATUS")EsgRuntime::printStatus();
+      else if(command=="RECOVERY_STATUS") Serial.println(F("CONFIG_INVALID NOT_PROTECTING NO_WRITES"));
       else if(command=="RECOVERY_REBOOT") ESP.restart();
       else {
         uint8_t version=0; String tag;
@@ -491,7 +495,16 @@ void loop() {
     delay(10); return;
   }
   serviceGrace();
-  WiFiManager::retry(settings,!armed && !Alarm::isActive() && !Alarm::deliveryPending());       // Keeps trying the saved network forever if disconnected — never auto-AP
+  WiFiManager::retry(settings,!armed && !Alarm::isActive() && !Alarm::deliveryPending(),Alarm::deliveryPending());
+  static bool wasPeerConnected=false, bootNoticeQueued=false;
+  const bool peerConnected=WiFiManager::isConnected();
+  if(peerConnected && !wasPeerConnected) { Stats::recordWifiConnected(); Alarm::announceNow(settings); }
+  wasPeerConnected=peerConnected;
+  if(!bootNoticeQueued && peerConnected && !Esg13Direct::enabled() && !Esg14::active() &&
+      WiFiManager::getMode()==WiFiManager::MODE_STATION) {
+    bootNoticeQueued=true;
+    Notify::sendTextMessage("✅ A Sensor device is back online\n\nDashboard: https://" + WiFiManager::getIPAddress());
+  }
   clearBootCycleCounterIfStable();    // Clears the rapid-power-cycle counter once we've been up 10s
 
   // --- OLED self-heal ---

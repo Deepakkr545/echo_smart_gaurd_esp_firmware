@@ -3,6 +3,9 @@
 #include <ESP8266WiFi.h>
 #include <WiFiClientSecure.h>
 #include "telegram_trust_anchor.h"
+#include "esg_telegram_delivery.h"
+#include <memory>
+#include <new>
 namespace EsgP01Notify {
 inline String encode(const String &raw) {
   String out; const char hex[] = "0123456789ABCDEF";
@@ -15,39 +18,41 @@ inline String encode(const String &raw) {
 }
 // Existing known TLS record profile retained; verify MFLN and heap on hardware.
 // A synchronous DNS/TCP/TLS connection is NOT a real-time bound.
-inline bool sendOne(const String &token,const String &chat,const String &text) {
-  if (WiFi.status()!=WL_CONNECTED || ESP.getFreeHeap()<9000) return false;
+inline EsgDelivery::Outcome sendOne(const String &token,const String &chat,const String &text) {
+  using EsgDelivery::Outcome;
+  if (WiFi.status()!=WL_CONNECTED || ESP.getFreeHeap()<9000) return Outcome::NotSent;
   BearSSL::X509List trust(ESG_TELEGRAM_ROOT_CA);
   BearSSL::WiFiClientSecure client;
-  if (!client.setSSLVersion(BR_TLS12,BR_TLS12)) return false;
+  if (!client.setSSLVersion(BR_TLS12,BR_TLS12)) return Outcome::NotSent;
   client.setTrustAnchors(&trust); client.setBufferSizes(512,512); client.setTimeout(2200);
-  if (!client.connect("api.telegram.org",443)) { client.stop(); return false; }
+  if (!client.connect("api.telegram.org",443)) { client.stop(); return Outcome::NotSent; }
   // BearSSL resets its read timeout after the handshake in core 3.1.2.
   client.setTimeout(2200);
   const String path=String("/bot")+token+"/sendMessage?chat_id="+encode(chat)+"&text="+encode(text);
-  client.print(String("GET ")+path+" HTTP/1.1\r\nHost: api.telegram.org\r\nConnection: close\r\n\r\n");
-  String line, body; bool status=false, headers=true, first=true;
+  // Allocate and validate the bounded response buffer before sending any bytes.
+  // A complete Content-Length/chunked response is required; do not replay ambiguous sends.
+  constexpr size_t cap=4096;
+  if(ESP.getFreeHeap()<cap+1800) { client.stop(); return Outcome::NotSent; }
+  std::unique_ptr<char[]> buffer(new(std::nothrow) char[cap]);
+  std::unique_ptr<EsgDelivery::Response> response(buffer ? new(std::nothrow) EsgDelivery::Response(buffer.get(),cap) : nullptr);
+  if(!response || !path.length()) { client.stop(); return Outcome::NotSent; }
+  String request;
+  if(!request.reserve(path.length()+96) || !request.concat("GET ") || !request.concat(path) ||
+     !request.concat(" HTTP/1.0\r\nHost: api.telegram.org\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n")) {
+    client.stop(); return Outcome::NotSent;
+  }
   const unsigned long start=millis();
-  while ((client.connected()||client.available()) && millis()-start<2200UL) {
-    while (client.available() && millis()-start<2200UL) {
-      const int v=client.read(); if(v<0) break; const char c=char(v);
-      if(headers) {
-        if(c=='\n') {
-          if(first) { status=line.startsWith("HTTP/1.1 200 ")||line.startsWith("HTTP/1.0 200 "); first=false; }
-          else if(line.length()==0) headers=false;
-          line="";
-        } else if(c!='\r') { if(line.length()>=512) { client.stop(); return false; } line+=c; }
-      } else {
-        if(c!=' '&&c!='\t'&&c!='\r'&&c!='\n') body+=c;
-        if(body.startsWith("{\"ok\":true,") || body=="{\"ok\":true}") { client.stop(); return status; }
-        if(body.length()>=256) { client.stop(); return false; }
-      }
+  if(client.print(request)!=request.length()) { client.stop(); return Outcome::Uncertain; }
+  while (!response->finished() && (client.connected()||client.available()) && millis()-start<2200UL) {
+    while (!response->finished() && client.available() && millis()-start<2200UL) {
+      const int v=client.read(); if(v<0) break; response->feed(char(v));
     }
     yield();
   }
-  client.stop(); return false;
+  const bool ok=response->confirmed();
+  client.stop(); return ok?Outcome::Confirmed:Outcome::Uncertain;
 }
-struct Job { String text; bool priority=false; uint8_t next=0; uint32_t queuedAt=0; };
+struct Job { String text; bool priority=false; uint8_t next=0, preSendFailures=0; uint32_t queuedAt=0; };
 class Queue {
   Job jobs[3]; uint8_t used=0; String token, chats[3];
   uint32_t lastAttempt=0; bool attempted=false; bool lastPriority=false;
@@ -72,7 +77,7 @@ public:
     // job retains its recipient cursor when moved, so no recipient is replayed.
     uint8_t at=used;
     if(priority) { while(at>0 && !jobs[at-1].priority) { jobs[at]=jobs[at-1]; --at; } }
-    jobs[at].text=text; jobs[at].priority=priority; jobs[at].next=0;
+    jobs[at].text=text; jobs[at].priority=priority; jobs[at].next=0; jobs[at].preSendFailures=0;
     jobs[at].queuedAt=millis(); ++used; return true;
   }
   bool pending() const { return used!=0; }
@@ -92,7 +97,7 @@ public:
     return expired;
   }
   bool deliveredPriority() const { return lastPriority; }
-  // 0=no attempt, 1=confirmed success, -1=failure/uncertain. Never replay.
+  // 0=no final outcome, 1=confirmed success, -1=failure/uncertain. Retry only definitely unsent attempts.
   int tick(const char*t,const char*a,const char*b,const char*c) {
     if(!sync(t,a,b,c)||!used)return 0;
     const uint32_t now=millis();
@@ -107,9 +112,13 @@ public:
     const uint32_t age=uint32_t(now-jobs[0].queuedAt);
     String message=jobs[0].text;
     if(age>=15000UL) message+=String("\n\nDelayed notification: queued ")+String(age/1000UL)+" seconds ago. Check current state.";
-    const bool ok=sendOne(token,chats[jobs[0].next++],message);
+    const auto outcome=sendOne(token,chats[jobs[0].next],message);
     lastAttempt=millis();
-    if(jobs[0].next==3)pop(); return ok?1:-1;
+    if(outcome==EsgDelivery::Outcome::NotSent && EsgDelivery::retryBeforeSend(outcome,++jobs[0].preSendFailures)) return 0;
+    jobs[0].preSendFailures=0;
+    ++jobs[0].next;
+    if(jobs[0].next==3)pop();
+    return outcome==EsgDelivery::Outcome::Confirmed?1:-1;
   }
 };
 }

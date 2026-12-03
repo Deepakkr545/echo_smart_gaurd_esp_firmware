@@ -1,11 +1,7 @@
 #pragma once
 #include <Arduino.h>
 #include <bearssl/bearssl.h>
-#include "esg_peer_secret_local.h"
-// Optional physically provisioned distinct keys; no automatic key creation.
-#if __has_include("esg_sensor_peer_keys_local.h")
-#include "esg_sensor_peer_keys_local.h"
-#endif
+#include "esg_runtime_provision.h"
 
 namespace EsgPeer {
 static String hex(const uint8_t *bytes, size_t size) {
@@ -31,22 +27,9 @@ static String nonce() {
   ESP.random(bytes, sizeof(bytes));
   return hex(bytes, sizeof(bytes));
 }
-static size_t keyCount() {
-#if __has_include("esg_sensor_peer_keys_local.h")
-  static_assert(sizeof(ESG_SENSOR_PEER_KEYS)/sizeof(ESG_SENSOR_PEER_KEYS[0])>=1 && sizeof(ESG_SENSOR_PEER_KEYS)/sizeof(ESG_SENSOR_PEER_KEYS[0])<=5,"Invalid Sensor key count");
-  static_assert(sizeof(ESG_SENSOR_PEER_KEYS[0])==32,"Invalid Sensor key size");
-  return sizeof(ESG_SENSOR_PEER_KEYS)/sizeof(ESG_SENSOR_PEER_KEYS[0]);
-#else
-  return 1;
-#endif
-}
+static size_t keyCount() { return EsgRuntime::peerCount(); }
 static const uint8_t *keyAt(int index) {
-  if (index<0 || static_cast<size_t>(index)>=keyCount()) return nullptr;
-#if __has_include("esg_sensor_peer_keys_local.h")
-  return ESG_SENSOR_PEER_KEYS[index];
-#else
-  return ESG_PEER_KEY;
-#endif
+  const auto *p=index<0?nullptr:EsgRuntime::peer(static_cast<size_t>(index));return p?p->key:nullptr;
 }
 static String macFor(int index,const String &message) {
   const uint8_t *secret=keyAt(index);

@@ -1,7 +1,7 @@
 #pragma once
 #include <Arduino.h>
 #include <bearssl/bearssl.h>
-#include "esg_identity_secret_local.h"
+#include "esg_runtime_provision.h"
 namespace EsgIdentity {
 static bool validNonce(const String &s) {
   if (s.length() != 32) return false;
@@ -9,10 +9,11 @@ static bool validNonce(const String &s) {
   return true;
 }
 static String sign(const String &msg) {
+  if(!EsgRuntime::ready())return String();
   br_hmac_key_context key;
   br_hmac_context ctx;
   uint8_t digest[32];
-  br_hmac_key_init(&key, &br_sha256_vtable, ESG_IDENTITY_KEY, sizeof(ESG_IDENTITY_KEY));
+  br_hmac_key_init(&key, &br_sha256_vtable, EsgRuntime::identityKey, sizeof(EsgRuntime::identityKey));
   br_hmac_init(&ctx, &key, sizeof(digest));
   br_hmac_update(&ctx, msg.c_str(), msg.length());
   br_hmac_out(&ctx, digest);

@@ -1,5 +1,6 @@
 #include "esg_part14_auto.h"
 #include "esg_part15_policy.h"
+#include "esg_live_config_guard.h"
 #include "esg_connectivity.h"
 #include "esg_part06_web_policy.h"
 #include "webserver.h"
@@ -15,15 +16,13 @@
 #include <ESP8266WebServer.h>
 #include <time.h>
 
-#if __has_include("esg_identity_secret_local.h")
+#if 1
 #include "esg_identity_protocol.h"
 #endif
-#if __has_include("esg_tls_secret_local.h")
+#if 1
 #include <ESP8266WebServerSecure.h>
 #include <WiFiUdp.h>
-#include "esg_tls_secret_local.h"
-static BearSSL::X509List esgTlsCert(ESG_TLS_CERT);
-static BearSSL::PrivateKey esgTlsKey(ESG_TLS_KEY);
+#include "esg_runtime_provision.h"
 static BearSSL::ESP8266WebServerSecure httpServer(443);
 // Four bounded session slots (100 bytes each); reduce app/peer session eviction.
 static BearSSL::ServerSessions esgLanTlsSessions(4);
@@ -47,7 +46,7 @@ static void esgLanHint(bool ap) {
 #else
 static ESP8266WebServer httpServer(80);
 #endif
-#if __has_include("esg_tls_secret_local.h") && __has_include("esg_ota_public_key.h")
+#if 1 && __has_include("esg_ota_public_key.h")
 #define ESG_MAINTENANCE_ROLE "sensor"
 #include "esg_maintenance_ota.h"
 #endif
@@ -875,7 +874,7 @@ button,.btn{touch-action:manipulation}
   <div class="card">
     <div class="card-hd"><h3><svg class="i"><use href="#ic-siren"/></svg> Buzzer units (up to 5)</h3></div>
     <div class="field">
-      <textarea id="buzzerIpList" rows="4" placeholder="One IP per line, e.g.:&#10;192.168.1.45&#10;192.168.1.46"></textarea>
+      <textarea id="buzzerIpList" rows="4" placeholder="One factory-provisioned peer address or slot per line"></textarea>
     </div>
     <div class="form-actions">
       <button class="btn btn-primary" onclick="saveBuzzerIps()"><svg class="i i-sm"><use href="#ic-save"/></svg> Save buzzer units</button>
@@ -3262,9 +3261,9 @@ static void handleStatus() {
   json += "\"buildId\":\"" + String(ESG_BUILD_ID) + "\",";
   json += "\"buildRole\":\"sensor\",";
   json += "\"cpuMHz\":" + String(ESP.getCpuFreqMHz()) + ",";
-#if __has_include("esg_peer_table_secret_local.h")
+#if 1
   json += "\"peerAuthMode\":\"multi-peer-hmac-candidate\",";
-#elif __has_include("esg_peer_secret_local.h")
+#elif 0
   json += "\"peerAuthMode\":\"provisioned-hmac-candidate\",";
 #else
   json += "\"peerAuthMode\":\"unprovisioned-blocked\",";
@@ -3345,7 +3344,7 @@ static void handleStatus() {
     for (int i = 0; i < MAX_BUZZER_UNITS; i++) {
       if (strlen(gSettings->buzzerIps[i]) == 0) continue;
       if (!first) { ipsArr += ","; reachArr += ","; sinceArr += ","; hist1Arr += ","; hist2Arr += ","; }
-      ipsArr += "\"" + esgJsonEscape(String(gSettings->buzzerIps[i])) + "\"";
+      ipsArr += "\"" + esgJsonEscape(Alarm::peerDisplayAddress(String(gSettings->buzzerIps[i]))) + "\"";
       reachArr += Alarm::isBuzzerSlotReachable(i) ? "true" : "false";
       sinceArr += String((long)Alarm::getBuzzerConnectedSince(i));
 
@@ -3393,7 +3392,7 @@ static void handleStatus() {
 extern unsigned long entryGraceUntilMillis;
 extern unsigned long exitGraceUntilMillis;
 extern bool exitGraceConfirmPending;
-#if __has_include("esg_identity_secret_local.h")
+#if 1
 static String esgControlNonce;
 static unsigned long esgControlAt = 0;
 static String esgControlAction;
@@ -3413,13 +3412,13 @@ static void esgControlReply(int code, const char *message) {
 static void esgControlReply(int code, const char *message) { httpServer.send(code, "text/plain", message); }
 #endif
 static bool esgControlAuth() {
-#if __has_include("esg_identity_secret_local.h")
+#if 1
   if (esgControlAuthorized) return true;
 #endif
   return checkAuth();
 }
 static bool esgSilentControl() {
-#if __has_include("esg_identity_secret_local.h")
+#if 1
   if (esgControlAuthorized) return esgControlSilent;
 #endif
   return httpServer.hasArg("silent");
@@ -3427,7 +3426,10 @@ static bool esgSilentControl() {
 
 static void handleArm() { if (!esgControlAuth()) return;
   bool wasArmed = *gArmed;
-  *gArmed = true; *gArmedByNightMode = false; gSettings->armed = true; if (!Storage::save(*gSettings)) { esgControlReply(503, "Persistence failed; RAM state may have changed"); return; }
+  const bool priorSavedArmed=gSettings->armed;
+  gSettings->armed=true;
+  if (!Storage::save(*gSettings)) { gSettings->armed=priorSavedArmed; esgControlReply(503, "Persistence failed; live arm state unchanged; recovery required"); return; }
+  *gArmed=true; *gArmedByNightMode=false;
   esgControlReply(200, "OK");
   bool silent = esgSilentControl(); // set by the app during a mode-change, which sends its own single consolidated message instead
   if (!wasArmed) {
@@ -3445,7 +3447,10 @@ static void handleArm() { if (!esgControlAuth()) return;
 }
 static void handleDisarm() { if (!esgControlAuth()) return;
   bool wasArmed = *gArmed;
-  *gArmed = false; *gArmedByNightMode = false; gSettings->armed = false; if (!Storage::save(*gSettings)) { esgControlReply(503, "Persistence failed; RAM state may have changed"); return; }
+  const bool priorSavedArmed=gSettings->armed;
+  gSettings->armed=false;
+  if (!Storage::save(*gSettings)) { gSettings->armed=priorSavedArmed; esgControlReply(503, "Persistence failed; live arm state unchanged; recovery required"); return; }
+  *gArmed=false; *gArmedByNightMode=false;
   esgControlReply(200, "OK");
   bool silent = esgSilentControl();
   // Cancel any pending exit-delay window or entry-delay grace period —
@@ -3466,26 +3471,28 @@ static void handleDisarm() { if (!esgControlAuth()) return;
 // Master toggle for the "Other Notifications" category (everything
 // except security alerts, which always go through regardless).
 static void handleSetNotifyOther() { if (!checkAuth()) return;
-  if (!httpServer.hasArg("value")) { httpServer.send(400,"text/plain","Missing value"); return; }
+  if (httpServer.args()!=1 || !httpServer.hasArg("value") || (httpServer.arg("value")!="0" && httpServer.arg("value")!="1")) {
+    httpServer.send(400,"text/plain","Expected exactly one value: 0 or 1"); return;
+  }
+  const bool prior=gSettings->notifyOtherEnabled;
   gSettings->notifyOtherEnabled = httpServer.arg("value") == "1";
-  if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; RAM state may have changed"); return; }
+  if (!Storage::save(*gSettings)) { gSettings->notifyOtherEnabled=prior; httpServer.send(503,"text/plain","Persistence failed; recovery required"); return; }
   httpServer.send(200,"text/plain","OK");
 }
 // Lets the app set a custom Night Mode window (default 22:00-07:00)
 // instead of the old fixed hours, applied on every saved device at
 // once from Settings.
 static void handleSetNightSchedule() { if (!checkAuth()) return;
-  if (!httpServer.hasArg("start") || !httpServer.hasArg("end")) {
-    httpServer.send(400,"text/plain","Missing start/end"); return;
+  unsigned startHr=0,endHr=0;
+  if (httpServer.args()!=2 || !httpServer.hasArg("start") || !httpServer.hasArg("end") ||
+      !Esg15::unsignedField(httpServer.arg("start").c_str(),23,startHr) ||
+      !Esg15::unsignedField(httpServer.arg("end").c_str(),23,endHr)) {
+    httpServer.send(400,"text/plain","Expected start/end hours 0-23"); return;
   }
-  int startHr = httpServer.arg("start").toInt();
-  int endHr = httpServer.arg("end").toInt();
-  if (startHr < 0 || startHr > 23 || endHr < 0 || endHr > 23) {
-    httpServer.send(400,"text/plain","Hours must be 0-23"); return;
-  }
+  const uint8_t priorStart=gSettings->nightStartHour,priorEnd=gSettings->nightEndHour;
   gSettings->nightStartHour = (uint8_t)startHr;
   gSettings->nightEndHour = (uint8_t)endHr;
-  if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; RAM state may have changed"); return; }
+  if (!Storage::save(*gSettings)) { gSettings->nightStartHour=priorStart; gSettings->nightEndHour=priorEnd; httpServer.send(503,"text/plain","Persistence failed; recovery required"); return; }
   httpServer.send(200,"text/plain","OK");
 }
 // Combined authenticated mode application: one save, no per-step WAN work.
@@ -3498,12 +3505,18 @@ static void handleApplyMode() { if (!checkAuth()) return;
   const bool wasArmed = *gArmed;
   const bool targetArmed = value == "red_alert" || value == "test";
   const bool changed = String(gSettings->currentMode) != value;
-  *gArmed = targetArmed;
-  *gArmedByNightMode = false;
+  const bool priorArmed=gSettings->armed,priorNight=gSettings->nightMode,priorEnabled=gSettings->alarmEnabled;
+  char priorMode[sizeof(gSettings->currentMode)]; memcpy(priorMode,gSettings->currentMode,sizeof(priorMode));
   gSettings->armed = targetArmed;
   gSettings->nightMode = value == "home";
   if (value != "off") gSettings->alarmEnabled = true;
   value.toCharArray(gSettings->currentMode, sizeof(gSettings->currentMode));
+  if (!Storage::save(*gSettings)) {
+    gSettings->armed=priorArmed; gSettings->nightMode=priorNight; gSettings->alarmEnabled=priorEnabled;
+    memcpy(gSettings->currentMode,priorMode,sizeof(priorMode));
+    httpServer.send(503,"text/plain","Persistence failed; live mode unchanged; recovery required"); return;
+  }
+  *gArmed=targetArmed; *gArmedByNightMode=false;
   Notify::setTestMode(value == "test");
   if (!targetArmed) { exitGraceUntilMillis = 0; exitGraceConfirmPending = false; entryGraceUntilMillis = 0; }
   else if (!wasArmed && gSettings->exitDelaySec > 0) {
@@ -3511,19 +3524,26 @@ static void handleApplyMode() { if (!checkAuth()) return;
     if (exitGraceUntilMillis == 0) exitGraceUntilMillis = 1;
     exitGraceConfirmPending = false;
   }
-  if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; RAM state may have changed"); return; }
   httpServer.send(200,"text/plain","OK");
   if (changed) Notify::sendTextMessage("Mode Activated: " + value);
 }
 static void handleSetMode() { if (!checkAuth()) return;
+  for(unsigned i=0;i<httpServer.args();++i) {
+    const String arg=httpServer.argName(i);
+    if (arg!="value") { httpServer.send(400,"text/plain","Unexpected configuration argument"); return; }
+    for(unsigned j=0;j<i;++j) if (httpServer.argName(j)==arg) { httpServer.send(400,"text/plain","Duplicate configuration argument"); return; }
+  }
   if (!httpServer.hasArg("value")) { httpServer.send(400,"text/plain","Missing value"); return; }
   String value = httpServer.arg("value");
-  if (value.length() == 0 || value.length() >= sizeof(gSettings->currentMode)) {
+  if (value != "off" && value != "home" && value != "red_alert" && value != "test") {
     httpServer.send(400,"text/plain","Invalid value"); return;
   }
   bool changed = String(gSettings->currentMode) != value;
+  Esg17::LiveConfigGuard<Settings> configGuard(*gSettings);
+  if (!configGuard.ready()) { httpServer.send(503,"text/plain","Insufficient memory; configuration unchanged"); return; }
   value.toCharArray(gSettings->currentMode, sizeof(gSettings->currentMode));
-  if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; RAM state may have changed"); return; }
+  if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; live configuration restored; recovery required"); return; }
+  configGuard.commit();
   httpServer.send(200,"text/plain","OK");
   if (!changed) return; // re-applying the same mode you're already in, nothing new to report
   String label = value == "off" ? "Off" : value == "home" ? "Home" :
@@ -3550,14 +3570,14 @@ static void handlePanic() { if (!checkAuth()) return;
   Notify::sendTextMessage("🆘 PANIC BUTTON PRESSED\n\nManually triggered from the app. Check peer delivery and physical buzzer output.\n\nTime: " + Notify::currentTimeString(), true, true);
 }
 static void handleStop() { if (!checkAuth()) return; Alarm::emergencyStop(*gSettings); sendAlarmDeliveryResult(); }
-static void handleBuzzerOn() { if (!checkAuth()) return; gSettings->buzzerMasterEnabled = true; if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; RAM state may have changed"); return; } httpServer.send(200,"text/plain","OK"); }
-static void handleBuzzerOff() { if (!checkAuth()) return; gSettings->buzzerMasterEnabled = false; if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; RAM state may have changed"); return; } httpServer.send(200,"text/plain","OK"); }
+static void handleBuzzerOn() { if (!checkAuth()) return; const bool prior=gSettings->buzzerMasterEnabled; gSettings->buzzerMasterEnabled = true; if (!Storage::save(*gSettings)) { gSettings->buzzerMasterEnabled=prior; httpServer.send(503,"text/plain","Persistence failed; recovery required"); return; } httpServer.send(200,"text/plain","OK"); }
+static void handleBuzzerOff() { if (!checkAuth()) return; const bool prior=gSettings->buzzerMasterEnabled; gSettings->buzzerMasterEnabled = false; if (!Storage::save(*gSettings)) { gSettings->buzzerMasterEnabled=prior; httpServer.send(503,"text/plain","Persistence failed; recovery required"); return; } httpServer.send(200,"text/plain","OK"); }
 static void handleOledOn() { if (!checkAuth()) return;
-  gSettings->oledOn = true; if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; RAM state may have changed"); return; } Display::setPower(true);
+  const bool prior=gSettings->oledOn; gSettings->oledOn = true; if (!Storage::save(*gSettings)) { gSettings->oledOn=prior; httpServer.send(503,"text/plain","Persistence failed; recovery required"); return; } Display::setPower(true);
   httpServer.send(200,"text/plain","OK");
 }
 static void handleOledOff() { if (!checkAuth()) return;
-  gSettings->oledOn = false; if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; RAM state may have changed"); return; } Display::setPower(false);
+  const bool prior=gSettings->oledOn; gSettings->oledOn = false; if (!Storage::save(*gSettings)) { gSettings->oledOn=prior; httpServer.send(503,"text/plain","Persistence failed; recovery required"); return; } Display::setPower(false);
   httpServer.send(200,"text/plain","OK");
 }
 static void handleRestart() { if (!checkAuth()) return;
@@ -3641,34 +3661,50 @@ static void handleSetSkin() { if (!checkAuth()) return;
 }
 
 static void handleSetDeviceInfo() { if (!checkAuth()) return;
+  for(unsigned i=0;i<httpServer.args();++i) {
+    const String arg=httpServer.argName(i);
+    if (arg!="name" && arg!="id") { httpServer.send(400,"text/plain","Unexpected configuration argument"); return; }
+    for(unsigned j=0;j<i;++j) if (httpServer.argName(j)==arg) { httpServer.send(400,"text/plain","Duplicate configuration argument"); return; }
+  }
   if (!httpServer.hasArg("name") || !httpServer.hasArg("id")) {
     httpServer.send(400,"text/plain","Missing fields"); return;
   }
   String name = httpServer.arg("name");
   String id = httpServer.arg("id");
-  if (name.length()==0 || name.length()>=sizeof(gSettings->deviceName) ||
+  if (!Esg17::cleanText(name) || !Esg17::cleanText(id) || name.length()==0 || name.length()>=sizeof(gSettings->deviceName) ||
       id.length()==0 || id.length()>=sizeof(gSettings->deviceId)) {
     httpServer.send(400,"text/plain","Empty or too long"); return;
   }
+  Esg17::LiveConfigGuard<Settings> configGuard(*gSettings);
+  if (!configGuard.ready()) { httpServer.send(503,"text/plain","Insufficient memory; configuration unchanged"); return; }
   name.toCharArray(gSettings->deviceName, sizeof(gSettings->deviceName));
   id.toCharArray(gSettings->deviceId, sizeof(gSettings->deviceId));
-  if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; RAM state may have changed"); return; }
+  if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; live configuration restored; recovery required"); return; }
+  configGuard.commit();
   httpServer.send(200,"text/plain","OK");
 }
 
 static void handleSetAuth() { if (!checkAuth()) return;
+  for(unsigned i=0;i<httpServer.args();++i) {
+    const String arg=httpServer.argName(i);
+    if (arg!="username" && arg!="password") { httpServer.send(400,"text/plain","Unexpected configuration argument"); return; }
+    for(unsigned j=0;j<i;++j) if (httpServer.argName(j)==arg) { httpServer.send(400,"text/plain","Duplicate configuration argument"); return; }
+  }
   if (!httpServer.hasArg("username") || !httpServer.hasArg("password")) {
     httpServer.send(400,"text/plain","Missing fields"); return;
   }
   String user = httpServer.arg("username");
   String pass = httpServer.arg("password");
-  if (user.length()==0 || user.length()>=sizeof(gSettings->dashboardUsername) ||
-      pass.length()==0 || pass.length()>=sizeof(gSettings->dashboardPassword)) {
+  if (!Esg17::cleanText(user) || !Esg17::cleanText(pass) || user.length()==0 || user.length()>=sizeof(gSettings->dashboardUsername) ||
+      pass.length()<12 || pass.length()>=sizeof(gSettings->dashboardPassword)) {
     httpServer.send(400,"text/plain","Empty or too long"); return;
   }
+  Esg17::LiveConfigGuard<Settings> configGuard(*gSettings);
+  if (!configGuard.ready()) { httpServer.send(503,"text/plain","Insufficient memory; configuration unchanged"); return; }
   user.toCharArray(gSettings->dashboardUsername, sizeof(gSettings->dashboardUsername));
   pass.toCharArray(gSettings->dashboardPassword, sizeof(gSettings->dashboardPassword));
-  if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; RAM state may have changed"); return; }
+  if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; live configuration restored; recovery required"); return; }
+  configGuard.commit();
   httpServer.send(200,"text/plain","OK");
   Notify::sendTextMessage("🔐 Dashboard Login Updated\n\nUsername: " + user + "\n(Password changed — not shown for security.)");
 }
@@ -3700,17 +3736,30 @@ static void handleFactoryReset() { if (!checkAuth()) return;
 }
 
 static void handleSetSiblings() { if (!checkAuth()) return;
+  for(unsigned i=0;i<httpServer.args();++i) {
+    const String arg=httpServer.argName(i);
+    if (arg!="list") { httpServer.send(400,"text/plain","Unexpected configuration argument"); return; }
+    for(unsigned j=0;j<i;++j) if (httpServer.argName(j)==arg) { httpServer.send(400,"text/plain","Duplicate configuration argument"); return; }
+  }
   if (!httpServer.hasArg("list")) { httpServer.send(400,"text/plain","Missing list"); return; }
   String list = httpServer.arg("list");
   if (list.length() >= sizeof(gSettings->siblingDevices)) {
     httpServer.send(400,"text/plain","Too long — remove a device or shorten entries"); return;
   }
+  Esg17::LiveConfigGuard<Settings> configGuard(*gSettings);
+  if (!configGuard.ready()) { httpServer.send(503,"text/plain","Insufficient memory; configuration unchanged"); return; }
   list.toCharArray(gSettings->siblingDevices, sizeof(gSettings->siblingDevices));
-  if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; RAM state may have changed"); return; }
+  if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; live configuration restored; recovery required"); return; }
+  configGuard.commit();
   httpServer.send(200,"text/plain","OK");
 }
 
 static void handleSetBuzzerIps() { if (!checkAuth()) return;
+  for(unsigned i=0;i<httpServer.args();++i) {
+    const String arg=httpServer.argName(i);
+    if (arg!="list") { httpServer.send(400,"text/plain","Unexpected configuration argument"); return; }
+    for(unsigned j=0;j<i;++j) if (httpServer.argName(j)==arg) { httpServer.send(400,"text/plain","Duplicate configuration argument"); return; }
+  }
   if (!httpServer.hasArg("list")) { httpServer.send(400,"text/plain","Missing list"); return; }
   String list = httpServer.arg("list");
 
@@ -3724,22 +3773,32 @@ static void handleSetBuzzerIps() { if (!checkAuth()) return;
     if (slot>=MAX_BUZZER_UNITS || !parsed.fromString(entry) || parsed.toString()!=entry) {
       httpServer.send(400,"text/plain","Invalid Buzzer list"); return;
     }
-    for(int i=0;i<slot;i++) if(entry==nextIps[i]) { httpServer.send(400,"text/plain","Duplicate Buzzer IP"); return; }
-    entry.toCharArray(nextIps[slot++],sizeof(nextIps[0]));
+    const String label=Alarm::peerLabelForAddress(entry);
+    if(!label.length()) { httpServer.send(409,"text/plain","Buzzer not factory-provisioned or not yet authenticated on LAN"); return; }
+    for(int i=0;i<slot;i++) if(label==nextIps[i]) { httpServer.send(400,"text/plain","Duplicate Buzzer peer"); return; }
+    label.toCharArray(nextIps[slot++],sizeof(nextIps[0]));
     if(sep<0) break;
     start=sep+1;
     if(start==int(list.length())) { httpServer.send(400,"text/plain","Invalid Buzzer list"); return; }
   }
+  Esg17::LiveConfigGuard<Settings> configGuard(*gSettings);
+  if (!configGuard.ready()) { httpServer.send(503,"text/plain","Insufficient memory; configuration unchanged"); return; }
   for(int i=0;i<MAX_BUZZER_UNITS;i++) memcpy(gSettings->buzzerIps[i],nextIps[i],sizeof(nextIps[i]));
 
   // Keep legacy single-IP field in sync (slot 0) for backward compatibility.
   strncpy(gSettings->buzzerDeviceIp, gSettings->buzzerIps[0], sizeof(gSettings->buzzerDeviceIp)-1);
 
-  if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; RAM state may have changed"); return; }
+  if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; live configuration restored; recovery required"); return; }
+  configGuard.commit();
   httpServer.send(200,"text/plain","OK");
 }
 
 static void handleRemoveBuzzerIp() { if (!checkAuth()) return;
+  for(unsigned i=0;i<httpServer.args();++i) {
+    const String arg=httpServer.argName(i);
+    if (arg!="ip") { httpServer.send(400,"text/plain","Unexpected configuration argument"); return; }
+    for(unsigned j=0;j<i;++j) if (httpServer.argName(j)==arg) { httpServer.send(400,"text/plain","Duplicate configuration argument"); return; }
+  }
   if (!httpServer.hasArg("ip")) { httpServer.send(400,"text/plain","Missing ip"); return; }
   String ip = httpServer.arg("ip");
   IPAddress parsed;
@@ -3751,59 +3810,77 @@ static void handleRemoveBuzzerIp() { if (!checkAuth()) return;
   int keptCount = 0;
   for (int i = 0; i < MAX_BUZZER_UNITS; i++) {
     if (strlen(gSettings->buzzerIps[i]) == 0) continue;
-    if (ip.equals(String(gSettings->buzzerIps[i]))) continue; // skip the one being removed
+    if (ip.equals(String(gSettings->buzzerIps[i])) || ip.equals(Alarm::peerDisplayAddress(String(gSettings->buzzerIps[i])))) continue; // remove by logical slot or authenticated address
     strncpy(remaining[keptCount], gSettings->buzzerIps[i], sizeof(remaining[keptCount])-1);
     remaining[keptCount][sizeof(remaining[keptCount])-1] = '\0';
     keptCount++;
   }
+  Esg17::LiveConfigGuard<Settings> configGuard(*gSettings);
+  if (!configGuard.ready()) { httpServer.send(503,"text/plain","Insufficient memory; configuration unchanged"); return; }
   for (int i = 0; i < MAX_BUZZER_UNITS; i++) {
     if (i < keptCount) strncpy(gSettings->buzzerIps[i], remaining[i], sizeof(gSettings->buzzerIps[i]));
     else gSettings->buzzerIps[i][0] = '\0';
   }
   strncpy(gSettings->buzzerDeviceIp, gSettings->buzzerIps[0], sizeof(gSettings->buzzerDeviceIp)-1);
 
-  if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; RAM state may have changed"); return; }
+  if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; live configuration restored; recovery required"); return; }
+  configGuard.commit();
   httpServer.send(200,"text/plain","OK");
 }
 
 static void handleSetBuzzerTimes() { if (!checkAuth()) return;
+  for(unsigned i=0;i<httpServer.args();++i) {
+    const String arg=httpServer.argName(i);
+    if (arg!="short" && arg!="long" && arg!="threshold" && arg!="shortPattern" && arg!="longPattern") { httpServer.send(400,"text/plain","Unexpected configuration argument"); return; }
+    for(unsigned j=0;j<i;++j) if (httpServer.argName(j)==arg) { httpServer.send(400,"text/plain","Duplicate configuration argument"); return; }
+  }
   if (!httpServer.hasArg("short") || !httpServer.hasArg("long") || !httpServer.hasArg("threshold")) {
     httpServer.send(400,"text/plain","Missing fields"); return;
   }
-  int shortSec = httpServer.arg("short").toInt();
-  int longSec = httpServer.arg("long").toInt();
-  int thresholdSec = httpServer.arg("threshold").toInt();
-  if (shortSec < 1 || shortSec > 120 || longSec < 1 || longSec > 300 ||
-      thresholdSec < 2 || thresholdSec > 600) {
-    httpServer.send(400,"text/plain","Out of range"); return;
+  unsigned shortSec=0,longSec=0,thresholdSec=0;
+  unsigned shortPattern=gSettings->shortTermBuzzerPattern,longPattern=gSettings->longTermBuzzerPattern;
+  if (!esg15UIntArg("short",120,shortSec) || shortSec<1 ||
+      !esg15UIntArg("long",300,longSec) || longSec<1 ||
+      !esg15UIntArg("threshold",600,thresholdSec) || thresholdSec<2 ||
+      (httpServer.hasArg("shortPattern") && !esg15UIntArg("shortPattern",4,shortPattern)) ||
+      (httpServer.hasArg("longPattern") && !esg15UIntArg("longPattern",4,longPattern)) ||
+      shortPattern<1 || shortPattern>4 || longPattern<1 || longPattern>4) {
+    httpServer.send(400,"text/plain","Invalid duration or pattern"); return;
   }
-  int shortPattern = httpServer.hasArg("shortPattern") ? httpServer.arg("shortPattern").toInt() : gSettings->shortTermBuzzerPattern;
-  int longPattern = httpServer.hasArg("longPattern") ? httpServer.arg("longPattern").toInt() : gSettings->longTermBuzzerPattern;
-  if (shortPattern < 1 || shortPattern > 4) shortPattern = 1;
-  if (longPattern < 1 || longPattern > 4) longPattern = 2;
 
+  Esg17::LiveConfigGuard<Settings> configGuard(*gSettings);
+  if (!configGuard.ready()) { httpServer.send(503,"text/plain","Insufficient memory; configuration unchanged"); return; }
   gSettings->alarmDurationSec = shortSec;
   gSettings->longTermBuzzerDurationSec = longSec;
   gSettings->sustainedThresholdSec = thresholdSec;
   gSettings->shortTermBuzzerPattern = shortPattern;
   gSettings->longTermBuzzerPattern = longPattern;
-  if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; RAM state may have changed"); return; }
+  if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; live configuration restored; recovery required"); return; }
+  configGuard.commit();
   httpServer.send(200,"text/plain","OK");
 }
 
 static void handleSetTelegram() { if (!checkAuth()) return;
+  for(unsigned i=0;i<httpServer.args();++i) {
+    const String arg=httpServer.argName(i);
+    if (arg!="token" && arg!="chatid") { httpServer.send(400,"text/plain","Unexpected configuration argument"); return; }
+    for(unsigned j=0;j<i;++j) if (httpServer.argName(j)==arg) { httpServer.send(400,"text/plain","Duplicate configuration argument"); return; }
+  }
   if (!httpServer.hasArg("token") || !httpServer.hasArg("chatid")) {
     httpServer.send(400,"text/plain","Missing fields"); return;
   }
   String token = httpServer.arg("token");
   String chatid = httpServer.arg("chatid");
-  if (token.length()==0 || token.length()>=sizeof(gSettings->telegramBotToken) ||
-      chatid.length()>=sizeof(gSettings->telegramChatId)) {
+  if (!Esg17::cleanText(token) || !Esg17::cleanText(chatid) || token.length()==0 || token.length()>=sizeof(gSettings->telegramBotToken) ||
+      chatid.length()==0 || chatid.length()>=sizeof(gSettings->telegramChatId)) {
     httpServer.send(400,"text/plain","Too long"); return;
   }
+  Esg17::LiveConfigGuard<Settings> configGuard(*gSettings);
+  if (!configGuard.ready()) { httpServer.send(503,"text/plain","Insufficient memory; configuration unchanged"); return; }
   token.toCharArray(gSettings->telegramBotToken, sizeof(gSettings->telegramBotToken));
   chatid.toCharArray(gSettings->telegramChatId, sizeof(gSettings->telegramChatId));
-  if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; RAM state may have changed"); return; }
+  if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; live configuration restored; recovery required"); return; }
+  configGuard.commit();
   httpServer.send(200,"text/plain","OK");
   Notify::sendTextMessage("✅ Telegram Bot Configuration Updated\n\nThis message confirms the new token/chat ID works.");
 }
@@ -3811,12 +3888,15 @@ static void handleSetTelegram() { if (!checkAuth()) return;
 static void handleRemoveTelegram() { if (!checkAuth()) return;
   // Send the confirmation FIRST, using the still-valid credentials —
   // once cleared, isConfigured() becomes false and no message could go out.
-  Notify::sendTextMessage("🔌 Telegram Bot Disconnected\n\nThis device will no longer send Telegram notifications until reconfigured.", true);
+  // Clear credentials only after verified persistence; no speculative disconnect notification.
+  Esg17::LiveConfigGuard<Settings> configGuard(*gSettings);
+  if (!configGuard.ready()) { httpServer.send(503,"text/plain","Insufficient memory; configuration unchanged"); return; }
   gSettings->telegramBotToken[0] = '\0';
   gSettings->telegramChatId[0] = '\0';
   gSettings->telegramChatId2[0] = '\0';
   gSettings->telegramChatId3[0] = '\0';
-  if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; RAM state may have changed"); return; }
+  if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; live configuration restored; recovery required"); return; }
+  configGuard.commit();
   httpServer.send(200,"text/plain","OK");
 }
 
@@ -3850,21 +3930,29 @@ static void handleSetSensitivity() { if (!checkAuth()) return;
   httpServer.send(200,"text/plain","OK");
 }
 static void handleSetExtraRecipients() { if (!checkAuth()) return;
+  for(unsigned i=0;i<httpServer.args();++i) {
+    const String arg=httpServer.argName(i);
+    if (arg!="chatid2" && arg!="chatid3") { httpServer.send(400,"text/plain","Unexpected configuration argument"); return; }
+    for(unsigned j=0;j<i;++j) if (httpServer.argName(j)==arg) { httpServer.send(400,"text/plain","Duplicate configuration argument"); return; }
+  }
   String chatid2 = httpServer.hasArg("chatid2") ? httpServer.arg("chatid2") : String(gSettings->telegramChatId2);
   String chatid3 = httpServer.hasArg("chatid3") ? httpServer.arg("chatid3") : String(gSettings->telegramChatId3);
-  if (chatid2.length() >= sizeof(gSettings->telegramChatId2) ||
+  if (!Esg17::cleanText(chatid2) || !Esg17::cleanText(chatid3) || chatid2.length() >= sizeof(gSettings->telegramChatId2) ||
       chatid3.length() >= sizeof(gSettings->telegramChatId3)) {
     httpServer.send(400,"text/plain","Too long"); return;
   }
+  Esg17::LiveConfigGuard<Settings> configGuard(*gSettings);
+  if (!configGuard.ready()) { httpServer.send(503,"text/plain","Insufficient memory; configuration unchanged"); return; }
   chatid2.toCharArray(gSettings->telegramChatId2, sizeof(gSettings->telegramChatId2));
   chatid3.toCharArray(gSettings->telegramChatId3, sizeof(gSettings->telegramChatId3));
-  if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; RAM state may have changed"); return; }
+  if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; live configuration restored; recovery required"); return; }
+  configGuard.commit();
   httpServer.send(200,"text/plain","OK");
 }
 
 static void handleNightOn() { if (!checkAuth()) return;
   bool wasOff = !gSettings->nightMode; // edge-detect, Vacation/Home mode may call this repeatedly even when already on
-  gSettings->nightMode = true; if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; RAM state may have changed"); return; }
+  const bool prior=gSettings->nightMode; gSettings->nightMode = true; if (!Storage::save(*gSettings)) { gSettings->nightMode=prior; httpServer.send(503,"text/plain","Persistence failed; recovery required"); return; }
   httpServer.send(200,"text/plain","OK");
   bool silent = httpServer.hasArg("silent");
   if (wasOff && !silent) {
@@ -3873,7 +3961,7 @@ static void handleNightOn() { if (!checkAuth()) return;
 }
 static void handleNightOff() { if (!checkAuth()) return;
   bool wasOn = gSettings->nightMode;
-  gSettings->nightMode = false; if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; RAM state may have changed"); return; }
+  const bool prior=gSettings->nightMode; gSettings->nightMode = false; if (!Storage::save(*gSettings)) { gSettings->nightMode=prior; httpServer.send(503,"text/plain","Persistence failed; recovery required"); return; }
   httpServer.send(200,"text/plain","OK");
   bool silent = httpServer.hasArg("silent");
   if (wasOn && !silent) {
@@ -3900,17 +3988,19 @@ static String formatDuration(unsigned long totalSeconds) {
 }
 
 static void handleMute() { if (!checkAuth()) return;
+  const bool prior=gSettings->alarmEnabled;
   gSettings->alarmEnabled = false;
+  if (!Storage::save(*gSettings)) { gSettings->alarmEnabled=prior; httpServer.send(503,"text/plain","Persistence failed; recovery required"); return; }
   *gMuteStartMillis = millis();
-  if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; RAM state may have changed"); return; }
   httpServer.send(200,"text/plain","OK");
   Notify::sendTextMessage("🔕 Telegram Alerts Paused\n\nPaused since: " + Notify::currentTimeString() +
                            "\nTelegram notifications are OFF until you resume them manually. The buzzer is unaffected, control it from the buzzer unit's own dashboard.", true);
 }
 static void handleUnmute() { if (!checkAuth()) return;
   unsigned long elapsed = (millis()-*gMuteStartMillis)/1000;
+  const bool prior=gSettings->alarmEnabled;
   gSettings->alarmEnabled = true;
-  if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; RAM state may have changed"); return; }
+  if (!Storage::save(*gSettings)) { gSettings->alarmEnabled=prior; httpServer.send(503,"text/plain","Persistence failed; recovery required"); return; }
   httpServer.send(200,"text/plain","OK");
   bool silent = httpServer.hasArg("silent");
   if (!silent) {
@@ -3956,20 +4046,28 @@ static void handleSetWifi() {
   // The setup hotspot is not an authentication boundary. A secure build
   // requires wired login and TLS; a legacy AP must be provisioned over USB.
   if (WiFiManager::getMode() == WiFiManager::MODE_ACCESS_POINT) {
-#if !__has_include("esg_tls_secret_local.h") || !__has_include("esg_identity_secret_local.h")
+#if !1 || !1
     httpServer.send(403,"text/plain","USB provisioning required"); return;
 #endif
   }
   if (!checkAuth()) return;
+  for(unsigned i=0;i<httpServer.args();++i) {
+    const String arg=httpServer.argName(i);
+    if (arg!="ssid" && arg!="password") { httpServer.send(400,"text/plain","Unexpected configuration argument"); return; }
+    for(unsigned j=0;j<i;++j) if (httpServer.argName(j)==arg) { httpServer.send(400,"text/plain","Duplicate configuration argument"); return; }
+  }
   if (!httpServer.hasArg("ssid")) { httpServer.send(400,"text/plain","Missing ssid"); return; }
   String ssid = httpServer.arg("ssid");
   String password = httpServer.arg("password");
-  if (ssid.length()==0 || ssid.length()>=sizeof(gSettings->wifiSSID) || password.length()>=sizeof(gSettings->wifiPassword)) {
+  if (!Esg17::cleanText(ssid) || !Esg17::cleanText(password) || ssid.length()==0 || ssid.length()>=sizeof(gSettings->wifiSSID) || password.length()>=sizeof(gSettings->wifiPassword)) {
     httpServer.send(400,"text/plain","SSID/password empty or too long"); return;
   }
+  Esg17::LiveConfigGuard<Settings> configGuard(*gSettings);
+  if (!configGuard.ready()) { httpServer.send(503,"text/plain","Insufficient memory; configuration unchanged"); return; }
   ssid.toCharArray(gSettings->wifiSSID, sizeof(gSettings->wifiSSID));
   password.toCharArray(gSettings->wifiPassword, sizeof(gSettings->wifiPassword));
-  if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; RAM state may have changed"); return; }
+  if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; live configuration restored; recovery required"); return; }
+  configGuard.commit();
   recordShutdownTimestamp();
   httpServer.send(200,"text/plain","OK - restarting");
   Notify::sendTextMessage("📶 WiFi Settings Updated\n\nNew SSID: " + ssid + "\nReconnecting now...");
@@ -3990,8 +4088,8 @@ void begin(Settings *settingsPtr, bool *armedPtr, bool *armedByNightModePtr, flo
   gEStopStartMillis = emergencyStopStartMillisPtr;
   gMuteStartMillis = muteStartMillisPtr;
 
-#if __has_include("esg_identity_secret_local.h")
-#if __has_include("esg_tls_secret_local.h")
+#if 1
+#if 1
   // Fresh or physically requested AP provisioning. No factory login and no HTTP fallback.
   httpServer.on("/pair/enroll", HTTP_POST, []() {
     if (!(WiFiManager::getMode() == WiFiManager::MODE_ACCESS_POINT)) { httpServer.send_P(403, PSTR("text/plain"), PSTR("Setup AP required")); return; }
@@ -4002,8 +4100,8 @@ void begin(Settings *settingsPtr, bool *armedPtr, bool *armedByNightModePtr, flo
     const char hexDigits[] = "0123456789abcdef";
     String key;
     if (!key.reserve(64)) { httpServer.send_P(503, PSTR("text/plain"), PSTR("Enrollment unavailable")); return; }
-    for (size_t i = 0; i < sizeof(ESG_IDENTITY_KEY); ++i) {
-      const uint8_t value = ESG_IDENTITY_KEY[i];
+    for (size_t i = 0; i < sizeof(EsgRuntime::identityKey); ++i) {
+      const uint8_t value = EsgRuntime::identityKey[i];
       key += hexDigits[value >> 4]; key += hexDigits[value & 15];
     }
     httpServer.sendHeader("Cache-Control", "no-store");
@@ -4068,7 +4166,7 @@ void begin(Settings *settingsPtr, bool *armedPtr, bool *armedByNightModePtr, flo
     httpServer.send(200, "text/plain", proof);
   });
 #endif
-#if __has_include("esg_identity_secret_local.h")
+#if 1
   httpServer.on("/pair/alarm", HTTP_GET, []() {
     String n = httpServer.arg("nonce");
     if (httpServer.args() != 2 || !EsgIdentity::validNonce(n) || !EsgIdentity::equalMac(httpServer.arg("proof"), EsgIdentity::sign("esg-alarm-query-v1:sensor:" + n))) { httpServer.send_P(403, PSTR("text/plain"), PSTR("Authentication required")); return; }
@@ -4080,7 +4178,7 @@ void begin(Settings *settingsPtr, bool *armedPtr, bool *armedByNightModePtr, flo
     httpServer.send(200, "text/plain", active + "|" + count + "|" + proof);
   });
 #endif
-#if __has_include("esg_identity_secret_local.h")
+#if 1
   httpServer.on("/pair/alarm/v2", HTTP_GET, []() {
     const String n = httpServer.arg("nonce");
     if (httpServer.args() != 2 || !EsgIdentity::validNonce(n) ||
@@ -4096,7 +4194,7 @@ void begin(Settings *settingsPtr, bool *armedPtr, bool *armedByNightModePtr, flo
     httpServer.send(200, "text/plain", epoch + "|" + active + "|" + count + "|" + proof);
   });
 #endif
-#if __has_include("esg_identity_secret_local.h")
+#if 1
   httpServer.on("/pair/control/challenge", HTTP_POST, []() {
     const String client = httpServer.arg("client");
     if (httpServer.args() != 2 || !EsgIdentity::validNonce(client) ||
@@ -4187,7 +4285,7 @@ void begin(Settings *settingsPtr, bool *armedPtr, bool *armedByNightModePtr, flo
       heapBeforeCompactRoutes, (unsigned long)ESP.getFreeHeap(), (unsigned long)ESP.getMaxFreeBlockSize());
   // Unsigned network OTA blocked; wired service recovery only until signing is provisioned.
   httpServer.on("/update", HTTP_ANY, []() { httpServer.send_P(503, PSTR("text/plain"), PSTR("Legacy OTA disabled")); });
-#if __has_include("esg_tls_secret_local.h") && __has_include("esg_ota_public_key.h")
+#if 1 && __has_include("esg_ota_public_key.h")
   EsgMaintenance::registerRoute(httpServer, [](){ return gArmed && !*gArmed && !Alarm::isActive() && !Alarm::deliveryPending() && WiFi.status()==WL_CONNECTED && WiFiManager::getMode()!=WiFiManager::MODE_ACCESS_POINT; }, [](){
     return (httpServer.method()==HTTP_GET || Esg06::mutationAllowed(httpServer,httpServer.client().localIP().toString())) &&
       gSettings && strlen(gSettings->dashboardUsername) && strlen(gSettings->dashboardPassword) &&
@@ -4195,8 +4293,8 @@ void begin(Settings *settingsPtr, bool *armedPtr, bool *armedByNightModePtr, flo
   });
 #endif
 
-#if __has_include("esg_tls_secret_local.h")
-  httpServer.getServer().setRSACert(&esgTlsCert, &esgTlsKey);
+#if 1
+  httpServer.getServer().setRSACert(EsgRuntime::certificate(), EsgRuntime::privateKey());
   httpServer.getServer().setCache(&esgLanTlsSessions);
   // Setup requests are short. Reserve enough space for normal TLS ClientHello
   // and provisioning records while leaving heap for BearSSL RSA handshake.
@@ -4209,12 +4307,12 @@ void begin(Settings *settingsPtr, bool *armedPtr, bool *armedByNightModePtr, flo
       static_cast<unsigned long>(ESP.getFreeHeap()),
       static_cast<unsigned long>(ESP.getMaxFreeBlockSize()));
   Serial.printf("[TLS] Sensor RSA key=%s; setup buffers=%s; heap=%lu; maxblock=%lu\n",
-                esgTlsKey.isRSA() ? "YES" : "NO", setupAtBoot ? "reduced" : "reduced",
+                EsgRuntime::privateKey()->isRSA() ? "YES" : "NO", setupAtBoot ? "reduced" : "reduced",
                 (unsigned long)ESP.getFreeHeap(), (unsigned long)ESP.getMaxFreeBlockSize());
 #endif
   httpServer.collectHeaders("Accept-Encoding", "If-None-Match", "Origin", "Referer", "Sec-Fetch-Site", "X-ESG-Intent");
   httpServer.begin();
-#if __has_include("esg_tls_secret_local.h")
+#if 1
   Serial.println(F("[WEB] HTTPS server started on port 443 (TLS setup fix v1)."));
 #else
   Serial.println(F("[WEB] HTTP development server started on port 80."));
@@ -4222,7 +4320,7 @@ void begin(Settings *settingsPtr, bool *armedPtr, bool *armedByNightModePtr, flo
 }
 
 void handleClient() {
-#if __has_include("esg_tls_secret_local.h")
+#if 1
   // Log setup heap health, not credentials. A route log confirms HTTP
   // was reached; idle logging alone does not prove successful TLS.
   static unsigned long lastTlsHeapLog = 0;
@@ -4274,7 +4372,7 @@ void handleClient() {
   EsgConnectivity::poll(WiFiManager::getMode() == WiFiManager::MODE_ACCESS_POINT);
   // A saved SSID is treated conservatively as commissioned. Never reopen AP on a router outage; use existing physical recovery.
   EsgConnectivity::pollSetupScan(WiFiManager::getMode() == WiFiManager::MODE_ACCESS_POINT);
-#if __has_include("esg_tls_secret_local.h")
+#if 1
   {
     static unsigned long esgTlsLastProbe = 0;
     static bool esgTlsProbeSeen = false;
@@ -4298,15 +4396,15 @@ void handleClient() {
         (unsigned long)esgServeElapsed, (unsigned long)ESP.getFreeHeap(),
         (unsigned long)ESP.getMaxFreeBlockSize());
   }
-#if __has_include("esg_tls_secret_local.h")
+#if 1
   esgLanHint(WiFiManager::getMode() == WiFiManager::MODE_ACCESS_POINT);
 #endif
-#if __has_include("esg_tls_secret_local.h") && __has_include("esg_ota_public_key.h")
+#if 1 && __has_include("esg_ota_public_key.h")
   EsgMaintenance::tick(gArmed && !*gArmed && !Alarm::isActive() && !Alarm::deliveryPending() && WiFi.status()==WL_CONNECTED && WiFiManager::getMode()!=WiFiManager::MODE_ACCESS_POINT);
 #endif
 }
 bool maintenanceCommand(const String &line) {
-#if __has_include("esg_tls_secret_local.h") && __has_include("esg_ota_public_key.h")
+#if 1 && __has_include("esg_ota_public_key.h")
   bool safe=gArmed && !*gArmed && !Alarm::isActive() && !Alarm::deliveryPending() && WiFi.status()==WL_CONNECTED && WiFiManager::getMode()!=WiFiManager::MODE_ACCESS_POINT;
   if (line=="OTAIDENTITY") { Serial.println(FPSTR(EsgMaintenance::imageIdentity)); return true; }
   if (line.startsWith("OTAARM:")) { Serial.println(EsgMaintenance::authorize(line,FIRMWARE_VERSION,safe)?"OTA_ARMED":"OTA_REJECTED"); return true; }

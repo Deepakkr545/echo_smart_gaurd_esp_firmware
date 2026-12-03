@@ -1,6 +1,9 @@
 #include "esg_connectivity.h"
+#include "esg_runtime_provision.h"
 #include "esg_part15_policy.h"
+#include "esg_live_config_guard.h"
 #include "esg_part06_journal.h"
+#include "esg_atomic_record.h"
 #include "esg_part06_legacy.h"
 #include "esg_part06_web_policy.h"
 #include "esg_part12_buzzer_clock.h"
@@ -42,11 +45,11 @@
 #include <Adafruit_SSD1306.h>
 #include <math.h> // sin/cos/fmod — used by the Radar Sweep, Sonar Pulse, and Analog Gauge skins
 #include <EEPROM.h>
-#if !__has_include("esg_tls_secret_local.h") || !__has_include("esg_identity_secret_local.h") || !__has_include("esg_peer_secret_local.h")
+#if !1 || !1 || !1
 #error "ESG production Buzzer requires local TLS, identity and peer material; no HTTP fallback"
 #endif
 #include <time.h>
-#if __has_include("esg_peer_secret_local.h")
+#if 1
 #include "esg_peer_protocol.h"
 #endif
 
@@ -58,10 +61,10 @@
 // point (a reference parameter doesn't need the complete type until
 // the function body is compiled), so these forward declarations are
 // enough to satisfy it without moving the real struct definitions.
-#if __has_include("esg_identity_secret_local.h") && __has_include("esg_tls_secret_local.h")
+#if 1 && 1
 #include "esg_identity_protocol.h"
 #endif
-#if __has_include("esg_peer_secret_local.h")
+#if 1
 #include <WiFiUdp.h>
 #endif
 struct BuzzerConfig;
@@ -76,17 +79,7 @@ struct BuzzerConfigV7;
 // physical chip has a different chip ID, so this is stable across
 // reboots but unique across units, no true RNG needed.
 static String generateDeviceId() {
-  uint32_t seed = ESP.getChipId();
-  String id = "";
-  for (int i = 0; i < 4; i++) {
-    uint32_t v = (seed >> (i * 5)) * (2654435761UL + i * 40503UL);
-    id += (char)('A' + (v % 26));
-  }
-  for (int i = 0; i < 4; i++) {
-    uint32_t v = (seed >> (i * 3 + 2)) * (2246822519UL + i * 3266489917UL);
-    id += (char)('0' + (v % 10));
-  }
-  return id;
+  char id[8];snprintf(id,sizeof(id),"B%06lX",(unsigned long)ESP.getChipId());return String(id);
 }
 
 // ---------------------------------------------------------------------
@@ -97,8 +90,8 @@ static String generateDeviceId() {
 #define BUZZ_MAGIC "EBF1"
 #include "esg_part06_alarm_state.h"
 #include "esg_part06_serial.h"
-#define ESG_BUILD_ID "ESG-P15-AUDIT-BUZZER"
-#define FIRMWARE_VERSION "1.1.6" // Buzzer Unit firmware version — exposed in /info for the app's OTA update-check
+#define ESG_BUILD_ID "ESG-RUNTIME-BUZZER"
+#define FIRMWARE_VERSION "1.2.0" // Buzzer Unit firmware version — exposed in /info for the app's OTA update-check
 #define MAX_MANUAL_SENSORS 5
 #define BUZZ_NTP_GMT_OFFSET_SEC 19800 // IST +5:30, same as main sensor ESP
 
@@ -279,18 +272,15 @@ static uint16_t computeConfigChecksumV4(const BuzzerConfigV4 &c) {
   for (size_t i = 0; i < offsetof(BuzzerConfigV4, checksum); i++) sum += b[i];
   return sum;
 }
-static Esg06::Journal<BuzzerConfig,0x45530608UL> configJournal;
+static Esg06::Journal<BuzzerConfig,0x45530608UL> configJournal; // legacy recovery only
+static Esg18::AtomicRecord<BuzzerConfig,0x45531908UL> configRecord("/esg-config19.bin","/esg-config19.tmp");
 static bool configRecoveryRequired=false;
 static bool configWritesBlocked=false;
 bool saveConfig() {
-  memcpy(cfg.magic, BUZZ_MAGIC, 4);
-  cfg.checksum = computeConfigChecksum(cfg);
-  if (configRecoveryRequired || configWritesBlocked) return false;
-  if (!configJournal.preserve(cfg)) {configWritesBlocked=true; return false;}
-  EEPROM.put(0, cfg);
-  bool ok = EEPROM.commit();
-  if (!ok) { configWritesBlocked=true; Serial.println("[CONFIG] EEPROM commit failed; persistence blocked"); }
-  return ok;
+  if(configRecoveryRequired || configWritesBlocked)return false;
+  memcpy(cfg.magic,BUZZ_MAGIC,4);cfg.checksum=computeConfigChecksum(cfg);
+  if(!configRecord.commit(cfg)){configWritesBlocked=true;Serial.println(F("[CONFIG] Atomic commit failed; persistence blocked"));return false;}
+  return true;
 }
 static void setFactoryConfig() {
   memset(&cfg, 0, sizeof(cfg));
@@ -299,7 +289,7 @@ static void setFactoryConfig() {
   cfg.displaySkin = 0;
   cfg.telegramEnabled = true;
   strncpy(cfg.currentMode, "home", sizeof(cfg.currentMode) - 1);
-#if __has_include("esg_identity_secret_local.h") && __has_include("esg_tls_secret_local.h")
+#if 1 && 1
   strncpy(cfg.dashUsername, "admin", sizeof(cfg.dashUsername)-1);
   EsgIdentity::sign("esg-admin-v1").substring(0,20).toCharArray(cfg.dashPassword, sizeof(cfg.dashPassword));
 #endif
@@ -520,33 +510,26 @@ static bool migratePhysicalBuzzer(uint8_t version,const char *tag) {
   }
   if(!ok) return false;
   memcpy(cfg.magic,BUZZ_MAGIC,4); cfg.checksum=computeConfigChecksum(cfg);
-  if(!configJournal.preserveVerified(cfg)) return false;
-  EEPROM.put(0,cfg);
-  return EEPROM.commit();
+  BuzzerConfig existing;
+  if(configRecord.read(existing)!=Esg18::ReadResult::Missing)return false;
+  return configRecord.commit(cfg);
 }
 void loadConfig() {
-  static_assert(sizeof(BuzzerConfig) <= BUZZ_CONFIG_REGION, "Existing EBF1 config exceeds original region");
-  static_assert(BUZZ_CONFIG_REGION < 750, "Config overlaps boot counter");
-  EEPROM.get(0, cfg);
-  if (memcmp(cfg.magic, BUZZ_MAGIC, 4) == 0 && cfg.checksum == computeConfigChecksum(cfg)) {
-    if(!configJournal.preserve(cfg)) { configWritesBlocked=true; Serial.println(F("[STORAGE] Backup unavailable; current valid configuration retained, persistence blocked")); }
-    return;
+  static_assert(sizeof(BuzzerConfig)<=BUZZ_CONFIG_REGION,"Existing EBF1 config exceeds original region");
+  const auto state=configRecord.read(cfg);
+  if(state==Esg18::ReadResult::Valid && memcmp(cfg.magic,BUZZ_MAGIC,4)==0 && cfg.checksum==computeConfigChecksum(cfg))return;
+  if(state!=Esg18::ReadResult::Missing){configRecoveryRequired=true;Serial.println(F("[CONFIG] Authoritative record inaccessible/invalid; no stale EEPROM fallback"));return;}
+  EEPROM.get(0,cfg);
+  if(memcmp(cfg.magic,BUZZ_MAGIC,4)==0 && cfg.checksum==computeConfigChecksum(cfg)){
+    if(!configRecord.commit(cfg)){configWritesBlocked=true;Serial.println(F("[CONFIG] Migration failed; persistence blocked"));}return;
   }
-  BuzzerConfig backup;
-  if (configJournal.recover(backup) && memcmp(backup.magic,BUZZ_MAGIC,4)==0 && backup.checksum==computeConfigChecksum(backup)) {
-    cfg=backup;
-    if(saveConfig()) { Serial.println(F("[STORAGE] Valid journal backup restored")); return; }
-    configRecoveryRequired=true; return;
+  BuzzerConfig backup{};
+  if(configJournal.recover(backup) && memcmp(backup.magic,BUZZ_MAGIC,4)==0 && backup.checksum==computeConfigChecksum(backup)){
+    cfg=backup;if(!configRecord.commit(cfg))configWritesBlocked=true;return;
   }
-  bool blank = true;
-  for (size_t i=0; i<BUZZ_CONFIG_REGION; ++i) if (EEPROM.read(i) != 0xff) { blank = false; break; }
-  if (!blank) {
-    Serial.println(F("[CONFIG] Unsupported or corrupt record; read-only physical recovery"));
-    configRecoveryRequired=true; return;
-  }
-  setFactoryConfig();
-  for (size_t i=0; i<BUZZ_CONFIG_REGION; ++i) EEPROM.write(i, 0);
-  if (!saveConfig()) { configRecoveryRequired=true; Serial.println("[CONFIG] Factory defaults could not be persisted."); }
+  bool blank=true;for(size_t i=0;i<BUZZ_CONFIG_REGION;++i)if(EEPROM.read(i)!=0xff){blank=false;break;}
+  if(!blank){configRecoveryRequired=true;Serial.println(F("[CONFIG] Unknown legacy record; physical recovery required"));return;}
+  setFactoryConfig();if(!saveConfig()){configRecoveryRequired=true;Serial.println(F("[CONFIG] Defaults not persisted"));}
 }
 
 // ---------------------------------------------------------------------
@@ -587,15 +570,13 @@ static bool beginOledWithAttempts(uint8_t maxAttempts) {
   return false;
 }
 static bool beginOled() { return beginOledWithAttempts(4); }
-#if __has_include("esg_identity_secret_local.h")
+#if 1
 #include "esg_identity_protocol.h"
 #endif
-#if __has_include("esg_tls_secret_local.h")
+#if 1
 #include <ESP8266WebServerSecure.h>
 #include <WiFiUdp.h>
-#include "esg_tls_secret_local.h"
-static BearSSL::X509List esgTlsCert(ESG_TLS_CERT);
-static BearSSL::PrivateKey esgTlsKey(ESG_TLS_KEY);
+#include "esg_runtime_provision.h"
 static BearSSL::ESP8266WebServerSecure server(443);
 // Four bounded session slots (100 bytes each); reduce app/peer session eviction.
 static BearSSL::ServerSessions esgLanTlsSessions(4);
@@ -2459,7 +2440,7 @@ void recordTriggerSource() {
   logCaller(ip, sensors[idx].name, sensors[idx].id);
 }
 
-#if __has_include("esg_peer_secret_local.h")
+#if 1
 struct EsgChallengeSlot { String nonce; IPAddress source; uint32_t issued=0; int key=-1; };
 static EsgChallengeSlot esgChallengeSlots[5];
 static String esgAck;
@@ -2489,7 +2470,7 @@ static void esgPeerChallenge() {
 #endif
 
 static bool esgPeerAllowed(bool permitAdminTest = false) {
-#if __has_include("esg_peer_secret_local.h")
+#if 1
   using namespace EsgPeer;
   esgAck = "";
   String n = server.header("X-ESG-Nonce");
@@ -2526,7 +2507,7 @@ static bool esgPeerAllowed(bool permitAdminTest = false) {
 }
 
 static void esgPeerOk() {
-#if __has_include("esg_peer_secret_local.h")
+#if 1
   if (esgAck.length() == 64) server.sendHeader("X-ESG-Ack", esgAck);
   esgAck = "";
 #endif
@@ -2652,7 +2633,7 @@ void handleAnnounce() {
 }
 
 // --- Pause / Resume ---
-#if __has_include("esg_identity_secret_local.h")
+#if 1
 static String esgControlNonce;
 static unsigned long esgControlAt = 0;
 static String esgControlAction;
@@ -2672,13 +2653,13 @@ static void esgControlReply(int code, const char *message) {
 static void esgControlReply(int code, const char *message) { server.send(code, "text/plain", message); }
 #endif
 static bool esgControlAuth() {
-#if __has_include("esg_identity_secret_local.h")
+#if 1
   if (esgControlAuthorized) return true;
 #endif
   return checkAuth();
 }
 static bool esgSilentControl() {
-#if __has_include("esg_identity_secret_local.h")
+#if 1
   if (esgControlAuthorized) return esgControlSilent;
 #endif
   return server.hasArg("silent");
@@ -2690,7 +2671,7 @@ void handlePause() {
   buzzActive = false;
   buzzWasRealTrigger = false;
   Esg12Buzzer::stop();
-  if (!saveConfig()) { esgControlReply(503, "Persistence failed; RAM state may have changed"); return; }
+  if (!saveConfig()) { esgControlReply(503, "Paused in RAM only; may resume after reboot; storage recovery required"); return; }
   esgControlReply(200, "OK");
   if (!esgSilentControl()) {
     sendTelegramMessage("🔕 Buzzer Paused\n\nThis device will not sound until resumed.");
@@ -2698,8 +2679,9 @@ void handlePause() {
 }
 void handleResume() {
   if (!esgControlAuth()) return;
+  const bool prior=cfg.buzzerPaused;
   cfg.buzzerPaused = false;
-  if (!saveConfig()) { esgControlReply(503, "Persistence failed; RAM state may have changed"); return; }
+  if (!saveConfig()) { cfg.buzzerPaused=prior; esgControlReply(503, "Persistence failed; pause state unchanged; recovery required"); return; }
   esgControlReply(200, "OK");
   if (!esgSilentControl()) {
     sendTelegramMessage("🔔 Buzzer Resumed");
@@ -4052,7 +4034,7 @@ void handleInfo() {
   json += "\"buildId\":\"" + String(ESG_BUILD_ID) + "\",";
   json += "\"buildRole\":\"buzzer\",";
   json += "\"cpuMHz\":" + String(ESP.getCpuFreqMHz()) + ",";
-#if __has_include("esg_peer_secret_local.h")
+#if 1
   json += "\"peerAuthMode\":\"provisioned-hmac-candidate\",";
 #else
   json += "\"peerAuthMode\":\"unprovisioned-blocked\",";
@@ -4158,17 +4140,25 @@ void handleInfo() {
 
 void handleSetInfo() {
   if (!checkAuth()) return;
+  for(unsigned i=0;i<server.args();++i) {
+    const String arg=server.argName(i);
+    if (arg!="name" && arg!="id") { server.send(400,"text/plain","Unexpected configuration argument"); return; }
+    for(unsigned j=0;j<i;++j) if (server.argName(j)==arg) { server.send(400,"text/plain","Duplicate configuration argument"); return; }
+  }
   if (!server.hasArg("name") || !server.hasArg("id")) {
     server.send(400, "text/plain", "Missing fields"); return;
   }
   String n = server.arg("name");
   String i = server.arg("id");
-  if (n.length() == 0 || n.length() >= sizeof(cfg.name) || i.length() >= sizeof(cfg.id)) {
+  if (!Esg17::cleanText(n) || !Esg17::cleanText(i) || n.length() == 0 || n.length() >= sizeof(cfg.name) || i.length()==0 || i.length() >= sizeof(cfg.id)) {
     server.send(400, "text/plain", "Invalid"); return;
   }
+  Esg17::LiveConfigGuard<BuzzerConfig> configGuard(cfg);
+  if (!configGuard.ready()) { server.send(503,"text/plain","Insufficient memory; configuration unchanged"); return; }
   n.toCharArray(cfg.name, sizeof(cfg.name));
   i.toCharArray(cfg.id, sizeof(cfg.id));
-  if (!saveConfig()) { server.send(503, "text/plain", "Persistence failed; RAM state may have changed"); return; }
+  if (!saveConfig()) { server.send(503,"text/plain","Persistence failed; live configuration restored; recovery required"); return; }
+  configGuard.commit();
   Serial.println("[CONFIG] Identity updated via dashboard.");
   server.send(200, "text/plain", "OK");
 }
@@ -4213,6 +4203,11 @@ static bool esg08Clean(const String &v) {
 }
 void handleSetTelegram() {
   if (!checkAuth()) return;
+  for(unsigned i=0;i<server.args();++i) {
+    const String arg=server.argName(i);
+    if (arg!="token" && arg!="chatid") { server.send(400,"text/plain","Unexpected configuration argument"); return; }
+    for(unsigned j=0;j<i;++j) if (server.argName(j)==arg) { server.send(400,"text/plain","Duplicate configuration argument"); return; }
+  }
   if (!server.hasArg("token") || !server.hasArg("chatid")) {
     server.send(400, "text/plain", "Missing fields"); return;
   }
@@ -4222,19 +4217,25 @@ void handleSetTelegram() {
       chatid.length() >= sizeof(cfg.telegramChatId)) {
     server.send(400, "text/plain", "Too long"); return;
   }
+  Esg17::LiveConfigGuard<BuzzerConfig> configGuard(cfg);
+  if (!configGuard.ready()) { server.send(503,"text/plain","Insufficient memory; configuration unchanged"); return; }
   token.toCharArray(cfg.telegramBotToken, sizeof(cfg.telegramBotToken));
   chatid.toCharArray(cfg.telegramChatId, sizeof(cfg.telegramChatId));
-  if (!saveConfig()) { server.send(503, "text/plain", "Persistence failed; RAM state may have changed"); return; }
+  if (!saveConfig()) { server.send(503,"text/plain","Persistence failed; live configuration restored; recovery required"); return; }
+  configGuard.commit();
   server.send(200, "text/plain", "OK");
   sendTelegramMessage("✅ Telegram Bot Configuration Updated\n\nThis message confirms the new token/chat ID works.");
 }
 
 void handleRemoveTelegram() {
   if (!checkAuth()) return;
-  sendTelegramMessage("🔌 Telegram Bot Disconnected\n\nThis device will no longer send Telegram notifications until reconfigured.");
+  // Clear credentials only after verified persistence; no speculative disconnect notification.
+  Esg17::LiveConfigGuard<BuzzerConfig> configGuard(cfg);
+  if (!configGuard.ready()) { server.send(503,"text/plain","Insufficient memory; configuration unchanged"); return; }
   cfg.telegramBotToken[0] = '\0';
   cfg.telegramChatId[0] = '\0';
-  if (!saveConfig()) { server.send(503, "text/plain", "Persistence failed; RAM state may have changed"); return; }
+  if (!saveConfig()) { server.send(503,"text/plain","Persistence failed; live configuration restored; recovery required"); return; }
+  configGuard.commit();
   server.send(200, "text/plain", "OK");
 }
 
@@ -4243,14 +4244,20 @@ void handleRemoveTelegram() {
 // calls work against both device types unchanged.
 void handleMuteTelegram() {
   if (!checkAuth()) return;
+  Esg17::LiveConfigGuard<BuzzerConfig> configGuard(cfg);
+  if (!configGuard.ready()) { server.send(503,"text/plain","Insufficient memory; configuration unchanged"); return; }
   cfg.telegramEnabled = false;
-  if (!saveConfig()) { server.send(503, "text/plain", "Persistence failed; RAM state may have changed"); return; }
+  if (!saveConfig()) { server.send(503,"text/plain","Persistence failed; live configuration restored; recovery required"); return; }
+  configGuard.commit();
   server.send(200, "text/plain", "OK");
 }
 void handleUnmuteTelegram() {
   if (!checkAuth()) return;
+  Esg17::LiveConfigGuard<BuzzerConfig> configGuard(cfg);
+  if (!configGuard.ready()) { server.send(503,"text/plain","Insufficient memory; configuration unchanged"); return; }
   cfg.telegramEnabled = true;
-  if (!saveConfig()) { server.send(503, "text/plain", "Persistence failed; RAM state may have changed"); return; }
+  if (!saveConfig()) { server.send(503,"text/plain","Persistence failed; live configuration restored; recovery required"); return; }
+  configGuard.commit();
   server.send(200, "text/plain", "OK");
 }
 void handleTestModeOn() {
@@ -4274,15 +4281,23 @@ void handleIdentify() {
 // the Sensor Unit's /setextrarecipients exactly.
 void handleSetExtraRecipients() {
   if (!checkAuth()) return;
+  for(unsigned i=0;i<server.args();++i) {
+    const String arg=server.argName(i);
+    if (arg!="chatid2" && arg!="chatid3") { server.send(400,"text/plain","Unexpected configuration argument"); return; }
+    for(unsigned j=0;j<i;++j) if (server.argName(j)==arg) { server.send(400,"text/plain","Duplicate configuration argument"); return; }
+  }
   String chatid2 = server.hasArg("chatid2") ? server.arg("chatid2") : String(cfg.telegramChatId2);
   String chatid3 = server.hasArg("chatid3") ? server.arg("chatid3") : String(cfg.telegramChatId3);
   if (!esg08Clean(chatid2) || !esg08Clean(chatid3) || chatid2.length() >= sizeof(cfg.telegramChatId2) ||
       chatid3.length() >= sizeof(cfg.telegramChatId3)) {
     server.send(400, "text/plain", "Too long"); return;
   }
+  Esg17::LiveConfigGuard<BuzzerConfig> configGuard(cfg);
+  if (!configGuard.ready()) { server.send(503,"text/plain","Insufficient memory; configuration unchanged"); return; }
   chatid2.toCharArray(cfg.telegramChatId2, sizeof(cfg.telegramChatId2));
   chatid3.toCharArray(cfg.telegramChatId3, sizeof(cfg.telegramChatId3));
-  if (!saveConfig()) { server.send(503, "text/plain", "Persistence failed; RAM state may have changed"); return; }
+  if (!saveConfig()) { server.send(503,"text/plain","Persistence failed; live configuration restored; recovery required"); return; }
+  configGuard.commit();
   server.send(200, "text/plain", "OK");
 }
 // Records which mode the app just applied — same purpose as the Sensor
@@ -4294,11 +4309,16 @@ void handleApplyMode() {
   if (value != "off" && value != "home" && value != "red_alert" && value != "test") { server.send(400,"text/plain","Invalid mode"); return; }
   const bool changed = String(cfg.currentMode) != value;
   const bool paused = value == "off";
+  const bool priorPaused=cfg.buzzerPaused;
+  char priorMode[sizeof(cfg.currentMode)]; memcpy(priorMode,cfg.currentMode,sizeof(priorMode));
   cfg.buzzerPaused = paused;
+  value.toCharArray(cfg.currentMode, sizeof(cfg.currentMode));
+  if (!saveConfig()) {
+    cfg.buzzerPaused=priorPaused; memcpy(cfg.currentMode,priorMode,sizeof(priorMode));
+    server.send(503,"text/plain","Persistence failed; live mode unchanged; recovery required"); return;
+  }
   if (paused) { Esg12Buzzer::stop(); buzzActive = false; buzzWasRealTrigger = false; }
   buzzerTestModeActive = value == "test";
-  value.toCharArray(cfg.currentMode, sizeof(cfg.currentMode));
-  if (!saveConfig()) { server.send(503,"text/plain","Persistence failed; RAM state may have changed"); return; }
   server.send(200,"text/plain","OK");
   if (changed) sendTelegramMessage("Mode Activated: " + value);
 }
@@ -4306,20 +4326,28 @@ void handleSetMode() { handleApplyMode(); }
 
 void handleSetWifi() {
   if (apMode) {
-#if !__has_include("esg_tls_secret_local.h") || !__has_include("esg_identity_secret_local.h")
+#if !1 || !1
     server.send(403,"text/plain","USB provisioning required"); return;
 #endif
   }
   if (!checkAuth()) return;
+  for(unsigned i=0;i<server.args();++i) {
+    const String arg=server.argName(i);
+    if (arg!="ssid" && arg!="password") { server.send(400,"text/plain","Unexpected configuration argument"); return; }
+    for(unsigned j=0;j<i;++j) if (server.argName(j)==arg) { server.send(400,"text/plain","Duplicate configuration argument"); return; }
+  }
   if (!server.hasArg("ssid")) { server.send(400, "text/plain", "Missing ssid"); return; }
   String ssid = server.arg("ssid");
   String password = server.arg("password");
   if (!esg08Clean(ssid) || !esg08Clean(password) || ssid.length() == 0 || ssid.length() >= sizeof(cfg.wifiSSID) || password.length() >= sizeof(cfg.wifiPassword)) {
     server.send(400, "text/plain", "Invalid"); return;
   }
+  Esg17::LiveConfigGuard<BuzzerConfig> configGuard(cfg);
+  if (!configGuard.ready()) { server.send(503,"text/plain","Insufficient memory; configuration unchanged"); return; }
   ssid.toCharArray(cfg.wifiSSID, sizeof(cfg.wifiSSID));
   password.toCharArray(cfg.wifiPassword, sizeof(cfg.wifiPassword));
-  if (!saveConfig()) { server.send(503, "text/plain", "Persistence failed; RAM state may have changed"); return; }
+  if (!saveConfig()) { server.send(503,"text/plain","Persistence failed; live configuration restored; recovery required"); return; }
+  configGuard.commit();
   server.send(200, "text/plain", "OK - restarting");
   delay(400);
   ESP.restart();
@@ -4328,14 +4356,22 @@ void handleSetWifi() {
 void handleSetAuth() {
   // Network changes require current per-device login.
   if (!checkAuth()) return;
+  for(unsigned i=0;i<server.args();++i) {
+    const String arg=server.argName(i);
+    if (arg!="username" && arg!="password") { server.send(400,"text/plain","Unexpected configuration argument"); return; }
+    for(unsigned j=0;j<i;++j) if (server.argName(j)==arg) { server.send(400,"text/plain","Duplicate configuration argument"); return; }
+  }
   String user = server.hasArg("username") ? server.arg("username") : "";
   String pass = server.hasArg("password") ? server.arg("password") : "";
   if (!esg08Clean(user) || !esg08Clean(pass) || user.length() == 0 || pass.length() < 12 || user.length() >= sizeof(cfg.dashUsername) || pass.length() >= sizeof(cfg.dashPassword)) {
     server.send(400, "text/plain", "Too long"); return;
   }
+  Esg17::LiveConfigGuard<BuzzerConfig> configGuard(cfg);
+  if (!configGuard.ready()) { server.send(503,"text/plain","Insufficient memory; configuration unchanged"); return; }
   user.toCharArray(cfg.dashUsername, sizeof(cfg.dashUsername));
   pass.toCharArray(cfg.dashPassword, sizeof(cfg.dashPassword));
-  if (!saveConfig()) { server.send(503, "text/plain", "Persistence failed; RAM state may have changed"); return; }
+  if (!saveConfig()) { server.send(503,"text/plain","Persistence failed; live configuration restored; recovery required"); return; }
+  configGuard.commit();
   Serial.println(user.length() ? "[CONFIG] Dashboard login enabled." : "[CONFIG] Dashboard login disabled.");
   server.send(200, "text/plain", "OK");
 }
@@ -4362,11 +4398,11 @@ void handleFactoryReset() {
   // Notify while the existing bot credentials are still available. The
   // message is a request, not a persistence confirmation.
   sendTelegramMessage("Factory reset requested. Verify persistence and restart on the device.");
+  Esg17::LiveConfigGuard<BuzzerConfig> resetGuard(cfg);
+  if(!resetGuard.ready()){server.send(503,"text/plain","Insufficient memory; reset not attempted");return;}
   setFactoryConfig();
-  memcpy(cfg.magic,BUZZ_MAGIC,4); cfg.checksum=computeConfigChecksum(cfg);
-  if(configRecoveryRequired || configWritesBlocked || !configJournal.replaceAll(cfg)) { server.send(503,"text/plain","Recovery backup failed; reset not confirmed"); return; }
-  for(size_t i=0;i<BUZZ_CONFIG_REGION;++i) EEPROM.write(i,0);
-  if (!saveConfig()) { server.send(503, "text/plain", "Persistence failed; RAM state may have changed"); return; }
+  if(!saveConfig()){server.send(503,"text/plain","Reset not committed; live configuration restored");return;}
+  resetGuard.commit();
   server.send(200, "text/plain", "Reset persisted; restarting");
   delay(300);
   ESP.restart();
@@ -4375,7 +4411,7 @@ void handleFactoryReset() {
 // ---------------------------------------------------------------------
 // Serial commands
 // ---------------------------------------------------------------------
-#if __has_include("esg_tls_secret_local.h") && __has_include("esg_ota_public_key.h")
+#if 1 && __has_include("esg_ota_public_key.h")
 #define ESG_MAINTENANCE_ROLE "buzzer"
 #include "esg_maintenance_ota.h"
 static bool esgMaintenanceSafe() { return !Esg13Direct::enabled() && !Esg14::active() && cfg.buzzerPaused && !buzzActive && !apMode && WiFi.status()==WL_CONNECTED; }
@@ -4384,8 +4420,9 @@ void checkSerialCommands() {
   if (!Serial.available()) return;
   String line;
   if (!Esg06::readSerialLine(line)) return;
+  if(line=="ESG_FACTORY_STATUS"){EsgRuntime::printStatus();return;}
   if (line.length() == 0) return;
-#if __has_include("esg_tls_secret_local.h") && __has_include("esg_ota_public_key.h")
+#if 1 && __has_include("esg_ota_public_key.h")
   if (line=="OTAIDENTITY") { Serial.println(FPSTR(EsgMaintenance::imageIdentity)); return; }
   if (line.startsWith("OTAARM:")) { Serial.println(EsgMaintenance::authorize(line,FIRMWARE_VERSION,esgMaintenanceSafe())?"OTA_ARMED":"OTA_REJECTED"); return; }
   if (line=="OTAREBOOT") { if (esgMaintenanceSafe() && EsgMaintenance::staged) ESP.restart(); else Serial.println("OTA_REBOOT_REJECTED"); return; }
@@ -4407,7 +4444,7 @@ void checkSerialCommands() {
     return;
   }
   if (line == "RESETLOGIN") {
-#if __has_include("esg_identity_secret_local.h") && __has_include("esg_tls_secret_local.h")
+#if 1 && 1
     strncpy(cfg.dashUsername, "admin", sizeof(cfg.dashUsername)-1);
     EsgIdentity::sign("esg-admin-v1").substring(0,20).toCharArray(cfg.dashPassword, sizeof(cfg.dashPassword));
     Serial.println(saveConfig() ? "[AUTH] Private factory login restored" : "[AUTH] Persistence failed");
@@ -4535,6 +4572,7 @@ struct BootCycleData {
   uint8_t magic;
   uint8_t count;
 };
+static Esg18::AtomicRecord<BootCycleData,0x455319BCUL> bootRecord("/esg-boot19.bin","/esg-boot19.tmp");
 
 bool forceApModeRequested = false;
 unsigned long bootMillisMark = 0;
@@ -4543,7 +4581,9 @@ bool bootCycleCounterCleared = false;
 void checkRapidBootCycle() {
   static_assert(BOOTCYCLE_EEPROM_ADDR + sizeof(BootCycleData) <= BOOTCYCLE_EEPROM_SIZE, "Boot counter out of range");
   BootCycleData data;
-  EEPROM.get(BOOTCYCLE_EEPROM_ADDR, data);
+  const auto state=bootRecord.read(data);
+  if(state==Esg18::ReadResult::Missing)EEPROM.get(BOOTCYCLE_EEPROM_ADDR,data);
+  else if(state!=Esg18::ReadResult::Valid){bootCycleCounterCleared=true;Serial.println(F("[BOOTCYCLE] Counter inaccessible; use physical setup command"));return;}
   if (data.magic != BOOTCYCLE_MAGIC) {
     data.magic = BOOTCYCLE_MAGIC;
     data.count = 0;
@@ -4558,8 +4598,7 @@ void checkRapidBootCycle() {
     Serial.println("[BOOTCYCLE] 3 rapid power-cycles detected — will force setup (Access Point) mode.");
   }
 
-  EEPROM.put(BOOTCYCLE_EEPROM_ADDR, data);
-  // Committed with boot history below.
+  if(!bootRecord.commit(data)){forceApModeRequested=false;bootCycleCounterCleared=true;Serial.println(F("[BOOTCYCLE] Atomic count commit failed"));return;}
   bootMillisMark = millis();
 }
 
@@ -4569,9 +4608,8 @@ void clearBootCycleCounterIfStable() {
   BootCycleData data;
   data.magic = BOOTCYCLE_MAGIC;
   data.count = 0;
-  EEPROM.put(BOOTCYCLE_EEPROM_ADDR, data);
-  bootCycleCounterCleared = true; // no flash-erase retry storm on failure
-  if (!saveConfig()) { Serial.println("[BOOTCYCLE] Counter clear failed"); return; }
+  bootCycleCounterCleared=true;
+  if(!bootRecord.commit(data)){Serial.println(F("[BOOTCYCLE] Counter clear failed"));return;}
   Serial.println("[BOOTCYCLE] Stable for 10s — rapid-restart counter reset to 0.");
 }
 
@@ -4582,10 +4620,7 @@ void connectWifi() {
     forceApMode();
     return;
   }
-  attemptConnect(true);
-  if (WiFi.status() == WL_CONNECTED) {
-    sendTelegramMessage("✅ A Buzzer device is back online\n\nDashboard: https://" + WiFi.localIP().toString());
-  }
+  attemptConnect(false); // Start the server and local loop without the 20-second router wait.
 }
 
 // Call every loop() iteration. Keeps retrying the saved network forever
@@ -4594,7 +4629,7 @@ void connectWifi() {
 // cut before the router itself comes back).
 #define WIFI_RETRY_INTERVAL_MS 30000UL
 void retryWifiIfNeeded() {
-#if __has_include("esg_peer_secret_local.h") && __has_include("esg_tls_secret_local.h")
+#if 1 && 1
   if(!apMode && cfg.wifiSSID[0] && EsgPeer::keyCount()==1) {
     const uint32_t now=millis();const bool lease=EsgConnectivity::hasLease() && WiFi.SSID()==cfg.wifiSSID;
     if(Esg14::active()) {
@@ -4664,6 +4699,9 @@ void setup() {
   pinMode(PIN_BUTTON, INPUT_PULLUP);
   Serial.begin(115200);
   delay(200);
+  if(!EsgRuntime::begin()){
+    Esg12Buzzer::stop();oledAvailable=beginOled();if(oledAvailable){oled.clearDisplay();oled.setTextSize(1);oled.setTextColor(SSD1306_WHITE);oled.setCursor(0,0);oled.println(F("PROVISION REQUIRED"));oled.println(F("Factory USB only"));oled.display();}return;
+  }
   Serial.printf("[ESG-BUILD] %s buzzer CPU=%u MHz\n", ESG_BUILD_ID, ESP.getCpuFreqMHz());
   EEPROM.begin(BUZZ_EEPROM_SIZE);
   loadConfig();
@@ -4703,7 +4741,7 @@ void setup() {
     server.on("/test",HTTP_GET,handleTest);
     server.on("/stop",HTTP_GET,handleStop);
     server.on("/announce",HTTP_GET,handleAnnounce);
-    server.getServer().setRSACert(&esgTlsCert,&esgTlsKey);
+    server.getServer().setRSACert(EsgRuntime::certificate(),EsgRuntime::privateKey());
     server.getServer().setCache(&esgLanTlsSessions);
     server.getServer().setBufferSizes(4421,1109);
     server.begin();esg13DirectReady=true;
@@ -4719,8 +4757,8 @@ void setup() {
 
   bootIpShownAt = millis();
 
-#if __has_include("esg_identity_secret_local.h")
-#if __has_include("esg_tls_secret_local.h")
+#if 1
+#if 1
   // Fresh or physically requested AP provisioning. No factory login and no HTTP fallback.
   server.on("/pair/enroll", HTTP_POST, []() { if(!esg14AdminAllowed())return;
     if (!(apMode)) { server.send(403, "text/plain", "Setup AP required"); return; }
@@ -4731,8 +4769,8 @@ void setup() {
     const char hexDigits[] = "0123456789abcdef";
     String key;
     if (!key.reserve(64)) { server.send(503, "text/plain", "Enrollment unavailable"); return; }
-    for (size_t i = 0; i < sizeof(ESG_IDENTITY_KEY); ++i) {
-      const uint8_t value = ESG_IDENTITY_KEY[i];
+    for (size_t i = 0; i < sizeof(EsgRuntime::identityKey); ++i) {
+      const uint8_t value = EsgRuntime::identityKey[i];
       key += hexDigits[value >> 4]; key += hexDigits[value & 15];
     }
     server.sendHeader("Cache-Control", "no-store");
@@ -4797,7 +4835,7 @@ void setup() {
     server.send(200, "text/plain", proof);
   });
 #endif
-#if __has_include("esg_identity_secret_local.h")
+#if 1
   server.on("/pair/alarm", HTTP_GET, []() { if(!esg14AdminAllowed())return;
     String n = server.arg("nonce");
     if (server.args() != 2 || !EsgIdentity::validNonce(n) || !EsgIdentity::equalMac(server.arg("proof"), EsgIdentity::sign("esg-alarm-query-v1:buzzer:" + n))) { server.send(403, "text/plain", "Authentication required"); return; }
@@ -4809,7 +4847,7 @@ void setup() {
     server.send(200, "text/plain", active + "|" + count + "|" + proof);
   });
 #endif
-#if __has_include("esg_identity_secret_local.h")
+#if 1
   server.on("/pair/alarm/v2", HTTP_GET, []() { if(!esg14AdminAllowed())return;
     const String n = server.arg("nonce");
     if (server.args() != 2 || !EsgIdentity::validNonce(n) ||
@@ -4825,7 +4863,7 @@ void setup() {
     server.send(200, "text/plain", epoch + "|" + active + "|" + count + "|" + proof);
   });
 #endif
-#if __has_include("esg_identity_secret_local.h")
+#if 1
   server.on("/pair/control/challenge", HTTP_POST, []() { if(!esg14AdminAllowed())return;
     const String client = server.arg("client");
     if (server.args() != 2 || !EsgIdentity::validNonce(client) ||
@@ -4862,7 +4900,7 @@ void setup() {
 #endif
   server.on("/", HTTP_GET, [](){if(!esg14AdminAllowed())return; handleRoot();});
   server.collectHeaders("X-ESG-Nonce", "X-ESG-Mac", "Accept-Encoding", "If-None-Match", "Origin", "Referer", "Sec-Fetch-Site", "X-ESG-Intent");
-#if __has_include("esg_peer_secret_local.h")
+#if 1
   server.on("/peer/challenge", HTTP_GET, esgPeerChallenge);
 #endif
   server.on("/trigger", HTTP_GET, handleTrigger);
@@ -4901,14 +4939,14 @@ void setup() {
 
   // Unsigned network OTA blocked; wired service recovery only until signing is provisioned.
   server.on("/update", HTTP_ANY, []() { if(!esg14AdminAllowed())return; server.send(503, "text/plain", "Legacy OTA disabled"); });
-#if __has_include("esg_tls_secret_local.h") && __has_include("esg_ota_public_key.h")
+#if 1 && __has_include("esg_ota_public_key.h")
   EsgMaintenance::registerRoute(server, [](){ return esgMaintenanceSafe(); }, [](){
     return (server.method()==HTTP_GET || Esg06::mutationAllowed(server,server.client().localIP().toString())) &&
       strlen(cfg.dashUsername) && strlen(cfg.dashPassword) && server.authenticate(cfg.dashUsername,cfg.dashPassword);
   });
 #endif
-#if __has_include("esg_tls_secret_local.h")
-  server.getServer().setRSACert(&esgTlsCert, &esgTlsKey);
+#if 1
+  server.getServer().setRSACert(EsgRuntime::certificate(), EsgRuntime::privateKey());
   server.getServer().setCache(&esgLanTlsSessions);
   // Setup requests are short. Reserve enough space for normal TLS ClientHello
   // and provisioning records while leaving heap for BearSSL RSA handshake.
@@ -4921,11 +4959,11 @@ void setup() {
       static_cast<unsigned long>(ESP.getFreeHeap()),
       static_cast<unsigned long>(ESP.getMaxFreeBlockSize()));
   Serial.printf("[TLS] Buzzer RSA key=%s; setup buffers=%s; heap=%lu; maxblock=%lu\n",
-                esgTlsKey.isRSA() ? "YES" : "NO", setupAtBoot ? "reduced" : "reduced",
+                EsgRuntime::privateKey()->isRSA() ? "YES" : "NO", setupAtBoot ? "reduced" : "reduced",
                 (unsigned long)ESP.getFreeHeap(), (unsigned long)ESP.getMaxFreeBlockSize());
 #endif
   server.begin();
-#if __has_include("esg_tls_secret_local.h")
+#if 1
   Serial.println("[WEB] HTTPS server started on port 443 (TLS setup fix v1).");
 #else
   Serial.println("[WEB] HTTP development server started on port 80.");
@@ -4936,7 +4974,7 @@ void setup() {
 }
 
 // V2 authenticated fresh-address response; V1 broadcast retained only for old Sensors.
-#if __has_include("esg_peer_secret_local.h") && __has_include("esg_tls_secret_local.h")
+#if 1 && 1
 static void answerPeerDiscovery() {
   static WiFiUDP discovery;
   static bool started=false, tried=false, replied=false;
@@ -4987,7 +5025,7 @@ static void answerPeerDiscovery() {
 }
 #endif
 
-#if __has_include("esg_peer_secret_local.h") && __has_include("esg_tls_secret_local.h")
+#if 1 && 1
 static void announcePeerAddress() {
   static WiFiUDP discovery;
   static unsigned long lastSent = 0;
@@ -5005,11 +5043,13 @@ static void announcePeerAddress() {
 #endif
 
 void loop() {
+  if(!EsgRuntime::ready()){Esg12Buzzer::stop();EsgRuntime::service();return;}
   if(configRecoveryRequired) {
     Esg12Buzzer::stop();
     String command;
     if(Esg06::readSerialLine(command)) {
-      if(command=="RECOVERY_STATUS") Serial.println(F("CONFIG_INVALID BUZZER_DISABLED NO_WRITES"));
+      if(command=="ESG_FACTORY_STATUS")EsgRuntime::printStatus();
+      else if(command=="RECOVERY_STATUS") Serial.println(F("CONFIG_INVALID BUZZER_DISABLED NO_WRITES"));
       else if(command=="RECOVERY_REBOOT") ESP.restart();
       else {
         uint8_t version=0; String tag;
@@ -5042,7 +5082,7 @@ void loop() {
   retryWifiIfNeeded();             // Keeps trying the saved network forever if disconnected — never auto-AP
   clearBootCycleCounterIfStable(); // Clears the rapid-power-cycle counter once we've been up 10s
 
-#if __has_include("esg_tls_secret_local.h")
+#if 1
   // Log setup heap health, not credentials. A route log confirms HTTP
   // was reached; idle logging alone does not prove successful TLS.
   static unsigned long lastTlsHeapLog = 0;
@@ -5093,7 +5133,7 @@ void loop() {
   EsgConnectivity::poll(apMode || Esg14::active());
   // A saved SSID is treated conservatively as commissioned. Never reopen AP on a router outage; use existing physical recovery.
   EsgConnectivity::pollSetupScan(apMode);
-#if __has_include("esg_tls_secret_local.h")
+#if 1
   {
     static unsigned long esgTlsLastProbe = 0;
     static bool esgTlsProbeSeen = false;
@@ -5117,16 +5157,16 @@ void loop() {
         (unsigned long)esgServeElapsed, (unsigned long)ESP.getFreeHeap(),
         (unsigned long)ESP.getMaxFreeBlockSize());
   }
-#if __has_include("esg_tls_secret_local.h")
+#if 1
   esgLanHint(apMode || (Esg14::active() && !EsgConnectivity::hasLease()));
 #endif
-#if __has_include("esg_peer_secret_local.h") && __has_include("esg_tls_secret_local.h")
+#if 1 && 1
   answerPeerDiscovery();
-  #if !__has_include("esg_sensor_peer_keys_local.h")
+  #if !1
   announcePeerAddress(); // mixed-version compatibility, not used by new Sensor
   #endif
 #endif
-#if __has_include("esg_tls_secret_local.h") && __has_include("esg_ota_public_key.h")
+#if 1 && __has_include("esg_ota_public_key.h")
   EsgMaintenance::tick(esgMaintenanceSafe());
 #endif
   updateBuzzer();
@@ -5178,8 +5218,12 @@ void loop() {
   }
 
   if (!apMode) {
-    static bool wasConnected = true;
-    bool nowConnected = (WiFi.status() == WL_CONNECTED);
+    static bool wasConnected = false, bootNoticeQueued = false;
+    bool nowConnected = EsgConnectivity::hasLease();
+    if(nowConnected && !bootNoticeQueued && !Esg14::active() && !Esg13Direct::enabled()) {
+      bootNoticeQueued=true;
+      sendTelegramMessage("✅ A Buzzer device is back online\n\nDashboard: https://" + WiFi.localIP().toString());
+    }
     // Actual reconnection attempts are now handled by retryWifiIfNeeded()
     // at the top of loop() — this block just watches for a disconnected
     // -> connected transition so it can log it into WiFi Connection
