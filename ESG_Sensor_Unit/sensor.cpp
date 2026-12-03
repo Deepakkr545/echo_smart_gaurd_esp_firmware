@@ -69,16 +69,10 @@ void begin() {
   pinMode(PIN_SENSOR_TRIG, OUTPUT);
   pinMode(PIN_SENSOR_ECHO, INPUT);
   digitalWrite(PIN_SENSOR_TRIG, LOW);
-  Serial.println("[SENSOR] JSN-SR04T driver initialized.");
+  Serial.println(F("[SENSOR] JSN-SR04T driver initialized."));
 }
 
-float readDistanceCM() {
-  float s1 = pingOnce();
-  delay(SENSOR_SAMPLE_GAP_MS);
-  float s2 = pingOnce();
-  delay(SENSOR_SAMPLE_GAP_MS);
-  float s3 = pingOnce();
-
+static float filteredMedian(float s1, float s2, float s3) {
   // Count how many samples were valid. We need at least 2 valid samples
   // to trust a median — if only 0 or 1 samples are valid, the sensor is
   // either genuinely seeing nothing in range or something's wrong, and
@@ -92,15 +86,58 @@ float readDistanceCM() {
     return -1.0;
   }
 
-  // Replace any invalid (-1) sample with a duplicate of a valid one so
-  // the median still makes sense with simple sorting, rather than writing
-  // separate branching logic for every combination of valid/invalid.
-  if (s1 < 0) s1 = (s2 > 0) ? s2 : s3;
-  if (s2 < 0) s2 = (s1 > 0) ? s1 : s3;
-  if (s3 < 0) s3 = (s1 > 0) ? s1 : s2;
+  // The median of exactly two valid observations is their midpoint.
+  // Previously duplicating the first valid observation made the result
+  // depend on the order of the invalid echo. Keep the three-valid median.
+  if (validCount == 2) {
+    return ((s1 > 0 ? s1 : 0.0f) + (s2 > 0 ? s2 : 0.0f) +
+            (s3 > 0 ? s3 : 0.0f)) * 0.5f;
+  }
 
   sort3(s1, s2, s3);
   return s2; // median
+}
+
+// Only the unarmed main-loop path uses these partial samples. Calibration and
+// every armed/pending/active alarm path retain the original complete read.
+static float pendingSamples[3];
+static uint8_t pendingCount = 0;
+static uint32_t lastPingFinished = 0;
+static bool hasPing = false;
+static float trackedPing() {
+  const float value = pingOnce();
+  lastPingFinished = millis();
+  hasPing = true;
+  return value;
+}
+
+float readDistanceCM() {
+  // Discard partial idle readings before a synchronous safety/calibration read.
+  pendingCount = 0;
+  if (hasPing) {
+    const uint32_t elapsed = millis() - lastPingFinished;
+    if (elapsed < SENSOR_SAMPLE_GAP_MS) delay(SENSOR_SAMPLE_GAP_MS - elapsed);
+  }
+  const float s1 = trackedPing();
+  delay(SENSOR_SAMPLE_GAP_MS);
+  const float s2 = trackedPing();
+  delay(SENSOR_SAMPLE_GAP_MS);
+  const float s3 = trackedPing();
+  // Original synchronous cadence is unchanged between complete readings.
+  hasPing = false;
+  return filteredMedian(s1, s2, s3);
+}
+
+bool pollDistanceCM(float &distanceCm) {
+  const uint32_t elapsed = millis() - lastPingFinished;
+  // A long network operation must not turn an old partial batch into a fresh report.
+  if (pendingCount && elapsed > 500UL) pendingCount = 0;
+  if (hasPing && elapsed < SENSOR_SAMPLE_GAP_MS) return false;
+  pendingSamples[pendingCount++] = trackedPing();
+  if (pendingCount < 3) return false;
+  distanceCm = filteredMedian(pendingSamples[0], pendingSamples[1], pendingSamples[2]);
+  pendingCount = 0;
+  return true;
 }
 
 } // namespace Sensor

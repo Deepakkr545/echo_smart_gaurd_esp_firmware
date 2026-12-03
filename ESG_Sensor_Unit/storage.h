@@ -182,7 +182,7 @@ namespace Storage {
 
   // Resets to factory defaults and saves. Used by "Factory Reset" in
   // the web dashboard later, but also handy for testing now.
-  Settings factoryReset();
+  bool factoryReset();
 
 }
 

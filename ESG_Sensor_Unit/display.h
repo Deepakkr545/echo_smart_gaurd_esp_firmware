@@ -27,13 +27,14 @@ namespace Display {
   // Initializes I2C + SSD1306. Returns false if the display isn't found
   // at the expected I2C address (wiring/address problem).
   bool begin();
+  bool beginOnce(); // automatic recovery: one pass, no 300 ms retry sleeps
 
   // Shows the boot screen: firmware name, version, device name/ID, and
   // a short loading animation. Blocking call — takes ~2 seconds.
-  // deviceName/deviceId default to "Unnamed Device"/"Unnamed ID" until
+  // deviceName/deviceId default to "ESG Sensor"/"Unnamed ID" until
   // configured from the dashboard (Danger Zone) — lets you tell multiple
   // devices apart even before they're named.
-  void showBootScreen(const String &deviceName = "Unnamed Device", const String &deviceId = "Unnamed ID");
+  void showBootScreen(const String &deviceName = "ESG Sensor", const String &deviceId = "Unnamed ID");
 
   // Animated WiFi-status boot screen (typewriter text + IP + progress
   // bar), held for a total of ~7 seconds. Replaces the old two separate

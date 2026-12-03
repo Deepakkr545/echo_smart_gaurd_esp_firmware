@@ -13,6 +13,7 @@ namespace Notify {
   // Call every loop() — internally rate-limited (polls Telegram every
   // few seconds). Responds to the /status command with a full report.
   void checkIncomingCommands();
+  void servicePending();
 
   String currentTimeString();
   String timeStringPlusSeconds(long secs);

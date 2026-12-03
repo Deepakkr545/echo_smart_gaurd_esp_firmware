@@ -5,6 +5,8 @@
 */
 
 #include "display.h"
+#include "esg_setup_code.h"
+#include "esg_oled_brand.h"
 #include "config.h"
 #include <Wire.h>
 #include <Adafruit_GFX.h>
@@ -1934,7 +1936,7 @@ const char* getSkinName(uint8_t skin) {
   return SKIN_NAMES[skin];
 }
 
-bool begin() {
+static bool beginWithAttempts(int maxAttempts) {
   // Wire.begin(SDA, SCL) — explicit pins, even though D2/D1 are the
   // ESP8266 I2C defaults. Being explicit here means this code keeps
   // working correctly even if someone changes the default pins later.
@@ -1942,156 +1944,69 @@ bool begin() {
 
   const uint8_t addrsToTry[2] = { OLED_I2C_ADDR_PRIMARY, OLED_I2C_ADDR_ALT };
 
-  for (int attempt = 1; attempt <= DISPLAY_INIT_ATTEMPTS; attempt++) {
+  for (int attempt = 1; attempt <= maxAttempts; attempt++) {
     for (int a = 0; a < 2; a++) {
-      if (oled.begin(SSD1306_SWITCHCAPVCC, addrsToTry[a])) {
+      Wire.beginTransmission(addrsToTry[a]);
+      if (Wire.endTransmission() == 0 && oled.begin(SSD1306_SWITCHCAPVCC, addrsToTry[a])) {
         activeAddr = addrsToTry[a];
         oled.clearDisplay();
         oled.display();
         initialized = true;
-        Serial.print("[DISPLAY] SSD1306 initialized OK at 0x");
+        Serial.print(F("[DISPLAY] SSD1306 initialized OK at 0x"));
         Serial.print(activeAddr, HEX);
-        if (attempt > 1) { Serial.print(" (attempt "); Serial.print(attempt); Serial.print(")"); }
+        if (attempt > 1) { Serial.print(F(" (attempt ")); Serial.print(attempt); Serial.print(F(")")); }
         Serial.println();
         return true;
       }
     }
-    if (attempt < DISPLAY_INIT_ATTEMPTS) {
-      Serial.print("[DISPLAY] Not found yet (attempt ");
+    if (attempt < maxAttempts) {
+      Serial.print(F("[DISPLAY] Not found yet (attempt "));
       Serial.print(attempt);
-      Serial.print("/");
-      Serial.print(DISPLAY_INIT_ATTEMPTS);
-      Serial.println(") — retrying after power/bus settle delay...");
+      Serial.print(F("/"));
+      Serial.print(maxAttempts);
+      Serial.println(F(") — retrying after power/bus settle delay..."));
       delay(DISPLAY_INIT_RETRY_DELAY_MS);
     }
   }
 
   // Display not found at either address after retries — wrong address
   // (unlikely now, both were tried), bad wiring, or dead panel.
-  Serial.println("[DISPLAY] ERROR: SSD1306 not found at 0x3C or 0x3D after retries.");
-  Serial.println("[DISPLAY] Check wiring: SDA->D2, SCL->D1, plus VCC/GND, and that");
-  Serial.println("[DISPLAY] the module is genuinely powered (some boards need a");
-  Serial.println("[DISPLAY] jumper/solder bridge set for 3.3V vs 5V logic).");
+  Serial.println(F("[DISPLAY] ERROR: SSD1306 not found at 0x3C or 0x3D after retries."));
+  Serial.println(F("[DISPLAY] Check wiring: SDA->D2, SCL->D1, plus VCC/GND, and that"));
+  Serial.println(F("[DISPLAY] the module is genuinely powered (some boards need a"));
+  Serial.println(F("[DISPLAY] jumper/solder bridge set for 3.3V vs 5V logic)."));
   initialized = false;
   return false;
 }
 
+bool begin() { return beginWithAttempts(DISPLAY_INIT_ATTEMPTS); }
+bool beginOnce() { return beginWithAttempts(1); }
+
 void showBootScreen(const String &deviceName, const String &deviceId) {
-  if (!initialized) return; // no panel — nothing safe to draw to
-  oled.clearDisplay();
-
-  // --- Device identity only (firmware name/version kept in Serial) ---
-  oled.setTextColor(SSD1306_WHITE);
-  oled.setTextSize(1);
-  oled.setCursor(0, 10);
-  oled.println("========================");
-  oled.setCursor(0, 24);
-  oled.print("Name: ");
-  oled.println(deviceName);
-  oled.setCursor(0, 34);
-  oled.print("ID: ");
-  oled.println(deviceId);
-  oled.display();
-  delay(1400);
-
-  // --- Simple loading animation: a growing progress bar ---
-  oled.clearDisplay();
-  const int barX = 10;
-  const int barY = 28;
-  const int barW = 108;
-  const int barH = 8;
-
-  oled.drawRect(barX, barY, barW, barH, SSD1306_WHITE);
-  oled.display();
-
-  const int steps = 10;
-  for (int i = 1; i <= steps; i++) {
-    int fillWidth = (barW - 2) * i / steps;
-    oled.fillRect(barX + 1, barY + 1, fillWidth, barH - 2, SSD1306_WHITE);
-    oled.display();
-    delay(120); // Total animation time ≈ 1.2s
-  }
-
-  oled.setCursor(0, 44);
-  oled.println("Loading complete");
-  oled.display();
-  delay(400);
+  (void)deviceName; (void)deviceId;
+  if (!initialized) return;
+  EsgOled::welcome(oled, "SENSOR UNIT");
 }
 
 void showWifiBootScreen(bool apMode, const String &ip) {
-  if (!initialized) return; // no panel — nothing safe to draw to
-  unsigned long screenStart = millis();
-  const char* full = apMode ? "SETUP MODE" : "SYSTEM ONLINE";
-  int fullLen = strlen(full);
-  unsigned long animDuration = 2500;
-  unsigned long t0 = millis();
-
-  while (millis() - t0 < animDuration) {
-    unsigned long t = millis() - t0;
-    oled.clearDisplay();
-
-    oled.drawRoundRect(0, 0, SCREEN_WIDTH, 16, 3, SSD1306_WHITE);
-    drawCenteredText("ECHO SMART GUARD", 4, 1, SSD1306_WHITE);
-    drawDashedHLine(0, 20, SCREEN_WIDTH, 2, 2, SSD1306_WHITE);
-
-    int shown = min((int)(t / 90), fullLen);
-    char buf[24]; memset(buf, 0, sizeof(buf));
-    strncpy(buf, full, shown);
-    oled.setTextSize(1);
-    oled.setTextColor(SSD1306_WHITE);
-    oled.setCursor(4, 26);
-    oled.print(buf);
-    if (((millis() / 350) % 2) == 0 && shown < 20) oled.print('_');
-
-    oled.setCursor(4, 40);
-    oled.print(apMode ? "AP " : "IP ");
-    oled.print(ip);
-
-    int barW = SCREEN_WIDTH - 8;
-    int fill = min((int)(t * barW / (long)animDuration), barW);
-    oled.drawRoundRect(4, 54, barW, 8, 2, SSD1306_WHITE);
-    oled.fillRoundRect(4, 54, fill, 8, 2, SSD1306_WHITE);
-
-    oled.display();
-    delay(30);
+  if (!initialized) return;
+  if (apMode) {
+    showApInstructions(String(WIFI_AP_SSID) + "-" + String(ESP.getChipId(), HEX), ip);
+    return;
   }
-
-  // Hold the final frame (full bar, full text) for the remainder of ~7s total.
-  unsigned long elapsed = millis() - screenStart;
-  if (elapsed < 7000) delay(7000 - elapsed);
+  EsgOled::network(oled, "SENSOR UNIT", ip.length() > 0, ip.c_str());
+  delay(600);
 }
 
 void showConnectingScreen() {
-  if (!initialized) return; // no panel — nothing safe to draw to
-  oled.clearDisplay();
-  oled.drawRoundRect(0, 0, SCREEN_WIDTH, 16, 3, SSD1306_WHITE);
-  drawCenteredText("ECHO SMART GUARD", 4, 1, SSD1306_WHITE);
-  drawDashedHLine(0, 20, SCREEN_WIDTH, 2, 2, SSD1306_WHITE);
-  drawCenteredText("Connecting to WiFi...", 34, 1, SSD1306_WHITE);
-  oled.display();
+  if (!initialized) return;
+  EsgOled::network(oled, "SENSOR UNIT", false, "");
 }
 
 void showApInstructions(const String &ssid, const String &ip) {
-  if (!initialized) return; // no panel — nothing safe to draw to
-  oled.clearDisplay();
-
-  oled.fillRect(0, 0, SCREEN_WIDTH, 12, SSD1306_WHITE);
-  drawCenteredText("WI-FI SETUP NEEDED", 2, 1, SSD1306_BLACK);
-
-  oled.setTextColor(SSD1306_WHITE);
-  oled.setTextSize(1);
-  oled.setCursor(0, 18);
-  oled.print("Connect phone/PC to:");
-  drawCenteredText(ssid.c_str(), 28, 1, SSD1306_WHITE);
-
-  drawDashedHLine(0, 40, SCREEN_WIDTH, 2, 2, SSD1306_WHITE);
-
-  oled.setCursor(0, 46);
-  oled.print("Then open in browser:");
-  String url = "http://" + ip;
-  drawCenteredText(url.c_str(), 56, 1, SSD1306_WHITE);
-
-  oled.display();
+  (void)ip;
+  if (!initialized) return;
+  EsgOled::setup(oled, "SENSOR UNIT", ssid.c_str());
 }
 
 void showReadingScreen(bool armed, bool alarmActive, float distanceCm,
@@ -2203,7 +2118,7 @@ void setPower(bool on) {
   // reboot. This is what makes the dashboard's OLED quick-control able
   // to bring a display back after a loose wire gets reseated.
   if (on && !initialized) {
-    Serial.println("[DISPLAY] setPower(true) requested but panel not initialized — retrying begin()...");
+    Serial.println(F("[DISPLAY] setPower(true) requested but panel not initialized — retrying begin()..."));
     begin();
   }
   if (!initialized) return; // still not there — nothing safe to command
@@ -2226,8 +2141,8 @@ void periodicMaintenance() {
   lastReinitMillis = now;
 
   if (!initialized) return; // begin()'s own retry loop already handles this case
-  Serial.println("[DISPLAY] Periodic re-init (guards against I2C-noise register corruption).");
-  begin();
+  Serial.println(F("[DISPLAY] Periodic re-init (guards against I2C-noise register corruption)."));
+  if (!beginOnce()) return;
   // begin() always leaves the physical panel powered ON — immediately
   // re-apply whatever the user last actually commanded, so a
   // deliberately-off OLED doesn't silently light back up every 5 minutes.

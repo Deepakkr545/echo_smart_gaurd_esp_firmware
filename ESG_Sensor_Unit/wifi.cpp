@@ -1,3 +1,4 @@
+#include "esg_connectivity.h"
 /*
   =====================================================================
   wifi.cpp — WiFi Module (implementation)
@@ -8,6 +9,7 @@
 */
 
 #include "wifi.h"
+#include "esg_setup_code.h"
 #include "config.h"
 #include <ESP8266WiFi.h>
 
@@ -24,10 +26,13 @@ static unsigned long lastRetryMillis = 0;
 #define WIFI_RETRY_INTERVAL_MS 30000UL
 
 static void attemptConnect(const Settings &settings, bool waitAtBoot = false) {
-  Serial.print("[WIFI] Attempting to connect to saved network: ");
+  Serial.print(F("[WIFI] Attempting to connect to saved network: "));
   Serial.println(settings.wifiSSID);
 
+  WiFi.persistent(false);
   WiFi.mode(WIFI_STA);
+  const bool esgDhcpEnabled = WiFi.config(IPAddress(0,0,0,0), IPAddress(0,0,0,0), IPAddress(0,0,0,0));
+  Serial.printf("[ESG-NET] DHCP configuration: %s\n", esgDhcpEnabled ? "OK" : "FAILED");
   // Disables the ESP8266's WiFi modem-sleep power-saving mode. With it
   // left at its default, the radio periodically powers its receiver down
   // between a router's DTIM beacons to save power — on some routers
@@ -40,23 +45,25 @@ static void attemptConnect(const Settings &settings, bool waitAtBoot = false) {
   // connection — worth it for a security device that's mains-powered
   // anyway.
   WiFi.setSleepMode(WIFI_NONE_SLEEP);
+  EsgConnectivity::prepare(settings.wifiSSID);
+  WiFi.setAutoReconnect(true);
   WiFi.begin(settings.wifiSSID, settings.wifiPassword);
 
   unsigned long startAttempt = millis();
   while (waitAtBoot && WiFi.status() != WL_CONNECTED &&
          (millis() - startAttempt) < WIFI_CONNECT_TIMEOUT_MS) {
     delay(300);
-    Serial.print(".");
+    Serial.print(F("."));
   }
   Serial.println();
 
   if (WiFi.status() == WL_CONNECTED) {
     currentMode = MODE_STATION;
-    Serial.print("[WIFI] Connected. IP address: ");
+    Serial.print(F("[WIFI] Connected. IP address: "));
     Serial.println(WiFi.localIP());
   } else {
     currentMode = MODE_CONNECTING;
-    Serial.println("[WIFI] Not connected yet — will keep retrying in the background (no auto-AP-mode).");
+    Serial.println(F("[WIFI] Not connected yet — will keep retrying in the background (no auto-AP-mode)."));
   }
   lastRetryMillis = millis();
 }
@@ -67,7 +74,7 @@ void begin(const Settings &settings) {
   if (!hasSavedCreds) {
     // Truly nothing to retry with — this is the legitimate "brand new
     // device" case, so Access Point mode here is correct and expected.
-    Serial.println("[WIFI] No saved SSID — going straight to Access Point mode.");
+    Serial.println(F("[WIFI] No saved SSID — going straight to Access Point mode."));
     forceAccessPoint();
     return;
   }
@@ -82,7 +89,7 @@ void retry(const Settings &settings) {
     // Was connected, just dropped — fall through to retry logic below
     // rather than waiting a full retry interval to notice.
     currentMode = MODE_CONNECTING;
-    Serial.println("[WIFI] Connection dropped — will retry.");
+    Serial.println(F("[WIFI] Connection dropped — will retry."));
   }
 
   if (WiFi.status() == WL_CONNECTED) {
@@ -95,25 +102,33 @@ void retry(const Settings &settings) {
 
   if (millis() - lastRetryMillis < WIFI_RETRY_INTERVAL_MS) return;
 
-  Serial.println("[WIFI] Retrying connection...");
+  Serial.println(F("[WIFI] Retrying connection..."));
   attemptConnect(settings);
 }
 
 void forceAccessPoint() {
-  Serial.println("[WIFI] Manual override — starting Access Point mode.");
+  Serial.println(F("[WIFI] Manual override — starting Access Point mode."));
+  WiFi.persistent(false);
   WiFi.mode(WIFI_AP);
-  bool apOk = WiFi.softAP(WIFI_AP_SSID, WIFI_AP_PASSWORD);
+  const String setupSsid = String(WIFI_AP_SSID) + "-" + String(ESP.getChipId(), HEX);
+  bool apOk = WiFi.softAP(setupSsid.c_str(), WIFI_AP_PASSWORD);
+  if (apOk) EsgSetupCode::begin();
 
   currentMode = apOk ? MODE_ACCESS_POINT : MODE_CONNECTING;
 
   if (apOk) {
-    Serial.print("[WIFI] Access Point started. SSID: ");
-    Serial.print(WIFI_AP_SSID);
+#if __has_include("esg_identity_secret_local.h") && __has_include("esg_tls_secret_local.h")
+    Serial.println(F("[SETUP] Private TLS build; OLED pairing code active (10 min, 5 attempts)"));
+#else
+    Serial.println(F("[SETUP] Public build: private sketch required for pairing"));
+#endif
+    Serial.print(F("[WIFI] Access Point started. SSID: "));
+    Serial.print(setupSsid);
     Serial.println();
-    Serial.print("[WIFI] Connect to it, then browse to: ");
+    Serial.print(F("[WIFI] Connect to it, then browse to: "));
     Serial.println(WiFi.softAPIP());
   } else {
-    Serial.println("[WIFI] ERROR: Failed to start Access Point. Device is unreachable over WiFi.");
+    Serial.println(F("[WIFI] ERROR: Failed to start Access Point. Device is unreachable over WiFi."));
   }
 }
 

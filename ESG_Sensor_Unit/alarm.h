@@ -38,7 +38,12 @@ namespace Alarm {
 
   // MUST be called every loop() iteration. Non-blocking — turns the
   // buzzer off automatically once the current alarm's duration elapses.
-  void update();
+  void update(const Settings &settings, bool allowAutomaticDelivery);
+  bool deliveryPending();
+  const char *eventKind();
+  bool reportableActive();
+  uint32_t reportedAlarmCount();
+  void triggerManualPanic(const Settings &settings);
 
   // Call when an intruder event is detected (edge-triggered — call this
   // once per new entry into the trigger zone, not every loop iteration
@@ -70,7 +75,7 @@ namespace Alarm {
   // BUZZER_HEARTBEAT_INTERVAL_MS. Pings the remote buzzer unit; sends a
   // Telegram alert on unreachable/restored transitions (edge-triggered,
   // not spammy).
-  void checkHeartbeat(const Settings &settings);
+  void checkHeartbeat(Settings &settings);
 
   // Call once right after WiFi connects — pushes identity to buzzers
   // immediately instead of waiting for the first periodic heartbeat.

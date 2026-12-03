@@ -12,7 +12,7 @@
 namespace Calibration {
 
 bool run(Settings &settings, void (*progressCallback)(int percent)) {
-  Serial.println("[CALIBRATION] Starting. Ensure no-movement.");
+  Serial.println(F("[CALIBRATION] Starting. Ensure no-movement."));
 
   float samples[CALIBRATION_SAMPLE_COUNT];
   int validCount = 0;
@@ -25,9 +25,9 @@ bool run(Settings &settings, void (*progressCallback)(int percent)) {
     }
 
     int percent = ((i + 1) * 100) / CALIBRATION_SAMPLE_COUNT;
-    Serial.print("[CALIBRATION] Progress: ");
+    Serial.print(F("[CALIBRATION] Progress: "));
     Serial.print(percent);
-    Serial.println("%");
+    Serial.println(F("%"));
     if (progressCallback != nullptr) {
       progressCallback(percent);
     }
@@ -35,11 +35,11 @@ bool run(Settings &settings, void (*progressCallback)(int percent)) {
 
   float minValidNeeded = CALIBRATION_SAMPLE_COUNT * CALIBRATION_MIN_VALID_RATIO;
   if (validCount < minValidNeeded) {
-    Serial.print("[CALIBRATION] FAILED — only ");
+    Serial.print(F("[CALIBRATION] FAILED — only "));
     Serial.print(validCount);
-    Serial.print("/");
+    Serial.print(F("/"));
     Serial.print(CALIBRATION_SAMPLE_COUNT);
-    Serial.println(" readings were valid. Check sensor wiring/placement.");
+    Serial.println(F(" readings were valid. Check sensor wiring/placement."));
     return false;
   }
 
@@ -69,7 +69,7 @@ bool run(Settings &settings, void (*progressCallback)(int percent)) {
   if (filteredCount == 0) {
     // Shouldn't happen in practice (mean itself is always within 2*stdDev
     // of itself), but guard against it rather than divide by zero.
-    Serial.println("[CALIBRATION] FAILED — no stable readings after outlier rejection.");
+    Serial.println(F("[CALIBRATION] FAILED — no stable readings after outlier rejection."));
     return false;
   }
 
@@ -78,7 +78,7 @@ bool run(Settings &settings, void (*progressCallback)(int percent)) {
   float triggerDistance = wallDistance - CALIBRATION_SAFETY_MARGIN_CM;
   if (triggerDistance < SENSOR_MIN_RANGE_CM) {
     triggerDistance = SENSOR_MIN_RANGE_CM;
-    Serial.println("[CALIBRATION] WARNING: Wall is very close — trigger distance clamped to sensor minimum range.");
+    Serial.println(F("[CALIBRATION] WARNING: Wall is very close — trigger distance clamped to sensor minimum range."));
   }
 
   settings.wallDistanceCm = wallDistance;
@@ -88,11 +88,11 @@ bool run(Settings &settings, void (*progressCallback)(int percent)) {
 
   bool saved = Storage::save(settings);
 
-  Serial.print("[CALIBRATION] SUCCESS. Wall distance: ");
+  Serial.print(F("[CALIBRATION] SUCCESS. Wall distance: "));
   Serial.print(wallDistance, 1);
-  Serial.print(" cm. Trigger distance set to: ");
+  Serial.print(F(" cm. Trigger distance set to: "));
   Serial.print(triggerDistance, 1);
-  Serial.println(" cm.");
+  Serial.println(F(" cm."));
 
   return saved;
 }

@@ -5,6 +5,7 @@
 #include "stats.h"
 #include <WiFiClientSecure.h>
 #include "telegram_trust_anchor.h"
+#include "esg_part01_notify.h"
 #include <time.h>
 
 namespace Notify {
@@ -22,6 +23,7 @@ static bool *gEStopActive = nullptr;
 static unsigned long *gEStopStartMillis = nullptr;
 static unsigned long *gMuteStartMillis = nullptr;
 
+static EsgP01Notify::Queue esgNotifyQueue;
 static uint32_t totalSent = 0;
 static uint32_t failedCount = 0;
 static unsigned long lastAlertMillis = 0;
@@ -76,11 +78,11 @@ bool isConfigured() {
 
 void sendTextMessage(const String &text, bool ignorePause, bool isSecurityAlert) {
   if (!isConfigured()) {
-    Serial.println("[NOTIFY] Telegram not configured, skipping.");
+    Serial.println(F("[NOTIFY] Telegram not configured, skipping."));
     return;
   }
   if (gSettings != nullptr && !gSettings->alarmEnabled && !ignorePause) {
-    Serial.println("[NOTIFY] Telegram alerts paused, message suppressed.");
+    Serial.println(F("[NOTIFY] Telegram alerts paused, message suppressed."));
     return;
   }
   // Security alerts (intrusion, sustained activity, sensor health) are
@@ -88,7 +90,7 @@ void sendTextMessage(const String &text, bool ignorePause, bool isSecurityAlert)
   // only the alarmEnabled pause above can silence them, that's the
   // one thing this toggle deliberately doesn't touch.
   if (!isSecurityAlert && gSettings != nullptr && !gSettings->notifyOtherEnabled) {
-    Serial.println("[NOTIFY] Other Notifications disabled, non-alert message suppressed.");
+    Serial.println(F("[NOTIFY] Other Notifications disabled, non-alert message suppressed."));
     return;
   }
 
@@ -103,59 +105,19 @@ void sendTextMessage(const String &text, bool ignorePause, bool isSecurityAlert)
     fullText += "\n\n📡 Device name: " + String(gSettings->deviceName) + ", ID: " + String(gSettings->deviceId);
   }
 
-  unsigned long start = millis();
+  if (!esgNotifyQueue.push(fullText,isSecurityAlert,gSettings->telegramBotToken,gSettings->telegramChatId,gSettings->telegramChatId2,gSettings->telegramChatId3)) {
+    ++failedCount; Serial.println(F("[NOTIFY] Queue full or low heap; message not queued"));
+  }
+}
 
-  // Sends fullText to one chat ID. Each recipient needs its own fresh
-  // TLS connection (Telegram's sendMessage API takes chat_id per
-  // request, there's no batch-send), so this repeats the whole
-  // connect/send/read sequence once per configured recipient below.
-  auto sendToOne = [&](const char *chatId) {
-    if (chatId == nullptr || chatId[0] == '\0') return; // empty slot, not configured
-
-    BearSSL::X509List telegramTrust(ESG_TELEGRAM_ROOT_CA);
-    WiFiClientSecure client;
-    client.setTrustAnchors(&telegramTrust);
-    client.setBufferSizes(512, 512); // Default BearSSL buffers (~16KB) can OOM-crash the ESP8266 right after boot when other modules already hold most of the heap. 512B is plenty for Telegram's small JSON responses.
-    client.setTimeout(4000);
-    bool connected = client.connect("api.telegram.org", 443);
-    if (!connected) {
-      // Transient failures are common right after WiFi just connected
-      // (network stack/DNS not fully settled yet) — one quick retry
-      // fixes most of these. MUST call stop() first — reconnecting the
-      // same WiFiClientSecure object without it corrupts the BearSSL
-      // session state and crashes the device (this was the actual bug
-      // causing restarts on every button that sends a Telegram message).
-      client.stop();
-      delay(600);
-      connected = client.connect("api.telegram.org", 443);
-    }
-    if (!connected) {
-      Serial.println("[NOTIFY] Connect failed (after retry).");
-      failedCount++;
-      return;
-    }
-    String msg = fullText;
-    msg.replace("\n", "%0A");
-    msg.replace(" ", "%20");
-    String url = "/bot" + String(gSettings->telegramBotToken) + "/sendMessage?chat_id=" +
-                 String(chatId) + "&text=" + msg;
-    client.print(String("GET ") + url + " HTTP/1.1\r\nHost: api.telegram.org\r\nConnection: close\r\n\r\n");
-    unsigned long t0 = millis();
-    while (client.connected() && millis() - t0 < 5000) {
-      if (client.available()) client.read();
-      yield(); // Explicitly feed the watchdog during this wait
-    }
-    client.stop();
-    totalSent++;
-  };
-
-  sendToOne(gSettings->telegramChatId);
-  sendToOne(gSettings->telegramChatId2);
-  sendToOne(gSettings->telegramChatId3);
-
-  lastResponseMs = millis() - start;
-  lastSuccessMillis = millis();
-  Serial.println("[NOTIFY] Telegram message sent.");
+void servicePending() {
+  if (!isConfigured()) { esgNotifyQueue.clear(); return; }
+  if (!esgNotifyQueue.pending()) return;
+  const unsigned long start=millis();
+  const int outcome=esgNotifyQueue.tick(gSettings->telegramBotToken,gSettings->telegramChatId,gSettings->telegramChatId2,gSettings->telegramChatId3);
+  if (outcome) lastResponseMs=millis()-start;
+  if (outcome>0) { ++totalSent; lastSuccessMillis=millis(); }
+  if (outcome<0) { ++failedCount; Serial.println(F("[NOTIFY] Delivery failed or uncertain; not replayed")); }
 }
 
 void sendIntruderAlert(float distanceCm, uint32_t triggerCount) {
@@ -237,7 +199,7 @@ static void sendFullStatusReport() {
 }
 
 void checkIncomingCommands() {
-  if (!isConfigured()) return;
+  if (!isConfigured() || WiFi.status()!=WL_CONNECTED || ESP.getFreeHeap()<9000) return;
   unsigned long now = millis();
   if (now - lastPollMillis < TELEGRAM_POLL_INTERVAL_MS) return;
   lastPollMillis = now;
@@ -296,6 +258,7 @@ unsigned long getLastSuccessMillis() { return lastSuccessMillis; }
 unsigned long getLastResponseMs() { return lastResponseMs; }
 
 void resetStats() {
+  esgNotifyQueue.clear();
   totalSent = 0;
   failedCount = 0;
   lastAlertMillis = 0;
@@ -304,7 +267,7 @@ void resetStats() {
   lastResponseMs = 0;
   lastUpdateId = 0;
   lastPollMillis = 0;
-  Serial.println("[NOTIFY] Send counters cleared (factory reset).");
+  Serial.println(F("[NOTIFY] Send counters cleared (factory reset)."));
 }
 
 }

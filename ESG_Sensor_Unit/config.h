@@ -22,7 +22,8 @@
 // FIRMWARE IDENTITY
 // ---------------------------------------------------------------------
 #define FIRMWARE_NAME     "Echo Smart Gaurd"
-#define FIRMWARE_VERSION  "1.1.0"
+#define FIRMWARE_VERSION  "1.1.1"
+#define ESG_BUILD_ID "ESG-P02J-PERFORMANCE-SENSOR"
 
 #define NTP_GMT_OFFSET_SEC 19800   // IST (+5:30)
   // NIGHT_START_HOUR/NIGHT_END_HOUR removed — now configurable at
@@ -74,7 +75,7 @@
 // IP address of the portable buzzer unit. Set this to whatever static/
 // reserved IP your router gives that second device (check its Serial
 // Monitor on boot, same as this one).
-#define DEFAULT_BUZZER_DEVICE_IP  "192.168.1.XX" // Fallback only — real value is dashboard-editable, persisted
+#define DEFAULT_BUZZER_DEVICE_IP  "" // Fallback only — real value is dashboard-editable, persisted
 
 // Defaults for buzzer timing (dashboard-editable, persisted — these are
 // only the factory-default starting values).
@@ -83,7 +84,7 @@
 #define DEFAULT_SUSTAINED_THRESHOLD_SEC 10
 
 // Fallback device identity — dashboard-editable, persisted (Danger Zone).
-#define DEFAULT_DEVICE_NAME "Unnamed Device"
+#define DEFAULT_DEVICE_NAME "ESG Sensor"
 // DEFAULT_DEVICE_ID removed — replaced by generateDeviceId() in
 // storage.cpp, which derives a unique 4-letter+4-digit ID per chip
 // instead of every fresh device sharing the same literal string.
@@ -104,7 +105,7 @@
 // How often "last alive" timestamp is saved to EEPROM for diagnostics
 // (used to approximate "last shutdown time" on next boot). Kept
 // infrequent to limit flash wear.
-#define ALIVE_SAVE_INTERVAL_MS 300000UL // 5 minutes
+#define ALIVE_SAVE_INTERVAL_MS 21600000UL // 6 hours
 // NOTE: The remote buzzer ESP8266 implements these endpoints:
 //   /trigger?duration=<ms>&pattern=<1-4>  — continuous or patterned buzz
 //   /pulse?duration=<ms>&pattern=<1-4>    — sustained/pulsed alert pattern
@@ -145,7 +146,7 @@
 // Fallback Access Point — created when no saved WiFi works. This is how
 // you reach the device to configure it, per the "no physical buttons"
 // requirement: everything is done over WiFi.
-#define WIFI_AP_SSID      "ESG Sensor Unit"
+#define WIFI_AP_SSID      "ESG-Sensor"
 #define WIFI_AP_PASSWORD  "12345678"
 
 // How long to try connecting to saved WiFi before giving up and
@@ -178,7 +179,7 @@
 // for how to get them from BotFather). Kept as compile-time constants
 // here (not in Settings/EEPROM) specifically so this feature can't ever
 // trigger a struct-layout change that would wipe your saved calibration.
-#define TELEGRAM_BOT_TOKEN  "PASTE_YOUR_BOT_TOKEN_HERE"
-#define TELEGRAM_CHAT_ID    "PASTE_YOUR_CHAT_ID_HERE"
+#define TELEGRAM_BOT_TOKEN  ""
+#define TELEGRAM_CHAT_ID    ""
 
 #endif // CONFIG_H

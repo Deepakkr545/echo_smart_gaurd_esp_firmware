@@ -6,6 +6,9 @@
 
 */
 
+#if !__has_include("esg_tls_secret_local.h") || !__has_include("esg_identity_secret_local.h") || !__has_include("esg_peer_table_secret_local.h") || !__has_include("esg_peer_tls_secret_local.h")
+#error "ESG production Sensor requires local TLS, identity and peer material; no HTTP fallback"
+#endif
 #include "config.h"
 #include "display.h"
 #include "sensor.h"
@@ -18,6 +21,9 @@
 #include "stats.h"
 #include <time.h>
 #include <EEPROM.h>
+#if __has_include("esg_identity_secret_local.h") && __has_include("esg_tls_secret_local.h")
+#include "esg_identity_protocol.h"
+#endif
 
 Settings settings; // Global — loaded once in setup(), used/updated across loop()
 bool displayAvailable = false; // Set in setup(), used by the calibration progress callback
@@ -63,7 +69,7 @@ unsigned long lastAliveSaveMillis = 0;  // Throttles periodic diagnostics EEPROM
 // long enough to reset it.
 // ---------------------------------------------------------------------
 #define BOOTCYCLE_EEPROM_ADDR 900  // Comfortably past any Settings struct size
-#define BOOTCYCLE_EEPROM_SIZE 950  // Must cover BOOTCYCLE_EEPROM_ADDR + sizeof(BootCycleData)
+#define BOOTCYCLE_EEPROM_SIZE 1024 // Single owner: Storage::begin()
 #define BOOTCYCLE_MAGIC 0xB5
 #define BOOTCYCLE_TRIGGER_COUNT 3
 #define BOOTCYCLE_STABLE_MS 10000UL
@@ -78,7 +84,7 @@ unsigned long bootMillisMark = 0;
 bool bootCycleCounterCleared = false;
 
 void checkRapidBootCycle() {
-  EEPROM.begin(BOOTCYCLE_EEPROM_SIZE);
+  static_assert(BOOTCYCLE_EEPROM_ADDR + sizeof(BootCycleData) <= BOOTCYCLE_EEPROM_SIZE, "Boot counter out of range");
   BootCycleData data;
   EEPROM.get(BOOTCYCLE_EEPROM_ADDR, data);
   if (data.magic != BOOTCYCLE_MAGIC) {
@@ -86,31 +92,30 @@ void checkRapidBootCycle() {
     data.count = 0;
   }
   data.count++;
-  Serial.print("[BOOTCYCLE] Rapid-restart count: ");
+  Serial.print(F("[BOOTCYCLE] Rapid-restart count: "));
   Serial.println(data.count);
 
   if (data.count >= BOOTCYCLE_TRIGGER_COUNT) {
     forceApModeRequested = true;
     data.count = 0; // consume it immediately so it can't double-trigger
-    Serial.println("[BOOTCYCLE] 3 rapid power-cycles detected — will force Access Point (WiFi setup) mode.");
+    Serial.println(F("[BOOTCYCLE] 3 rapid power-cycles detected — will force Access Point (WiFi setup) mode."));
   }
 
   EEPROM.put(BOOTCYCLE_EEPROM_ADDR, data);
-  EEPROM.commit();
+  if (!EEPROM.commit()) Serial.println(F("[BOOTCYCLE] Counter commit failed"));
   bootMillisMark = millis();
 }
 
 void clearBootCycleCounterIfStable() {
   if (bootCycleCounterCleared) return;
   if (millis() - bootMillisMark < BOOTCYCLE_STABLE_MS) return;
-  bootCycleCounterCleared = true;
-
   BootCycleData data;
   data.magic = BOOTCYCLE_MAGIC;
   data.count = 0;
   EEPROM.put(BOOTCYCLE_EEPROM_ADDR, data);
-  EEPROM.commit();
-  Serial.println("[BOOTCYCLE] Stable for 10s — rapid-restart counter reset to 0.");
+  bootCycleCounterCleared = true; // no flash-erase retry storm on failure
+  if (!EEPROM.commit()) { Serial.println(F("[BOOTCYCLE] Counter clear failed")); return; }
+  Serial.println(F("[BOOTCYCLE] Stable for 10s — rapid-restart counter reset to 0."));
 }
 
 // Optional locally provisioned public key. No private key belongs in firmware.
@@ -130,28 +135,29 @@ void setup() {
   Serial.begin(SERIAL_BAUD_RATE);
   delay(200); // Give the serial monitor time to attach after upload
 
-  checkRapidBootCycle(); // Must run before anything else touches EEPROM
 
   Serial.println();
-  Serial.println("=====================================");
+  Serial.println(F("====================================="));
   Serial.print(FIRMWARE_NAME);
-  Serial.print(" — v");
+  Serial.print(F(" — v"));
   Serial.println(FIRMWARE_VERSION);
-  Serial.println("Dashboard");
-  Serial.println("=====================================");
+  Serial.printf("[ESG-BUILD] %s sensor CPU=%u MHz\n", ESG_BUILD_ID, ESP.getCpuFreqMHz());
+  Serial.println(F("Dashboard"));
+  Serial.println(F("====================================="));
 
   // Storage loads FIRST now — the boot screen needs settings.deviceName/
   // deviceId to show real device identity (not just generic firmware info).
   Storage::begin();
   settings = Storage::load();
+  checkRapidBootCycle();
 
-  Serial.print("[MAIN] Boot count: ");
+  Serial.print(F("[MAIN] Boot count: "));
   Serial.println(settings.bootCount);
   settings.bootCount++;
   Storage::save(settings);
 
   armed = settings.armed; // Restore across power loss
-  Serial.print("[MAIN] Restored ARMED state: ");
+  Serial.print(F("[MAIN] Restored ARMED state: "));
   Serial.println(armed ? "ARMED" : "DISARMED");
 
   // --- Night Mode fail-safe (frequent power-cut protection) ---
@@ -170,7 +176,7 @@ void setup() {
     armed = true;
     armedByNightMode = true;
     nightModeFailsafeGuess = true;
-    Serial.println("[MAIN] Night Mode fail-safe: temporarily armed until time syncs (was disarmed before restart).");
+    Serial.println(F("[MAIN] Night Mode fail-safe: temporarily armed until time syncs (was disarmed before restart)."));
   }
 
   // --- Diagnostics: record the PREVIOUS session's on/off history ---
@@ -181,7 +187,7 @@ void setup() {
     settings.historyEnd[idx] = settings.lastAliveEpoch;
     settings.historyCount++;
     Storage::save(settings);
-    Serial.println("[MAIN] Recorded previous session into diagnostics history.");
+    Serial.println(F("[MAIN] Recorded previous session into diagnostics history."));
   }
   settings.sessionStartEpoch = 0; // Will be set once NTP syncs this session
 
@@ -194,9 +200,9 @@ void setup() {
   if (displayOk) {
     Display::setSkin(settings.displaySkin); // Apply the saved reading-screen skin before anything gets drawn
     Display::showBootScreen(settings.deviceName, settings.deviceId);
-    Display::showMessage("System Ready", "Loading settings...");
+    Serial.println(F("[OLED] Unified OLED v2 welcome"));
   } else {
-    Serial.println("[MAIN] Continuing without display.");
+    Serial.println(F("[MAIN] Continuing without display."));
   }
 
   Sensor::begin();
@@ -204,7 +210,7 @@ void setup() {
   Notify::begin(&settings, &armed, &lastDistanceCm,
                 &emergencyStopActive, &emergencyStopStartMillis, &muteStartMillis);
   Stats::begin();
-  Serial.println("[MAIN] System is ARMED by default.");
+  Serial.println(armed ? "[MAIN] System armed" : "[MAIN] System disarmed");
 
   if (displayOk) {
     Display::showConnectingScreen(); // Same visual style as the boot screen that follows it
@@ -227,19 +233,21 @@ void setup() {
 #else
   String dashboardUrl = "http://" + WiFiManager::getIPAddress();
 #endif
-  Serial.print("[MAIN] Dashboard available at: ");
+  Serial.print(F("[MAIN] Dashboard available at: "));
   Serial.println(dashboardUrl);
   Notify::sendTextMessage("✅ A Sensor device is back online\n\nDashboard: " + dashboardUrl);
 
-  configTime(NTP_GMT_OFFSET_SEC, 0, "pool.ntp.org", "time.nist.gov");
+  if (WiFiManager::getMode() != WiFiManager::MODE_ACCESS_POINT || settings.wifiSSID[0] != 0) {
+    configTime(NTP_GMT_OFFSET_SEC, 0, "pool.ntp.org", "time.nist.gov");
+  }
 
   if (displayOk) {
     bool apMode = (WiFiManager::getMode() == WiFiManager::MODE_ACCESS_POINT);
-    Display::showWifiBootScreen(apMode, WiFiManager::getIPAddress()); // ~7s total, animated
-    Display::setPower(settings.oledOn); // Restore OLED on/off across power loss
+    Display::setPower(apMode || settings.oledOn);
+    Display::showWifiBootScreen(apMode, WiFiManager::getIPAddress());
   }
 
-  Serial.println("[MAIN] Commands: CALIBRATE | SETWIFI:ssid,password | ARM | DISARM | TEST | STOP | RESETLOGIN | APMODE");
+  Serial.println(F("[MAIN] Commands: CALIBRATE | SETWIFI:ssid,password | ARM | DISARM | TEST | STOP | RESETLOGIN | APMODE"));
 
   // --- Calibration on first boot: intentionally NOT automatic ---
   // Earlier versions ran a blocking 10s countdown + auto-calibration here
@@ -249,11 +257,11 @@ void setup() {
   // when the person is actually ready and the area is actually clear,
   // instead of racing a fixed countdown right after a fresh flash/reset.
   if (settings.wallDistanceCm <= 0) {
-    Serial.println("[MAIN] Not calibrated yet. Open the dashboard and use Settings > Security > Calibrate now when ready.");
+    Serial.println(F("[MAIN] Not calibrated yet. Open the dashboard and use Settings > Security > Calibrate now when ready."));
   } else {
-    Serial.print("[MAIN] Existing calibration found. Wall distance: ");
+    Serial.print(F("[MAIN] Existing calibration found. Wall distance: "));
     Serial.print(settings.wallDistanceCm, 1);
-    Serial.println(" cm.");
+    Serial.println(F(" cm."));
   }
 }
 
@@ -283,7 +291,7 @@ void checkSerialCommands() {
   if (DashboardServer::maintenanceCommand(line)) return;
 
   if (line == "APMODE") {
-    Serial.println("[MAIN] Manual command — switching to Access Point (WiFi setup) mode now.");
+    Serial.println(F("[MAIN] Manual command — switching to Access Point (WiFi setup) mode now."));
     WiFiManager::forceAccessPoint();
     return;
   }
@@ -306,7 +314,7 @@ void checkSerialCommands() {
     armedByNightMode = false; // manual action — Night Mode should never auto-disarm this
     settings.armed = true;
     Storage::save(settings);
-    Serial.println("[MAIN] System ARMED.");
+    Serial.println(F("[MAIN] System ARMED."));
     return;
   }
 
@@ -315,7 +323,7 @@ void checkSerialCommands() {
     armedByNightMode = false;
     settings.armed = false;
     Storage::save(settings);
-    Serial.println("[MAIN] System DISARMED.");
+    Serial.println(F("[MAIN] System DISARMED."));
     return;
   }
 
@@ -337,7 +345,7 @@ void checkSerialCommands() {
     String pass = split > 0 ? value.substring(split + 1) : String();
     if (user.length() == 0 || user.indexOf(':') >= 0 || pass.length() < 12 ||
         user.length() >= sizeof(settings.dashboardUsername) || pass.length() >= sizeof(settings.dashboardPassword)) {
-      Serial.println("[AUTH] Invalid login. Use SETLOGIN:user,password (12+ password characters)"); return;
+      Serial.println(F("[AUTH] Invalid login. Use SETLOGIN:user,password (12+ password characters)")); return;
     }
     user.toCharArray(settings.dashboardUsername, sizeof(settings.dashboardUsername));
     pass.toCharArray(settings.dashboardPassword, sizeof(settings.dashboardPassword));
@@ -345,7 +353,13 @@ void checkSerialCommands() {
     return;
   }
   if (line == "RESETLOGIN") {
-    Serial.println("[AUTH] Factory login reset disabled. Use USB SETLOGIN:user,password to recover access.");
+#if __has_include("esg_identity_secret_local.h") && __has_include("esg_tls_secret_local.h")
+    strncpy(settings.dashboardUsername, "admin", sizeof(settings.dashboardUsername)-1);
+    EsgIdentity::sign("esg-admin-v1").substring(0,20).toCharArray(settings.dashboardPassword, sizeof(settings.dashboardPassword));
+    Serial.println(Storage::save(settings) ? "[AUTH] Private factory login restored" : "[AUTH] Persistence failed");
+#else
+    Serial.println(F("[AUTH] Private identity required"));
+#endif
     return;
   }
 
@@ -353,7 +367,7 @@ void checkSerialCommands() {
     String payload = line.substring(String("SETWIFI:").length());
     int commaIndex = payload.indexOf(',');
     if (commaIndex < 0) {
-      Serial.println("[MAIN] Invalid format. Use: SETWIFI:ssid,password");
+      Serial.println(F("[MAIN] Invalid format. Use: SETWIFI:ssid,password"));
       return;
     }
 
@@ -362,13 +376,16 @@ void checkSerialCommands() {
 
     if (ssid.length() == 0 || ssid.length() >= sizeof(settings.wifiSSID) ||
         password.length() >= sizeof(settings.wifiPassword)) {
-      Serial.println("[MAIN] SSID/password empty or too long.");
+      Serial.println(F("[MAIN] SSID/password empty or too long."));
       return;
     }
 
     ssid.toCharArray(settings.wifiSSID, sizeof(settings.wifiSSID));
     password.toCharArray(settings.wifiPassword, sizeof(settings.wifiPassword));
-    Storage::save(settings);
+    if (!Storage::save(settings)) {
+      Serial.println(F("[MAIN] WiFi persistence failed; USB retry required"));
+      return;
+    }
 
     // Keep diagnostics accurate even for this quick restart.
     time_t nowT = time(nullptr);
@@ -377,15 +394,15 @@ void checkSerialCommands() {
       Storage::save(settings);
     }
 
-    Serial.print("[MAIN] Saved new WiFi credentials for SSID: ");
+    Serial.print(F("[MAIN] Saved new WiFi credentials for SSID: "));
     Serial.println(ssid);
-    Serial.println("[MAIN] Restarting to apply...");
+    Serial.println(F("[MAIN] Restarting to apply..."));
     delay(500);
     ESP.restart();
     return;
   }
 
-  Serial.println("[MAIN] Unknown command. Use: CALIBRATE | SETWIFI:ssid,password | ARM | DISARM | TEST | STOP");
+  Serial.println(F("[MAIN] Unknown command. Use: CALIBRATE | SETWIFI:ssid,password | ARM | DISARM | TEST | STOP"));
 }
 
 // While the device is in Access Point (first-time setup) mode, the OLED
@@ -395,8 +412,9 @@ void checkSerialCommands() {
 // person's own network. Once it's in Station mode (connected to a real
 // network), it shows the normal reading screen as before.
 void updateDisplayScreen(bool armedState, bool alarmActive, float distanceCm, bool distanceValid) {
+  if (WiFiManager::getMode() == WiFiManager::MODE_ACCESS_POINT) return;
   if (identifyUntilMillis > 0) {
-    if (millis() < identifyUntilMillis) {
+    if (static_cast<int32_t>(millis() - identifyUntilMillis) < 0) {
       Display::setPower(true); // force the panel on even if the user had it set to off, every loop iteration is cheap/idempotent to call
       // Blink every 300ms — alternating a bold message with a blank
       // screen reads as an obvious "look at me" flash, not just a
@@ -410,10 +428,6 @@ void updateDisplayScreen(bool armedState, bool alarmActive, float distanceCm, bo
     }
     identifyUntilMillis = 0; // flash window over, resume normal display
     Display::setPower(settings.oledOn); // restore whatever the saved on/off preference actually was
-  }
-  if (WiFiManager::getMode() == WiFiManager::MODE_ACCESS_POINT) {
-    Display::showApInstructions(WIFI_AP_SSID, WiFiManager::getIPAddress());
-    return;
   }
   Display::showReadingScreen(armedState, alarmActive, distanceCm, distanceValid,
                               WiFiManager::isConnected(), Alarm::isBuzzerReachable(),
@@ -432,16 +446,17 @@ void loop() {
   static unsigned long lastDisplayRetryMillis = 0;
   if (!displayAvailable && millis() - lastDisplayRetryMillis > 10000UL) {
     lastDisplayRetryMillis = millis();
-    if (Display::begin()) {
+    if (Display::beginOnce()) {
       displayAvailable = true;
       Display::setPower(settings.oledOn); // Respect the saved on/off preference
-      Serial.println("[MAIN] Display recovered — now initialized.");
+      Serial.println(F("[MAIN] Display recovered — now initialized."));
     }
   }
   // Guards against a marginal I2C wire slowly corrupting the panel's
   // internal registers (symptom: whole screen turns into a uniform glow
   // instead of showing content) — see display.h for the full explanation.
   Display::periodicMaintenance();
+  displayAvailable = Display::isAvailable();
 
   // Dashboard requests get top priority — processed BEFORE any periodic
   // network checks (Telegram poll, buzzer heartbeat), which can each
@@ -450,8 +465,14 @@ void loop() {
   // seconds before being handled — this is what caused the inconsistent
   // "sometimes fast, sometimes slow" button response.
   DashboardServer::handleClient();
+  // Enrollment rendering must not depend on valid ultrasonic readings.
+  static unsigned long lastSetupFrame = 0;
+  if (WiFiManager::getMode() == WiFiManager::MODE_ACCESS_POINT &&
+      millis() - lastSetupFrame >= 250UL) {
+    lastSetupFrame = millis();
+    Display::showApInstructions(String(WIFI_AP_SSID) + "-" + String(ESP.getChipId(), HEX), WiFiManager::getIPAddress());
+  }
 
-  Notify::checkIncomingCommands();
 
   // --- Diagnostics: mark this session's start once NTP time is known,
   // and periodically save "last alive" so next boot can show an
@@ -464,10 +485,10 @@ void loop() {
       settings.lastAliveEpoch = t;
       Storage::save(settings);
       sessionMarked = true;
-      Serial.println("[MAIN] NTP time synced — diagnostics now active.");
+      Serial.println(F("[MAIN] NTP time synced — diagnostics now active."));
     } else if (millis() - lastNtpWarnMillis > 30000) {
       lastNtpWarnMillis = millis();
-      Serial.println("[MAIN] NTP not synced yet — Diagnostics (session times) will stay blank until it syncs. Check internet/DNS if this persists.");
+      Serial.println(F("[MAIN] NTP not synced yet — Diagnostics (session times) will stay blank until it syncs. Check internet/DNS if this persists."));
     }
   } else if (millis() - lastAliveSaveMillis > ALIVE_SAVE_INTERVAL_MS) {
     lastAliveSaveMillis = millis();
@@ -484,7 +505,7 @@ void loop() {
     if (elapsedSec >= (unsigned long)EMERGENCY_STOP_DURATION_MIN * 60UL) {
       emergencyStopActive = false;
       Notify::sendTextMessage("✅ Emergency Stop Expired\n\nMonitoring auto-resumed at " + Notify::currentTimeString());
-      Serial.println("[MAIN] Emergency Stop auto-expired.");
+      Serial.println(F("[MAIN] Emergency Stop auto-expired."));
     }
   }
 
@@ -497,11 +518,14 @@ void loop() {
     time_t now = time(nullptr);
     if (now > 100000) { // time() only meaningful once NTP has synced
       int hr = localtime(&now)->tm_hour;
-      bool isNight = (hr >= settings.nightStartHour || hr < settings.nightEndHour);
+      bool isNight = settings.nightStartHour == settings.nightEndHour ||
+          (settings.nightStartHour < settings.nightEndHour
+            ? (hr >= settings.nightStartHour && hr < settings.nightEndHour)
+            : (hr >= settings.nightStartHour || hr < settings.nightEndHour));
       if (isNight && !armed) {
         armed = true;
         armedByNightMode = true;
-        Serial.println("[MAIN] Night Mode: auto-arming.");
+        Serial.println(F("[MAIN] Night Mode: auto-arming."));
         Notify::sendTextMessage("🌙 Night Mode Started\n\nThe system has armed itself for the night.");
       } else if (isNight && armedByNightMode && nightModeFailsafeGuess) {
         // The boot-time guess turned out to be correct — it really is
@@ -518,9 +542,9 @@ void loop() {
           // daytime. Nothing to tell the user, the system was never
           // actually night-armed this session.
           nightModeFailsafeGuess = false;
-          Serial.println("[MAIN] Night Mode: failsafe guess corrected (already daytime), no notification.");
+          Serial.println(F("[MAIN] Night Mode: failsafe guess corrected (already daytime), no notification."));
         } else {
-          Serial.println("[MAIN] Night Mode: auto-disarming (was auto-armed by Night Mode).");
+          Serial.println(F("[MAIN] Night Mode: auto-disarming (was auto-armed by Night Mode)."));
           Notify::sendTextMessage("🌙 Night Mode Ended\n\nThe system has disarmed itself for the day.");
         }
       }
@@ -532,30 +556,51 @@ void loop() {
 
   // MUST run every loop iteration — non-blocking check for whether the
   // current alarm's duration has elapsed (see alarm.h/.cpp).
-  Alarm::update();
-  Alarm::checkHeartbeat(settings); // Rate-limited internally (every 60s)
+  Alarm::update(settings, armed && !emergencyStopActive);
 
-  // NOTE: Sensor::readDistanceCM() is blocking (~120-200ms, see sensor.h),
-  // so this loop naturally runs a few times per second. This also means
-  // the dashboard can feel briefly unresponsive while a reading is in
-  // progress — acceptable for now, revisit if it becomes noticeable.
-  float distanceCm = Sensor::readDistanceCM();
+  // Fresh uncalibrated setup only: no pulseIn delay or fake distance samples.
+  // Commissioned, armed, night-mode, pending or active alarms never take this branch.
+  if (WiFiManager::getMode() == WiFiManager::MODE_ACCESS_POINT &&
+      settings.wifiSSID[0] == 0 && settings.wallDistanceCm <= 0 &&
+      !armed && !settings.nightMode && !emergencyStopActive &&
+      !Alarm::isActive() && !Alarm::deliveryPending()) {
+    delay(1);
+    return;
+  }
+
+  // Keep armed detection and pending alarms on the original synchronous cadence.
+  // While disarmed, serve the normal loop between individual pings instead of
+  // sleeping through the two inter-ping gaps. Never publish a partial batch.
+  float distanceCm = -1.0f;
+  if (armed || Alarm::isActive() || Alarm::deliveryPending() ||
+      entryGraceUntilMillis != 0 || exitGraceUntilMillis != 0) {
+    distanceCm = Sensor::readDistanceCM();
+  } else if (!Sensor::pollDistanceCM(distanceCm)) {
+    delay(1);
+    return;
+  }
   lastDistanceCm = distanceCm; // Shared with the dashboard's /status endpoint
 
+  // Routine raw serial output is bounded, but transitions are still logged immediately.
+  static int8_t lastReadingState = -2;
+  static uint32_t lastReadingLog = 0;
   if (distanceCm > 0) {
-    Serial.print("[SENSOR] Distance: ");
-    Serial.print(distanceCm, 4); // 4 decimals — enough to see real vs frozen variance
-    Serial.print(" cm");
-
     bool calibrated = (settings.triggerDistanceCm > 0);
     bool inZone = calibrated && (distanceCm < settings.triggerDistanceCm);
-
-    if (calibrated) {
-      Serial.print(inZone ? "  [WITHIN TRIGGER ZONE]" : "  [beyond trigger zone / at wall]");
-    } else {
-      Serial.print("  [not calibrated yet — type CALIBRATE]");
+    const int8_t readingState = !calibrated ? 0 : (inZone ? 2 : 1);
+    if (readingState != lastReadingState || millis() - lastReadingLog >= 2000UL) {
+      lastReadingState = readingState;
+      lastReadingLog = millis();
+      Serial.print(F("[SENSOR] Distance: "));
+      Serial.print(distanceCm, 4);
+      Serial.print(F(" cm"));
+      if (calibrated) {
+        Serial.print(inZone ? F("  [WITHIN TRIGGER ZONE]") : F("  [beyond trigger zone / at wall]"));
+      } else {
+        Serial.print(F("  [not calibrated yet — type CALIBRATE]"));
+      }
+      Serial.println();
     }
-    Serial.println();
 
     // --- Debounced intrusion detection (false-positive fix) ---
     // How many consecutive in-zone readings are required before this
@@ -569,14 +614,15 @@ void loop() {
                             INTRUSION_CONFIRM_READINGS;               // Normal (2)
     if (inZone) consecutiveInZone++; else consecutiveInZone = 0;
 
-    if (calibrated && armed && !emergencyStopActive && millis() >= exitGraceUntilMillis &&
+    if (calibrated && armed && !emergencyStopActive && (exitGraceUntilMillis == 0 || static_cast<int32_t>(millis() - exitGraceUntilMillis) >= 0) &&
         consecutiveInZone == requiredConfirms && entryGraceUntilMillis == 0) {
       if (settings.entryDelaySec > 0) {
         // Hold off actually sounding the alarm — gives a real occupant
         // time to disarm on the way in. If still armed once this
         // window closes, the check further below fires for real.
         entryGraceUntilMillis = millis() + (unsigned long)settings.entryDelaySec * 1000UL;
-        Serial.println("[ALARM] Intrusion confirmed — entry delay grace period started.");
+        if (entryGraceUntilMillis == 0) entryGraceUntilMillis = 1;
+        Serial.println(F("[ALARM] Intrusion confirmed — entry delay grace period started."));
       } else {
         Alarm::trigger(settings);
         Stats::recordIntrusion();
@@ -589,7 +635,7 @@ void loop() {
     // Entry-delay grace period expiring — fire for real if still armed
     // (a disarm during the grace window already reset this to 0 in the
     // disarm handler, so reaching here means nobody disarmed in time).
-    if (entryGraceUntilMillis > 0 && millis() >= entryGraceUntilMillis) {
+    if (entryGraceUntilMillis > 0 && static_cast<int32_t>(millis() - entryGraceUntilMillis) >= 0) {
       entryGraceUntilMillis = 0;
       if (armed && !emergencyStopActive) {
         Alarm::trigger(settings);
@@ -603,7 +649,7 @@ void loop() {
     // Exit-delay window closing — the sensor genuinely starts watching
     // as of this moment, so this is when "System Armed" actually means
     // it, not back when the button was first tapped.
-    if (exitGraceUntilMillis > 0 && millis() >= exitGraceUntilMillis) {
+    if (exitGraceUntilMillis != 0 && static_cast<int32_t>(millis() - exitGraceUntilMillis) >= 0) {
       exitGraceUntilMillis = 0;
       if (exitGraceConfirmPending) {
         exitGraceConfirmPending = false;
@@ -667,7 +713,11 @@ void loop() {
     updateDisplayScreen(armed, Alarm::isActive(), distanceCm, true);
 
   } else {
-    Serial.println("[SENSOR] INVALID / TIMEOUT — no reliable reading");
+    if (lastReadingState != -1 || millis() - lastReadingLog >= 2000UL) {
+      lastReadingState = -1;
+      lastReadingLog = millis();
+      Serial.println(F("[SENSOR] INVALID / TIMEOUT — no reliable reading"));
+    }
     // Don't reset consecutiveInZone here — a momentary sensor dropout
     // shouldn't be treated as "object left the zone" mid-confirmation.
     Stats::recordSensorReading(0, false);
@@ -706,5 +756,14 @@ void loop() {
     }
   } else {
     frozenAlertSent = false;
+  }
+  // Optional network tasks never precede local detection or queued alarm delivery.
+  if (WiFiManager::isConnected() && !Alarm::deliveryPending() && !Alarm::isActive() &&
+      entryGraceUntilMillis==0 && exitGraceUntilMillis==0 && (!armed || consecutiveInZone==0 || consecutiveInZone>=5)) {
+    static uint8_t esgNetworkTurn=0;
+    if (++esgNetworkTurn==3) esgNetworkTurn=0;
+    if (esgNetworkTurn==0) Alarm::checkHeartbeat(settings);
+    else if (esgNetworkTurn==1) Notify::servicePending();
+    else Notify::checkIncomingCommands();
   }
 }

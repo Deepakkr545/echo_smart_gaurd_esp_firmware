@@ -127,7 +127,7 @@ void resetAll() {
   protectionMs = 0; pauseMs = 0; estopMs = 0;
   armedStartMillis = 0; longestArmedMs = 0; wasArmed = false;
   wifiConnectedSince = 0; lastReconnect = 0;
-  Serial.println("[STATS] All counters cleared (factory reset).");
+  Serial.println(F("[STATS] All counters cleared (factory reset)."));
 }
 
 }

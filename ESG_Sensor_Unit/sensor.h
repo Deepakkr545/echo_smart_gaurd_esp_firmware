@@ -34,6 +34,8 @@ namespace Sensor {
   // about. If we ever need higher sample rates, this would need to
   // become non-blocking/interrupt-driven — noted for future scalability.
   float readDistanceCM();
+  // Returns true only for a complete, newly filtered idle reading.
+  bool pollDistanceCM(float &distanceCm);
 
 }
 
