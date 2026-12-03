@@ -2,10 +2,13 @@
 #include <Arduino.h>
 #include <Updater.h>
 #include <bearssl/bearssl.h>
+#include "esg_part09_image_binding.h"
 
 // Compiled only in TLS + signed-updater builds. One USB-authorized image.
 namespace EsgMaintenance {
-static String expectedHash;
+static const char imageIdentity[] PROGMEM = "[ESG15_TRIAL_IMAGE:" ESG_MAINTENANCE_ROLE ":" FIRMWARE_VERSION ":END]";
+static Esg09::MarkerScan markerScan;
+static String expectedHash, expectedVersion;
 static size_t expectedSize = 0, written = 0;
 static unsigned long opened = 0, started = 0;
 static bool armed = false, active = false, complete = false, failed = false, staged = false;
@@ -18,33 +21,18 @@ static bool hex64(const String &s) {
   for (unsigned i=0;i<64;i++) if (!((s[i]>='0' && s[i]<='9') || (s[i]>='a' && s[i]<='f'))) return false;
   return true;
 }
-static bool newer(const String &candidate, const String &current) {
-  unsigned long a[3] = {}, b[3] = {};
-  const String values[] = {candidate,current};
-  for (int k=0;k<2;k++) {
-    int part=0, digits=0;
-    for (unsigned i=0;i<values[k].length();i++) {
-      char c=values[k][i];
-      if (c=='.') { if (!digits || part==2) return false; part++; digits=0; continue; }
-      if (c<'0'||c>'9'||++digits>5) return false;
-      unsigned long *out=k==0?a:b; out[part]=out[part]*10+(c-'0');
-    }
-    if (part!=2 || !digits) return false;
-  }
-  for (int i=0;i<3;i++) if (a[i]!=b[i]) return a[i]>b[i];
-  return false;
-}
 static bool authorize(const String &line, const char *version, bool safe) {
-  if (!safe || active || staged || !line.startsWith("OTAARM:")) return false;
+  if (active || staged || !line.startsWith("OTAARM:")) return false;
   armed=false;
+  if (!safe) return false;
   int first=line.indexOf(':',7), second=line.indexOf(':',first+1);
   if (first<0 || second<0) return false;
   String hash=line.substring(7,first), sizeText=line.substring(first+1,second), target=line.substring(second+1);
-  if (!hex64(hash) || sizeText.length()==0 || sizeText.length()>7 || !newer(target,version)) return false;
+  if (!hex64(hash) || sizeText.length()==0 || sizeText.length()>7 || !Esg09::newer(target.c_str(),version)) return false;
   for (unsigned i=0;i<sizeText.length();i++) if (sizeText[i]<'0'||sizeText[i]>'9') return false;
   unsigned long size=sizeText.toInt();
   if (size<1024 || size>2097152UL || size>ESP.getFreeSketchSpace()) return false;
-  expectedHash=hash; expectedSize=size; opened=millis(); armed=true; return true;
+  expectedHash=hash; expectedVersion=target; expectedSize=size; opened=millis(); armed=true; return true;
 }
 static void abortUpload() {
   // ESP8266 core 3.1.2 has no abort(). An incomplete end(false) clears
@@ -71,7 +59,8 @@ static void registerRoute(Server &server, Safe safe, Auth auth) {
   });
   server.on("/esg/maintenance/update", HTTP_POST, [&server,safe,auth]() {
     if (!auth() || !safe() || !active || !complete || failed || written!=expectedSize ||
-        millis()-started>180000UL || hashHex()!=expectedHash) {
+        millis()-started>180000UL || hashHex()!=expectedHash ||
+        !markerScan.valid() || !Esg09::rsa2048Trailer(imageTail)) {
       abortUpload(); server.send(403,"text/plain","Maintenance upload rejected"); return;
     }
     // Exact length and physical digest checked before core RSA signature verification.
@@ -88,12 +77,15 @@ static void registerRoute(Server &server, Safe safe, Auth auth) {
       complete=false; failed=true;
       if (!armed || staged || millis()-opened>120000UL || !safe() || !auth() || upload.name!="image") return;
       armed=false; written=0; started=millis(); br_sha256_init(&digest);
+      const String marker=String(F("[ESG09_IMAGE:" ESG_MAINTENANCE_ROLE ":"))+expectedVersion+F(":END]");
+      if (expectedSize<=260 || !markerScan.begin(marker.c_str(),expectedSize-260)) return;
       if (!Update.begin(expectedSize,U_FLASH)) return;
       active=true; failed=false;
     } else if (upload.status==UPLOAD_FILE_WRITE) {
       if (!active || failed) return;
       if (!safe() || millis()-started>180000UL || upload.currentSize>expectedSize-written) { abortUpload(); return; }
       br_sha256_update(&digest,upload.buf,upload.currentSize);
+      markerScan.feed(upload.buf,upload.currentSize);
       const size_t bodyLimit=expectedSize-tailSize;
       const size_t bodyRemaining=written<bodyLimit ? bodyLimit-written : 0;
       const size_t bodyCount=upload.currentSize<bodyRemaining ? upload.currentSize : bodyRemaining;
@@ -110,5 +102,8 @@ static void registerRoute(Server &server, Safe safe, Auth auth) {
     } else if (upload.status==UPLOAD_FILE_ABORTED) { abortUpload(); }
   });
 }
-static void tick() { if (active && millis()-started>180000UL) abortUpload(); }
+static void tick(bool safe) {
+  if (armed && (!safe || millis()-opened>120000UL)) armed=false;
+  if (active && (!safe || millis()-started>180000UL)) abortUpload();
+}
 }

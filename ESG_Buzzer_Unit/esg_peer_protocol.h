@@ -2,6 +2,10 @@
 #include <Arduino.h>
 #include <bearssl/bearssl.h>
 #include "esg_peer_secret_local.h"
+// Optional physically provisioned distinct keys; no automatic key creation.
+#if __has_include("esg_sensor_peer_keys_local.h")
+#include "esg_sensor_peer_keys_local.h"
+#endif
 
 namespace EsgPeer {
 static String hex(const uint8_t *bytes, size_t size) {
@@ -27,16 +31,47 @@ static String nonce() {
   ESP.random(bytes, sizeof(bytes));
   return hex(bytes, sizeof(bytes));
 }
-static String mac(const String &message) {
+static size_t keyCount() {
+#if __has_include("esg_sensor_peer_keys_local.h")
+  static_assert(sizeof(ESG_SENSOR_PEER_KEYS)/sizeof(ESG_SENSOR_PEER_KEYS[0])>=1 && sizeof(ESG_SENSOR_PEER_KEYS)/sizeof(ESG_SENSOR_PEER_KEYS[0])<=5,"Invalid Sensor key count");
+  static_assert(sizeof(ESG_SENSOR_PEER_KEYS[0])==32,"Invalid Sensor key size");
+  return sizeof(ESG_SENSOR_PEER_KEYS)/sizeof(ESG_SENSOR_PEER_KEYS[0]);
+#else
+  return 1;
+#endif
+}
+static const uint8_t *keyAt(int index) {
+  if (index<0 || static_cast<size_t>(index)>=keyCount()) return nullptr;
+#if __has_include("esg_sensor_peer_keys_local.h")
+  return ESG_SENSOR_PEER_KEYS[index];
+#else
+  return ESG_PEER_KEY;
+#endif
+}
+static String macFor(int index,const String &message) {
+  const uint8_t *secret=keyAt(index);
+  if (!secret) return String();
   br_hmac_key_context key;
   br_hmac_context ctx;
   uint8_t digest[32];
-  br_hmac_key_init(&key, &br_sha256_vtable, ESG_PEER_KEY, sizeof(ESG_PEER_KEY));
+  br_hmac_key_init(&key, &br_sha256_vtable, secret, 32);
   br_hmac_init(&ctx, &key, sizeof(digest));
   br_hmac_update(&ctx, message.c_str(), message.length());
   br_hmac_out(&ctx, digest);
   return hex(digest, sizeof(digest));
 }
+static int matchingKey(const String &message,const String &proof) {
+  if (!isHex(proof,64)) return -1;
+  int match=-1;
+  for (size_t i=0;i<keyCount();++i) {
+    if (equal(proof,macFor(static_cast<int>(i),message),64)) {
+      if (match>=0) return -1;
+      match=static_cast<int>(i);
+    }
+  }
+  return match;
+}
+static String mac(const String &message) { return macFor(0,message); }
 static String field(const String &s) { return String(s.length()) + ":" + s; }
 static int digit(char c) {
   if (c >= '0' && c <= '9') return c - '0';

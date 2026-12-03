@@ -175,6 +175,9 @@ namespace Storage {
   // defaults instead — and saves them, so the next boot has a valid
   // baseline to read.
   Settings load();
+  bool needsRecovery();
+  bool persistenceBlocked();
+  bool migratePhysical(uint8_t version,const char *tag);
 
   // Saves the given settings to EEPROM, computing and storing a fresh
   // checksum, then commits to flash. Returns true on success.

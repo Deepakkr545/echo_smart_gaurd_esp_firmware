@@ -6,6 +6,7 @@
 #include <WiFiClientSecure.h>
 #include "telegram_trust_anchor.h"
 #include "esg_part01_notify.h"
+#include "esg_part06_telegram.h"
 #include <time.h>
 
 namespace Notify {
@@ -31,7 +32,7 @@ static uint32_t lastAlertEpoch = 0;
 static unsigned long lastSuccessMillis = 0;
 static unsigned long lastResponseMs = 0;
 
-static long lastUpdateId = 0;
+static int32_t lastUpdateId = 0;
 static unsigned long lastPollMillis = 0;
 #define TELEGRAM_POLL_INTERVAL_MS 17000 // Deliberately NOT a factor of 60000 (buzzer heartbeat interval) — was 20000, which meant both blocking network calls fired in the SAME loop pass every 60s, stacking their blocking time enough to trip the watchdog and force a reboot.
 #define TELEGRAM_POLL_MAX_WAIT_MS 1200  // Was 4000 — getUpdates with timeout=0 replies almost instantly
@@ -43,12 +44,13 @@ static String formatTime(time_t t) {
   return String(buf);
 }
 
-static String fmtDur(unsigned long ms) {
-  unsigned long s = ms / 1000;
-  unsigned long h = s / 3600, m = (s % 3600) / 60, sec = s % 60;
-  if (h > 0) return String(h) + "h " + String(m) + "m";
-  if (m > 0) return String(m) + "m " + String(sec) + "s";
-  return String(sec) + "s";
+static String fmtDur(uint64_t ms) {
+  const uint64_t s=ms/1000ULL;
+  char value[48];
+  if (s>=3600) snprintf(value,sizeof(value),"%lluh %lum",static_cast<unsigned long long>(s/3600),static_cast<unsigned long>((s%3600)/60));
+  else if (s>=60) snprintf(value,sizeof(value),"%lum %lus",static_cast<unsigned long>(s/60),static_cast<unsigned long>(s%60));
+  else snprintf(value,sizeof(value),"%lus",static_cast<unsigned long>(s));
+  return String(value);
 }
 
 void begin(Settings *settingsPtr, bool *armedPtr, float *lastDistanceCmPtr,
@@ -110,13 +112,22 @@ void sendTextMessage(const String &text, bool ignorePause, bool isSecurityAlert)
   }
 }
 
+void expirePending() {
+  if (!isConfigured()) { esgNotifyQueue.clear(); return; }
+  const uint8_t expired=esgNotifyQueue.expire(millis());
+  if (expired) {
+    failedCount=UINT32_MAX-failedCount<expired?UINT32_MAX:failedCount+expired;
+    Serial.println(F("[NOTIFY] Queued notifications expired without confirmed delivery"));
+  }
+}
+uint8_t pendingCount() { return esgNotifyQueue.count(); }
 void servicePending() {
   if (!isConfigured()) { esgNotifyQueue.clear(); return; }
   if (!esgNotifyQueue.pending()) return;
   const unsigned long start=millis();
   const int outcome=esgNotifyQueue.tick(gSettings->telegramBotToken,gSettings->telegramChatId,gSettings->telegramChatId2,gSettings->telegramChatId3);
   if (outcome) lastResponseMs=millis()-start;
-  if (outcome>0) { ++totalSent; lastSuccessMillis=millis(); }
+  if (outcome>0) { ++totalSent; if(esgNotifyQueue.deliveredPriority()) Stats::recordAlertSent(); lastSuccessMillis=millis(); }
   if (outcome<0) { ++failedCount; Serial.println(F("[NOTIFY] Delivery failed or uncertain; not replayed")); }
 }
 
@@ -176,7 +187,7 @@ static void sendFullStatusReport() {
   r += "🌍 IP: " + WiFiManager::getIPAddress() + "\n\n";
 
   r += "— Telegram —\n";
-  r += "🤖 Bot Status: Connected\n";
+  r += "🤖 Bot configured; delivery status depends on confirmed requests\n";
   r += "📬 Total Alerts Sent: " + String(totalSent) + "\n\n";
 
   r += "— Statistics (since reboot) —\n";
@@ -187,7 +198,7 @@ static void sendFullStatusReport() {
 
   r += "— Device —\n";
   r += "💡 OLED: " + String(gSettings->oledOn ? "ON" : "OFF") + "\n";
-  r += "🔊 Wireless Siren: Not yet implemented\n\n";
+  r += "🔊 Peer relay acknowledgement is not proof of audible output\n\n";
 
   r += "— Buzzer Timing —\n";
   r += "🔊 Buzzer Hardware: " + String(gSettings->buzzerMasterEnabled ? "ON" : "OFF") + "\n";
@@ -208,17 +219,18 @@ void checkIncomingCommands() {
   WiFiClientSecure client;
   client.setTrustAnchors(&telegramTrust);
   client.setBufferSizes(512, 512); // Default BearSSL buffers (~16KB) can OOM-crash the ESP8266 right after boot when other modules already hold most of the heap. 512B is plenty for Telegram's small JSON responses.
+  if (!client.setSSLVersion(BR_TLS12,BR_TLS12)) return;
   client.setTimeout(3000);
   if (!client.connect("api.telegram.org", 443)) return;
 
   String url = "/bot" + String(gSettings->telegramBotToken) + "/getUpdates?offset=" +
                String(lastUpdateId + 1) + "&limit=5&timeout=0";
-  client.print(String("GET ") + url + " HTTP/1.1\r\nHost: api.telegram.org\r\nConnection: close\r\n\r\n");
+  client.print(String("GET ") + url + " HTTP/1.0\r\nHost: api.telegram.org\r\nConnection: close\r\n\r\n");
 
   String response;
   unsigned long t0 = millis();
   while ((client.connected() || client.available()) && millis() - t0 < TELEGRAM_POLL_MAX_WAIT_MS) {
-    while (client.available()) {
+    while (client.available() && millis()-t0<TELEGRAM_POLL_MAX_WAIT_MS) {
       if (response.length() >= 8192) { client.stop(); return; }
       response += (char)client.read();
     }
@@ -226,28 +238,20 @@ void checkIncomingCommands() {
   }
   client.stop();
 
-  int searchPos = 0;
-  while (true) {
-    int idIdx = response.indexOf("\"update_id\":", searchPos);
-    if (idIdx < 0) break;
-    int idStart = idIdx + 12;
-    int idEnd = response.indexOf(",", idStart);
-    if (idEnd < 0) idEnd = response.indexOf("}", idStart);
-    long updateId = response.substring(idStart, idEnd).toInt();
-    if (updateId > lastUpdateId) lastUpdateId = updateId;
-
-    int nextIdIdx = response.indexOf("\"update_id\":", idStart);
-    int textIdx = response.indexOf("\"text\":\"", idIdx);
-    if (textIdx >= 0 && (nextIdIdx < 0 || textIdx < nextIdIdx)) {
-      int textStart = textIdx + 8;
-      int textEnd = response.indexOf("\"", textStart);
-      String text = response.substring(textStart, textEnd);
-      if (text.indexOf("/status") >= 0) {
-        sendFullStatusReport();
-      }
-    }
-    searchPos = idStart;
+  const int split=response.indexOf("\r\n\r\n");
+  if(split<0 || (!response.startsWith("HTTP/1.0 200 ") && !response.startsWith("HTTP/1.1 200 ")))return;
+  String headers=response.substring(0,split); headers.toLowerCase();
+  // HTTP/1.0 requests should not be chunked; reject unsupported framing.
+  if(headers.indexOf("\r\ntransfer-encoding:")>=0)return;
+  const int contentAt=headers.indexOf("\r\ncontent-length:");
+  const size_t bodyAt=split+4;
+  if(contentAt>=0){int end=headers.indexOf('\n',contentAt+2);if(end<0)end=headers.length();
+    String count=headers.substring(contentAt+17,end);count.trim();if(count.length()==0||count.length()>5)return;
+    for(unsigned i=0;i<count.length();++i)if(count[i]<'0'||count[i]>'9')return;
+    if(size_t(count.toInt())!=response.length()-bodyAt)return;
   }
+  Esg06::authorizedUpdates(response.c_str()+bodyAt,response.length()-bodyAt,lastUpdateId,
+      gSettings->telegramChatId,gSettings->telegramChatId2,gSettings->telegramChatId3,[](){sendFullStatusReport();});
 }
 
 uint32_t getTotalSent() { return totalSent; }

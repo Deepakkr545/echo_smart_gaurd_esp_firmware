@@ -5,6 +5,7 @@
 */
 
 #include "calibration.h"
+#include "esg_part15_policy.h"
 #include "config.h"
 #include "sensor.h"
 #include <time.h>
@@ -76,9 +77,9 @@ bool run(Settings &settings, void (*progressCallback)(int percent)) {
   float wallDistance = filteredSum / filteredCount;
 
   float triggerDistance = wallDistance - CALIBRATION_SAFETY_MARGIN_CM;
-  if (triggerDistance < SENSOR_MIN_RANGE_CM) {
-    triggerDistance = SENSOR_MIN_RANGE_CM;
-    Serial.println(F("[CALIBRATION] WARNING: Wall is very close — trigger distance clamped to sensor minimum range."));
+  if (!Esg15::usableTrigger(triggerDistance)) {
+    Serial.println(F("[CALIBRATION] FAILED: usable trigger range unavailable; previous calibration retained."));
+    return false;
   }
 
   settings.wallDistanceCm = wallDistance;

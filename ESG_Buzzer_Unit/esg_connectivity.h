@@ -2,6 +2,7 @@
 #include <Arduino.h>
 #include <ESP8266WiFi.h>
 #include <string.h>
+#include "esg_part07_policy.h"
 
 // Diagnostic state only: no credential persistence, no fixed addresses,
 // no new network endpoints, no changes to existing secure pairing.
@@ -51,7 +52,12 @@ inline void prepare(const char *ssid) {
     s.target[sizeof(s.target) - 1] = '\0';
     s.haveScan = false; s.ssidSeen = false; s.lastScan = 0;
   }
+  s.associated = false; s.dhcpFailed = false;
   s.attemptAt = millis();
+}
+inline bool shouldRetryStation() {
+  const State &s=state();
+  return s.installed && !hasLease() && Esg07::retryDue(millis(),s.attemptAt,s.associated,s.associatedAt,s.dhcpFailed,s.scanning,s.lastScan);
 }
 inline const char *statusText() {
   const State &s = state();

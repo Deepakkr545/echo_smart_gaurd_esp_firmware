@@ -28,14 +28,14 @@ namespace Sensor {
   // Returns -1.0 if no valid reading could be obtained (timeout, or all
   // 3 samples were out of the valid sensor range).
   //
-  // NOTE: This call takes ~120-200ms (3 pings + gaps). It is intentionally
-  // blocking — for this project's polling rate (a few times per second)
-  // that's acceptable, and it keeps the logic simple and easy to reason
-  // about. If we ever need higher sample rates, this would need to
-  // become non-blocking/interrupt-driven — noted for future scalability.
+  // Calibration-only bounded cooperative wait on the interrupt engine.
+  // The operational loop uses pollDistanceCM(), never waits for echo edges.
   float readDistanceCM();
-  // Returns true only for a complete, newly filtered idle reading.
+  // Returns true only for a complete, newly filtered reading in any alarm state.
   bool pollDistanceCM(float &distanceCm);
+  enum class ReadingKind : uint8_t { Valid=0, BlindZone=1, Timeout=2, OutOfRange=3, Unknown=4 };
+  ReadingKind lastReadingKind();
+  void discardPartial();
 
 }
 

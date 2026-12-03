@@ -14,7 +14,7 @@ namespace Stats {
   void recordSensorReading(float distanceCm, bool valid);
 
   // Call every loop with current armed/muted/estop state (accumulates durations).
-  void recordState(bool armed, bool muted, bool estopActive);
+  void recordState(bool armed, bool muted, bool estopActive, bool detectionEligible);
 
   // Call once when an intrusion is confirmed.
   void recordIntrusion();
@@ -40,10 +40,11 @@ namespace Stats {
   uint32_t getTodayIntrusions();
   uint32_t getTodayAlerts();
 
-  unsigned long getProtectionTimeMs();
-  unsigned long getPauseTimeMs();
-  unsigned long getEstopTimeMs();
-  unsigned long getLongestArmedMs();
+  uint64_t getProtectionTimeMs();
+  uint64_t getDetectionEligibleTimeMs();
+  uint64_t getPauseTimeMs();
+  uint64_t getEstopTimeMs();
+  uint64_t getLongestArmedMs();
 
   unsigned long getWifiConnectedSinceMillis(); // 0 if never
   unsigned long getLastReconnectMillis();      // 0 if never

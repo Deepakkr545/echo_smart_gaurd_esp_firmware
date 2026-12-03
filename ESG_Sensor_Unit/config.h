@@ -22,8 +22,8 @@
 // FIRMWARE IDENTITY
 // ---------------------------------------------------------------------
 #define FIRMWARE_NAME     "Echo Smart Gaurd"
-#define FIRMWARE_VERSION  "1.1.1"
-#define ESG_BUILD_ID "ESG-P02J-PERFORMANCE-SENSOR"
+#define FIRMWARE_VERSION  "1.1.6"
+#define ESG_BUILD_ID "ESG-P15-AUDIT-SENSOR"
 
 #define NTP_GMT_OFFSET_SEC 19800   // IST (+5:30)
   // NIGHT_START_HOUR/NIGHT_END_HOUR removed — now configurable at

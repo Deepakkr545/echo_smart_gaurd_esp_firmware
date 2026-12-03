@@ -5,6 +5,8 @@
 */
 
 #include "storage.h"
+#include "esg_part06_journal.h"
+#include "esg_part06_legacy.h"
 #include "config.h"
 #include <EEPROM.h>
 #if __has_include("esg_identity_secret_local.h") && __has_include("esg_tls_secret_local.h")
@@ -293,6 +295,11 @@ struct SettingsV14 {
 };
 
 namespace Storage {
+static Esg06::Journal<Settings,0x45530616UL> journal;
+static bool recoveryRequired=false;
+static bool writesBlocked=false;
+bool persistenceBlocked(){return recoveryRequired || writesBlocked;}
+bool needsRecovery(){return recoveryRequired;}
 
 static uint16_t computeChecksum(const uint8_t *bytes, size_t len) {
   uint16_t sum = 0;
@@ -354,6 +361,780 @@ static Settings defaults() {
   return s;
 }
 
+static bool migrateKnown(uint8_t version,Settings &out,const char *legacyTag) {
+  switch(version) {
+    case 1: {
+      SettingsV1 old; EEPROM.get(0,old);
+      if (!Esg06::legacyMagic(old.magic,legacyTag) || old.version!=1 || old.checksum!=checksumOfV1(old)) return false;
+      if (!Esg06::legacyText(old.wifiSSID) || !Esg06::legacyText(old.wifiPassword) ||
+          !Esg06::legacyFlag(old.alarmEnabled) || !Esg06::legacyFlag(old.autoArm) || !Esg06::legacyFlag(old.nightMode)) return false;
+      out=defaults();
+      memcpy(out.wifiSSID,old.wifiSSID,sizeof(old.wifiSSID));
+      memcpy(out.wifiPassword,old.wifiPassword,sizeof(old.wifiPassword));
+      out.triggerDistanceCm=old.triggerDistanceCm;
+      out.wallDistanceCm=old.wallDistanceCm;
+      out.lastCalibrationEpoch=old.lastCalibrationEpoch;
+      out.alarmEnabled=old.alarmEnabled;
+      out.alarmDurationSec=old.alarmDurationSec;
+      out.autoArm=old.autoArm;
+      out.nightMode=old.nightMode;
+      out.timezoneOffsetHours=old.timezoneOffsetHours;
+      out.bootCount=old.bootCount;
+      // V1 did not persist armed state. Never guess an armed preference.
+      out.armed=false;
+      memset(out.telegramBotToken,0,sizeof(out.telegramBotToken));
+      memset(out.telegramChatId,0,sizeof(out.telegramChatId));
+      memset(out.buzzerDeviceIp,0,sizeof(out.buzzerDeviceIp));
+      memset(out.buzzerIps,0,sizeof(out.buzzerIps));
+      strncpy(out.currentMode,out.nightMode?"home":"off",sizeof(out.currentMode)-1);
+      out.entryDelaySec=0; out.exitDelaySec=0;
+      return true;
+    }
+    case 2: {
+      SettingsV2 old; EEPROM.get(0,old);
+      if (memcmp(old.magic,legacyTag,4)!=0 || old.version!=2 || old.checksum!=checksumOfV2(old)) return false;
+      if (!memchr(old.wifiSSID,0,sizeof(old.wifiSSID))) return false;
+      if (!memchr(old.wifiPassword,0,sizeof(old.wifiPassword))) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.alarmEnabled)[0]>1) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.autoArm)[0]>1) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.nightMode)[0]>1) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.armed)[0]>1) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.oledOn)[0]>1) return false;
+      out=defaults();
+      memset(out.telegramBotToken,0,sizeof(out.telegramBotToken));
+      memset(out.telegramChatId,0,sizeof(out.telegramChatId));
+      memcpy(out.wifiSSID,old.wifiSSID,sizeof(old.wifiSSID));
+      memcpy(out.wifiPassword,old.wifiPassword,sizeof(old.wifiPassword));
+      out.triggerDistanceCm=old.triggerDistanceCm;
+      out.wallDistanceCm=old.wallDistanceCm;
+      out.lastCalibrationEpoch=old.lastCalibrationEpoch;
+      out.alarmEnabled=old.alarmEnabled;
+      out.alarmDurationSec=old.alarmDurationSec;
+      out.autoArm=old.autoArm;
+      out.nightMode=old.nightMode;
+      out.timezoneOffsetHours=old.timezoneOffsetHours;
+      out.bootCount=old.bootCount;
+      out.armed=old.armed;
+      out.oledOn=old.oledOn;
+      memset(out.buzzerIps,0,sizeof(out.buzzerIps));
+      strncpy(out.buzzerIps[0],out.buzzerDeviceIp,sizeof(out.buzzerIps[0])-1);
+      memset(out.buzzerDeviceIp,0,sizeof(out.buzzerDeviceIp));
+      memset(out.buzzerIps,0,sizeof(out.buzzerIps));
+      strncpy(out.currentMode,out.nightMode?"home":out.armed?"red_alert":"off",sizeof(out.currentMode)-1);
+      out.entryDelaySec=0; out.exitDelaySec=0; out.sensitivityProfile=1;
+      return true;
+    }
+    case 3: {
+      SettingsV3 old; EEPROM.get(0,old);
+      if (memcmp(old.magic,legacyTag,4)!=0 || old.version!=3 || old.checksum!=checksumOfV3(old)) return false;
+      if (!memchr(old.wifiSSID,0,sizeof(old.wifiSSID))) return false;
+      if (!memchr(old.wifiPassword,0,sizeof(old.wifiPassword))) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.alarmEnabled)[0]>1) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.autoArm)[0]>1) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.nightMode)[0]>1) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.armed)[0]>1) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.oledOn)[0]>1) return false;
+      if (!memchr(old.telegramBotToken,0,sizeof(old.telegramBotToken))) return false;
+      if (!memchr(old.telegramChatId,0,sizeof(old.telegramChatId))) return false;
+      out=defaults();
+      memcpy(out.wifiSSID,old.wifiSSID,sizeof(old.wifiSSID));
+      memcpy(out.wifiPassword,old.wifiPassword,sizeof(old.wifiPassword));
+      out.triggerDistanceCm=old.triggerDistanceCm;
+      out.wallDistanceCm=old.wallDistanceCm;
+      out.lastCalibrationEpoch=old.lastCalibrationEpoch;
+      out.alarmEnabled=old.alarmEnabled;
+      out.alarmDurationSec=old.alarmDurationSec;
+      out.autoArm=old.autoArm;
+      out.nightMode=old.nightMode;
+      out.timezoneOffsetHours=old.timezoneOffsetHours;
+      out.bootCount=old.bootCount;
+      out.armed=old.armed;
+      out.oledOn=old.oledOn;
+      memcpy(out.telegramBotToken,old.telegramBotToken,sizeof(old.telegramBotToken));
+      memcpy(out.telegramChatId,old.telegramChatId,sizeof(old.telegramChatId));
+      memset(out.buzzerIps,0,sizeof(out.buzzerIps));
+      strncpy(out.buzzerIps[0],out.buzzerDeviceIp,sizeof(out.buzzerIps[0])-1);
+      memset(out.buzzerDeviceIp,0,sizeof(out.buzzerDeviceIp));
+      memset(out.buzzerIps,0,sizeof(out.buzzerIps));
+      strncpy(out.currentMode,out.nightMode?"home":out.armed?"red_alert":"off",sizeof(out.currentMode)-1);
+      out.entryDelaySec=0; out.exitDelaySec=0; out.sensitivityProfile=1;
+      return true;
+    }
+    case 4: {
+      SettingsV4 old; EEPROM.get(0,old);
+      if (memcmp(old.magic,legacyTag,4)!=0 || old.version!=4 || old.checksum!=checksumOfV4(old)) return false;
+      if (!memchr(old.wifiSSID,0,sizeof(old.wifiSSID))) return false;
+      if (!memchr(old.wifiPassword,0,sizeof(old.wifiPassword))) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.alarmEnabled)[0]>1) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.autoArm)[0]>1) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.nightMode)[0]>1) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.armed)[0]>1) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.oledOn)[0]>1) return false;
+      if (!memchr(old.telegramBotToken,0,sizeof(old.telegramBotToken))) return false;
+      if (!memchr(old.telegramChatId,0,sizeof(old.telegramChatId))) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.buzzerMasterEnabled)[0]>1) return false;
+      out=defaults();
+      memcpy(out.wifiSSID,old.wifiSSID,sizeof(old.wifiSSID));
+      memcpy(out.wifiPassword,old.wifiPassword,sizeof(old.wifiPassword));
+      out.triggerDistanceCm=old.triggerDistanceCm;
+      out.wallDistanceCm=old.wallDistanceCm;
+      out.lastCalibrationEpoch=old.lastCalibrationEpoch;
+      out.alarmEnabled=old.alarmEnabled;
+      out.alarmDurationSec=old.alarmDurationSec;
+      out.autoArm=old.autoArm;
+      out.nightMode=old.nightMode;
+      out.timezoneOffsetHours=old.timezoneOffsetHours;
+      out.bootCount=old.bootCount;
+      out.armed=old.armed;
+      out.oledOn=old.oledOn;
+      memcpy(out.telegramBotToken,old.telegramBotToken,sizeof(old.telegramBotToken));
+      memcpy(out.telegramChatId,old.telegramChatId,sizeof(old.telegramChatId));
+      out.buzzerMasterEnabled=old.buzzerMasterEnabled;
+      out.longTermBuzzerDurationSec=old.longTermBuzzerDurationSec;
+      out.sustainedThresholdSec=old.sustainedThresholdSec;
+      memset(out.buzzerIps,0,sizeof(out.buzzerIps));
+      strncpy(out.buzzerIps[0],out.buzzerDeviceIp,sizeof(out.buzzerIps[0])-1);
+      memset(out.buzzerDeviceIp,0,sizeof(out.buzzerDeviceIp));
+      memset(out.buzzerIps,0,sizeof(out.buzzerIps));
+      strncpy(out.currentMode,out.nightMode?"home":out.armed?"red_alert":"off",sizeof(out.currentMode)-1);
+      out.entryDelaySec=0; out.exitDelaySec=0; out.sensitivityProfile=1;
+      return true;
+    }
+    case 5: {
+      SettingsV5 old; EEPROM.get(0,old);
+      if (memcmp(old.magic,legacyTag,4)!=0 || old.version!=5 || old.checksum!=checksumOfV5(old)) return false;
+      if (!memchr(old.wifiSSID,0,sizeof(old.wifiSSID))) return false;
+      if (!memchr(old.wifiPassword,0,sizeof(old.wifiPassword))) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.alarmEnabled)[0]>1) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.autoArm)[0]>1) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.nightMode)[0]>1) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.armed)[0]>1) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.oledOn)[0]>1) return false;
+      if (!memchr(old.telegramBotToken,0,sizeof(old.telegramBotToken))) return false;
+      if (!memchr(old.telegramChatId,0,sizeof(old.telegramChatId))) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.buzzerMasterEnabled)[0]>1) return false;
+      if (!memchr(old.buzzerDeviceIp,0,sizeof(old.buzzerDeviceIp))) return false;
+      if (!memchr(old.deviceName,0,sizeof(old.deviceName))) return false;
+      if (!memchr(old.deviceId,0,sizeof(old.deviceId))) return false;
+      out=defaults();
+      memcpy(out.wifiSSID,old.wifiSSID,sizeof(old.wifiSSID));
+      memcpy(out.wifiPassword,old.wifiPassword,sizeof(old.wifiPassword));
+      out.triggerDistanceCm=old.triggerDistanceCm;
+      out.wallDistanceCm=old.wallDistanceCm;
+      out.lastCalibrationEpoch=old.lastCalibrationEpoch;
+      out.alarmEnabled=old.alarmEnabled;
+      out.alarmDurationSec=old.alarmDurationSec;
+      out.autoArm=old.autoArm;
+      out.nightMode=old.nightMode;
+      out.timezoneOffsetHours=old.timezoneOffsetHours;
+      out.bootCount=old.bootCount;
+      out.armed=old.armed;
+      out.oledOn=old.oledOn;
+      memcpy(out.telegramBotToken,old.telegramBotToken,sizeof(old.telegramBotToken));
+      memcpy(out.telegramChatId,old.telegramChatId,sizeof(old.telegramChatId));
+      out.buzzerMasterEnabled=old.buzzerMasterEnabled;
+      out.longTermBuzzerDurationSec=old.longTermBuzzerDurationSec;
+      out.sustainedThresholdSec=old.sustainedThresholdSec;
+      memcpy(out.buzzerDeviceIp,old.buzzerDeviceIp,sizeof(old.buzzerDeviceIp));
+      memcpy(out.deviceName,old.deviceName,sizeof(old.deviceName));
+      memcpy(out.deviceId,old.deviceId,sizeof(old.deviceId));
+      memset(out.buzzerIps,0,sizeof(out.buzzerIps));
+      strncpy(out.buzzerIps[0],out.buzzerDeviceIp,sizeof(out.buzzerIps[0])-1);
+      strncpy(out.currentMode,out.nightMode?"home":out.armed?"red_alert":"off",sizeof(out.currentMode)-1);
+      out.entryDelaySec=0; out.exitDelaySec=0; out.sensitivityProfile=1;
+      return true;
+    }
+    case 6: {
+      SettingsV6 old; EEPROM.get(0,old);
+      if (memcmp(old.magic,legacyTag,4)!=0 || old.version!=6 || old.checksum!=checksumOfV6(old)) return false;
+      if (!memchr(old.wifiSSID,0,sizeof(old.wifiSSID))) return false;
+      if (!memchr(old.wifiPassword,0,sizeof(old.wifiPassword))) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.alarmEnabled)[0]>1) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.autoArm)[0]>1) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.nightMode)[0]>1) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.armed)[0]>1) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.oledOn)[0]>1) return false;
+      if (!memchr(old.telegramBotToken,0,sizeof(old.telegramBotToken))) return false;
+      if (!memchr(old.telegramChatId,0,sizeof(old.telegramChatId))) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.buzzerMasterEnabled)[0]>1) return false;
+      if (!memchr(old.buzzerDeviceIp,0,sizeof(old.buzzerDeviceIp))) return false;
+      if (!memchr(old.deviceName,0,sizeof(old.deviceName))) return false;
+      if (!memchr(old.deviceId,0,sizeof(old.deviceId))) return false;
+      if (!memchr(old.dashboardUsername,0,sizeof(old.dashboardUsername))) return false;
+      if (!memchr(old.dashboardPassword,0,sizeof(old.dashboardPassword))) return false;
+      out=defaults();
+      memcpy(out.wifiSSID,old.wifiSSID,sizeof(old.wifiSSID));
+      memcpy(out.wifiPassword,old.wifiPassword,sizeof(old.wifiPassword));
+      out.triggerDistanceCm=old.triggerDistanceCm;
+      out.wallDistanceCm=old.wallDistanceCm;
+      out.lastCalibrationEpoch=old.lastCalibrationEpoch;
+      out.alarmEnabled=old.alarmEnabled;
+      out.alarmDurationSec=old.alarmDurationSec;
+      out.autoArm=old.autoArm;
+      out.nightMode=old.nightMode;
+      out.timezoneOffsetHours=old.timezoneOffsetHours;
+      out.bootCount=old.bootCount;
+      out.armed=old.armed;
+      out.oledOn=old.oledOn;
+      memcpy(out.telegramBotToken,old.telegramBotToken,sizeof(old.telegramBotToken));
+      memcpy(out.telegramChatId,old.telegramChatId,sizeof(old.telegramChatId));
+      out.buzzerMasterEnabled=old.buzzerMasterEnabled;
+      out.longTermBuzzerDurationSec=old.longTermBuzzerDurationSec;
+      out.sustainedThresholdSec=old.sustainedThresholdSec;
+      memcpy(out.buzzerDeviceIp,old.buzzerDeviceIp,sizeof(old.buzzerDeviceIp));
+      memcpy(out.deviceName,old.deviceName,sizeof(old.deviceName));
+      memcpy(out.deviceId,old.deviceId,sizeof(old.deviceId));
+      memcpy(out.dashboardUsername,old.dashboardUsername,sizeof(old.dashboardUsername));
+      memcpy(out.dashboardPassword,old.dashboardPassword,sizeof(old.dashboardPassword));
+      memset(out.buzzerIps,0,sizeof(out.buzzerIps));
+      strncpy(out.buzzerIps[0],out.buzzerDeviceIp,sizeof(out.buzzerIps[0])-1);
+      strncpy(out.currentMode,out.nightMode?"home":out.armed?"red_alert":"off",sizeof(out.currentMode)-1);
+      out.entryDelaySec=0; out.exitDelaySec=0; out.sensitivityProfile=1;
+      return true;
+    }
+    case 7: {
+      SettingsV7 old; EEPROM.get(0,old);
+      if (memcmp(old.magic,legacyTag,4)!=0 || old.version!=7 || old.checksum!=checksumOfV7(old)) return false;
+      if (!memchr(old.wifiSSID,0,sizeof(old.wifiSSID))) return false;
+      if (!memchr(old.wifiPassword,0,sizeof(old.wifiPassword))) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.alarmEnabled)[0]>1) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.autoArm)[0]>1) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.nightMode)[0]>1) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.armed)[0]>1) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.oledOn)[0]>1) return false;
+      if (!memchr(old.telegramBotToken,0,sizeof(old.telegramBotToken))) return false;
+      if (!memchr(old.telegramChatId,0,sizeof(old.telegramChatId))) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.buzzerMasterEnabled)[0]>1) return false;
+      if (!memchr(old.buzzerDeviceIp,0,sizeof(old.buzzerDeviceIp))) return false;
+      if (!memchr(old.deviceName,0,sizeof(old.deviceName))) return false;
+      if (!memchr(old.deviceId,0,sizeof(old.deviceId))) return false;
+      if (!memchr(old.dashboardUsername,0,sizeof(old.dashboardUsername))) return false;
+      if (!memchr(old.dashboardPassword,0,sizeof(old.dashboardPassword))) return false;
+      if (!memchr(old.siblingDevices,0,sizeof(old.siblingDevices))) return false;
+      out=defaults();
+      memcpy(out.wifiSSID,old.wifiSSID,sizeof(old.wifiSSID));
+      memcpy(out.wifiPassword,old.wifiPassword,sizeof(old.wifiPassword));
+      out.triggerDistanceCm=old.triggerDistanceCm;
+      out.wallDistanceCm=old.wallDistanceCm;
+      out.lastCalibrationEpoch=old.lastCalibrationEpoch;
+      out.alarmEnabled=old.alarmEnabled;
+      out.alarmDurationSec=old.alarmDurationSec;
+      out.autoArm=old.autoArm;
+      out.nightMode=old.nightMode;
+      out.timezoneOffsetHours=old.timezoneOffsetHours;
+      out.bootCount=old.bootCount;
+      out.armed=old.armed;
+      out.oledOn=old.oledOn;
+      memcpy(out.telegramBotToken,old.telegramBotToken,sizeof(old.telegramBotToken));
+      memcpy(out.telegramChatId,old.telegramChatId,sizeof(old.telegramChatId));
+      out.buzzerMasterEnabled=old.buzzerMasterEnabled;
+      out.longTermBuzzerDurationSec=old.longTermBuzzerDurationSec;
+      out.sustainedThresholdSec=old.sustainedThresholdSec;
+      memcpy(out.buzzerDeviceIp,old.buzzerDeviceIp,sizeof(old.buzzerDeviceIp));
+      memcpy(out.deviceName,old.deviceName,sizeof(old.deviceName));
+      memcpy(out.deviceId,old.deviceId,sizeof(old.deviceId));
+      memcpy(out.dashboardUsername,old.dashboardUsername,sizeof(old.dashboardUsername));
+      memcpy(out.dashboardPassword,old.dashboardPassword,sizeof(old.dashboardPassword));
+      memcpy(out.siblingDevices,old.siblingDevices,sizeof(old.siblingDevices));
+      memset(out.buzzerIps,0,sizeof(out.buzzerIps));
+      strncpy(out.buzzerIps[0],out.buzzerDeviceIp,sizeof(out.buzzerIps[0])-1);
+      strncpy(out.currentMode,out.nightMode?"home":out.armed?"red_alert":"off",sizeof(out.currentMode)-1);
+      out.entryDelaySec=0; out.exitDelaySec=0; out.sensitivityProfile=1;
+      return true;
+    }
+    case 8: {
+      SettingsV8 old; EEPROM.get(0,old);
+      if (memcmp(old.magic,legacyTag,4)!=0 || old.version!=8 || old.checksum!=checksumOfV8(old)) return false;
+      if (!memchr(old.wifiSSID,0,sizeof(old.wifiSSID))) return false;
+      if (!memchr(old.wifiPassword,0,sizeof(old.wifiPassword))) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.alarmEnabled)[0]>1) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.autoArm)[0]>1) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.nightMode)[0]>1) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.armed)[0]>1) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.oledOn)[0]>1) return false;
+      if (!memchr(old.telegramBotToken,0,sizeof(old.telegramBotToken))) return false;
+      if (!memchr(old.telegramChatId,0,sizeof(old.telegramChatId))) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.buzzerMasterEnabled)[0]>1) return false;
+      if (!memchr(old.buzzerDeviceIp,0,sizeof(old.buzzerDeviceIp))) return false;
+      if (!memchr(old.deviceName,0,sizeof(old.deviceName))) return false;
+      if (!memchr(old.deviceId,0,sizeof(old.deviceId))) return false;
+      if (!memchr(old.dashboardUsername,0,sizeof(old.dashboardUsername))) return false;
+      if (!memchr(old.dashboardPassword,0,sizeof(old.dashboardPassword))) return false;
+      if (!memchr(old.siblingDevices,0,sizeof(old.siblingDevices))) return false;
+      out=defaults();
+      memcpy(out.wifiSSID,old.wifiSSID,sizeof(old.wifiSSID));
+      memcpy(out.wifiPassword,old.wifiPassword,sizeof(old.wifiPassword));
+      out.triggerDistanceCm=old.triggerDistanceCm;
+      out.wallDistanceCm=old.wallDistanceCm;
+      out.lastCalibrationEpoch=old.lastCalibrationEpoch;
+      out.alarmEnabled=old.alarmEnabled;
+      out.alarmDurationSec=old.alarmDurationSec;
+      out.autoArm=old.autoArm;
+      out.nightMode=old.nightMode;
+      out.timezoneOffsetHours=old.timezoneOffsetHours;
+      out.bootCount=old.bootCount;
+      out.armed=old.armed;
+      out.oledOn=old.oledOn;
+      memcpy(out.telegramBotToken,old.telegramBotToken,sizeof(old.telegramBotToken));
+      memcpy(out.telegramChatId,old.telegramChatId,sizeof(old.telegramChatId));
+      out.buzzerMasterEnabled=old.buzzerMasterEnabled;
+      out.longTermBuzzerDurationSec=old.longTermBuzzerDurationSec;
+      out.sustainedThresholdSec=old.sustainedThresholdSec;
+      memcpy(out.buzzerDeviceIp,old.buzzerDeviceIp,sizeof(old.buzzerDeviceIp));
+      memcpy(out.deviceName,old.deviceName,sizeof(old.deviceName));
+      memcpy(out.deviceId,old.deviceId,sizeof(old.deviceId));
+      memcpy(out.dashboardUsername,old.dashboardUsername,sizeof(old.dashboardUsername));
+      memcpy(out.dashboardPassword,old.dashboardPassword,sizeof(old.dashboardPassword));
+      memcpy(out.siblingDevices,old.siblingDevices,sizeof(old.siblingDevices));
+      out.shortTermBuzzerPattern=old.shortTermBuzzerPattern;
+      out.longTermBuzzerPattern=old.longTermBuzzerPattern;
+      memset(out.buzzerIps,0,sizeof(out.buzzerIps));
+      strncpy(out.buzzerIps[0],out.buzzerDeviceIp,sizeof(out.buzzerIps[0])-1);
+      strncpy(out.currentMode,out.nightMode?"home":out.armed?"red_alert":"off",sizeof(out.currentMode)-1);
+      out.entryDelaySec=0; out.exitDelaySec=0; out.sensitivityProfile=1;
+      return true;
+    }
+    case 9: {
+      SettingsV9 old; EEPROM.get(0,old);
+      if (memcmp(old.magic,legacyTag,4)!=0 || old.version!=9 || old.checksum!=checksumOfV9(old)) return false;
+      if (!memchr(old.wifiSSID,0,sizeof(old.wifiSSID))) return false;
+      if (!memchr(old.wifiPassword,0,sizeof(old.wifiPassword))) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.alarmEnabled)[0]>1) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.autoArm)[0]>1) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.nightMode)[0]>1) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.armed)[0]>1) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.oledOn)[0]>1) return false;
+      if (!memchr(old.telegramBotToken,0,sizeof(old.telegramBotToken))) return false;
+      if (!memchr(old.telegramChatId,0,sizeof(old.telegramChatId))) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.buzzerMasterEnabled)[0]>1) return false;
+      if (!memchr(old.buzzerDeviceIp,0,sizeof(old.buzzerDeviceIp))) return false;
+      if (!memchr(old.deviceName,0,sizeof(old.deviceName))) return false;
+      if (!memchr(old.deviceId,0,sizeof(old.deviceId))) return false;
+      if (!memchr(old.dashboardUsername,0,sizeof(old.dashboardUsername))) return false;
+      if (!memchr(old.dashboardPassword,0,sizeof(old.dashboardPassword))) return false;
+      if (!memchr(old.siblingDevices,0,sizeof(old.siblingDevices))) return false;
+      for (const auto &ip:old.buzzerIps) if (!memchr(ip,0,sizeof(ip))) return false;
+      out=defaults();
+      memcpy(out.wifiSSID,old.wifiSSID,sizeof(old.wifiSSID));
+      memcpy(out.wifiPassword,old.wifiPassword,sizeof(old.wifiPassword));
+      out.triggerDistanceCm=old.triggerDistanceCm;
+      out.wallDistanceCm=old.wallDistanceCm;
+      out.lastCalibrationEpoch=old.lastCalibrationEpoch;
+      out.alarmEnabled=old.alarmEnabled;
+      out.alarmDurationSec=old.alarmDurationSec;
+      out.autoArm=old.autoArm;
+      out.nightMode=old.nightMode;
+      out.timezoneOffsetHours=old.timezoneOffsetHours;
+      out.bootCount=old.bootCount;
+      out.armed=old.armed;
+      out.oledOn=old.oledOn;
+      memcpy(out.telegramBotToken,old.telegramBotToken,sizeof(old.telegramBotToken));
+      memcpy(out.telegramChatId,old.telegramChatId,sizeof(old.telegramChatId));
+      out.buzzerMasterEnabled=old.buzzerMasterEnabled;
+      out.longTermBuzzerDurationSec=old.longTermBuzzerDurationSec;
+      out.sustainedThresholdSec=old.sustainedThresholdSec;
+      memcpy(out.buzzerDeviceIp,old.buzzerDeviceIp,sizeof(old.buzzerDeviceIp));
+      memcpy(out.deviceName,old.deviceName,sizeof(old.deviceName));
+      memcpy(out.deviceId,old.deviceId,sizeof(old.deviceId));
+      memcpy(out.dashboardUsername,old.dashboardUsername,sizeof(old.dashboardUsername));
+      memcpy(out.dashboardPassword,old.dashboardPassword,sizeof(old.dashboardPassword));
+      memcpy(out.siblingDevices,old.siblingDevices,sizeof(old.siblingDevices));
+      out.shortTermBuzzerPattern=old.shortTermBuzzerPattern;
+      out.longTermBuzzerPattern=old.longTermBuzzerPattern;
+      memcpy(out.buzzerIps,old.buzzerIps,sizeof(old.buzzerIps));
+      out.sessionStartEpoch=old.sessionStartEpoch;
+      out.lastAliveEpoch=old.lastAliveEpoch;
+      memcpy(out.historyStart,old.historyStart,sizeof(old.historyStart));
+      memcpy(out.historyEnd,old.historyEnd,sizeof(old.historyEnd));
+      out.historyCount=old.historyCount;
+      strncpy(out.currentMode,out.nightMode?"home":out.armed?"red_alert":"off",sizeof(out.currentMode)-1);
+      out.entryDelaySec=0; out.exitDelaySec=0; out.sensitivityProfile=1;
+      return true;
+    }
+    case 10: {
+      SettingsV10 old; EEPROM.get(0,old);
+      if (memcmp(old.magic,legacyTag,4)!=0 || old.version!=10 || old.checksum!=checksumOfV10(old)) return false;
+      if (!memchr(old.wifiSSID,0,sizeof(old.wifiSSID))) return false;
+      if (!memchr(old.wifiPassword,0,sizeof(old.wifiPassword))) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.alarmEnabled)[0]>1) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.autoArm)[0]>1) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.nightMode)[0]>1) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.armed)[0]>1) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.oledOn)[0]>1) return false;
+      if (!memchr(old.telegramBotToken,0,sizeof(old.telegramBotToken))) return false;
+      if (!memchr(old.telegramChatId,0,sizeof(old.telegramChatId))) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.buzzerMasterEnabled)[0]>1) return false;
+      if (!memchr(old.buzzerDeviceIp,0,sizeof(old.buzzerDeviceIp))) return false;
+      if (!memchr(old.deviceName,0,sizeof(old.deviceName))) return false;
+      if (!memchr(old.deviceId,0,sizeof(old.deviceId))) return false;
+      if (!memchr(old.dashboardUsername,0,sizeof(old.dashboardUsername))) return false;
+      if (!memchr(old.dashboardPassword,0,sizeof(old.dashboardPassword))) return false;
+      if (!memchr(old.siblingDevices,0,sizeof(old.siblingDevices))) return false;
+      for (const auto &ip:old.buzzerIps) if (!memchr(ip,0,sizeof(ip))) return false;
+      out=defaults();
+      memcpy(out.wifiSSID,old.wifiSSID,sizeof(old.wifiSSID));
+      memcpy(out.wifiPassword,old.wifiPassword,sizeof(old.wifiPassword));
+      out.triggerDistanceCm=old.triggerDistanceCm;
+      out.wallDistanceCm=old.wallDistanceCm;
+      out.lastCalibrationEpoch=old.lastCalibrationEpoch;
+      out.alarmEnabled=old.alarmEnabled;
+      out.alarmDurationSec=old.alarmDurationSec;
+      out.autoArm=old.autoArm;
+      out.nightMode=old.nightMode;
+      out.timezoneOffsetHours=old.timezoneOffsetHours;
+      out.bootCount=old.bootCount;
+      out.armed=old.armed;
+      out.oledOn=old.oledOn;
+      memcpy(out.telegramBotToken,old.telegramBotToken,sizeof(old.telegramBotToken));
+      memcpy(out.telegramChatId,old.telegramChatId,sizeof(old.telegramChatId));
+      out.buzzerMasterEnabled=old.buzzerMasterEnabled;
+      out.longTermBuzzerDurationSec=old.longTermBuzzerDurationSec;
+      out.sustainedThresholdSec=old.sustainedThresholdSec;
+      memcpy(out.buzzerDeviceIp,old.buzzerDeviceIp,sizeof(old.buzzerDeviceIp));
+      memcpy(out.deviceName,old.deviceName,sizeof(old.deviceName));
+      memcpy(out.deviceId,old.deviceId,sizeof(old.deviceId));
+      memcpy(out.dashboardUsername,old.dashboardUsername,sizeof(old.dashboardUsername));
+      memcpy(out.dashboardPassword,old.dashboardPassword,sizeof(old.dashboardPassword));
+      memcpy(out.siblingDevices,old.siblingDevices,sizeof(old.siblingDevices));
+      out.shortTermBuzzerPattern=old.shortTermBuzzerPattern;
+      out.longTermBuzzerPattern=old.longTermBuzzerPattern;
+      memcpy(out.buzzerIps,old.buzzerIps,sizeof(old.buzzerIps));
+      out.sessionStartEpoch=old.sessionStartEpoch;
+      out.lastAliveEpoch=old.lastAliveEpoch;
+      memcpy(out.historyStart,old.historyStart,sizeof(old.historyStart));
+      memcpy(out.historyEnd,old.historyEnd,sizeof(old.historyEnd));
+      out.historyCount=old.historyCount;
+      out.displaySkin=old.displaySkin;
+      strncpy(out.currentMode,out.nightMode?"home":out.armed?"red_alert":"off",sizeof(out.currentMode)-1);
+      out.entryDelaySec=0; out.exitDelaySec=0; out.sensitivityProfile=1;
+      return true;
+    }
+    case 11: {
+      SettingsV11 old; EEPROM.get(0,old);
+      if (memcmp(old.magic,legacyTag,4)!=0 || old.version!=11 || old.checksum!=checksumOfV11(old)) return false;
+      if (!memchr(old.wifiSSID,0,sizeof(old.wifiSSID))) return false;
+      if (!memchr(old.wifiPassword,0,sizeof(old.wifiPassword))) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.alarmEnabled)[0]>1) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.autoArm)[0]>1) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.nightMode)[0]>1) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.armed)[0]>1) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.oledOn)[0]>1) return false;
+      if (!memchr(old.telegramBotToken,0,sizeof(old.telegramBotToken))) return false;
+      if (!memchr(old.telegramChatId,0,sizeof(old.telegramChatId))) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.buzzerMasterEnabled)[0]>1) return false;
+      if (!memchr(old.buzzerDeviceIp,0,sizeof(old.buzzerDeviceIp))) return false;
+      if (!memchr(old.deviceName,0,sizeof(old.deviceName))) return false;
+      if (!memchr(old.deviceId,0,sizeof(old.deviceId))) return false;
+      if (!memchr(old.dashboardUsername,0,sizeof(old.dashboardUsername))) return false;
+      if (!memchr(old.dashboardPassword,0,sizeof(old.dashboardPassword))) return false;
+      if (!memchr(old.siblingDevices,0,sizeof(old.siblingDevices))) return false;
+      for (const auto &ip:old.buzzerIps) if (!memchr(ip,0,sizeof(ip))) return false;
+      if (!memchr(old.currentMode,0,sizeof(old.currentMode))) return false;
+      out=defaults();
+      memcpy(out.wifiSSID,old.wifiSSID,sizeof(old.wifiSSID));
+      memcpy(out.wifiPassword,old.wifiPassword,sizeof(old.wifiPassword));
+      out.triggerDistanceCm=old.triggerDistanceCm;
+      out.wallDistanceCm=old.wallDistanceCm;
+      out.lastCalibrationEpoch=old.lastCalibrationEpoch;
+      out.alarmEnabled=old.alarmEnabled;
+      out.alarmDurationSec=old.alarmDurationSec;
+      out.autoArm=old.autoArm;
+      out.nightMode=old.nightMode;
+      out.timezoneOffsetHours=old.timezoneOffsetHours;
+      out.bootCount=old.bootCount;
+      out.armed=old.armed;
+      out.oledOn=old.oledOn;
+      memcpy(out.telegramBotToken,old.telegramBotToken,sizeof(old.telegramBotToken));
+      memcpy(out.telegramChatId,old.telegramChatId,sizeof(old.telegramChatId));
+      out.buzzerMasterEnabled=old.buzzerMasterEnabled;
+      out.longTermBuzzerDurationSec=old.longTermBuzzerDurationSec;
+      out.sustainedThresholdSec=old.sustainedThresholdSec;
+      memcpy(out.buzzerDeviceIp,old.buzzerDeviceIp,sizeof(old.buzzerDeviceIp));
+      memcpy(out.deviceName,old.deviceName,sizeof(old.deviceName));
+      memcpy(out.deviceId,old.deviceId,sizeof(old.deviceId));
+      memcpy(out.dashboardUsername,old.dashboardUsername,sizeof(old.dashboardUsername));
+      memcpy(out.dashboardPassword,old.dashboardPassword,sizeof(old.dashboardPassword));
+      memcpy(out.siblingDevices,old.siblingDevices,sizeof(old.siblingDevices));
+      out.shortTermBuzzerPattern=old.shortTermBuzzerPattern;
+      out.longTermBuzzerPattern=old.longTermBuzzerPattern;
+      memcpy(out.buzzerIps,old.buzzerIps,sizeof(old.buzzerIps));
+      out.sessionStartEpoch=old.sessionStartEpoch;
+      out.lastAliveEpoch=old.lastAliveEpoch;
+      memcpy(out.historyStart,old.historyStart,sizeof(old.historyStart));
+      memcpy(out.historyEnd,old.historyEnd,sizeof(old.historyEnd));
+      out.historyCount=old.historyCount;
+      out.displaySkin=old.displaySkin;
+      memcpy(out.currentMode,old.currentMode,sizeof(old.currentMode));
+      out.entryDelaySec=0; out.exitDelaySec=0; out.sensitivityProfile=1;
+      return true;
+    }
+    case 12: {
+      SettingsV12 old; EEPROM.get(0,old);
+      if (memcmp(old.magic,legacyTag,4)!=0 || old.version!=12 || old.checksum!=checksumOfV12(old)) return false;
+      if (!memchr(old.wifiSSID,0,sizeof(old.wifiSSID))) return false;
+      if (!memchr(old.wifiPassword,0,sizeof(old.wifiPassword))) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.alarmEnabled)[0]>1) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.autoArm)[0]>1) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.nightMode)[0]>1) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.armed)[0]>1) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.oledOn)[0]>1) return false;
+      if (!memchr(old.telegramBotToken,0,sizeof(old.telegramBotToken))) return false;
+      if (!memchr(old.telegramChatId,0,sizeof(old.telegramChatId))) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.buzzerMasterEnabled)[0]>1) return false;
+      if (!memchr(old.buzzerDeviceIp,0,sizeof(old.buzzerDeviceIp))) return false;
+      if (!memchr(old.deviceName,0,sizeof(old.deviceName))) return false;
+      if (!memchr(old.deviceId,0,sizeof(old.deviceId))) return false;
+      if (!memchr(old.dashboardUsername,0,sizeof(old.dashboardUsername))) return false;
+      if (!memchr(old.dashboardPassword,0,sizeof(old.dashboardPassword))) return false;
+      if (!memchr(old.siblingDevices,0,sizeof(old.siblingDevices))) return false;
+      for (const auto &ip:old.buzzerIps) if (!memchr(ip,0,sizeof(ip))) return false;
+      if (!memchr(old.currentMode,0,sizeof(old.currentMode))) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.notifyOtherEnabled)[0]>1) return false;
+      out=defaults();
+      memcpy(out.wifiSSID,old.wifiSSID,sizeof(old.wifiSSID));
+      memcpy(out.wifiPassword,old.wifiPassword,sizeof(old.wifiPassword));
+      out.triggerDistanceCm=old.triggerDistanceCm;
+      out.wallDistanceCm=old.wallDistanceCm;
+      out.lastCalibrationEpoch=old.lastCalibrationEpoch;
+      out.alarmEnabled=old.alarmEnabled;
+      out.alarmDurationSec=old.alarmDurationSec;
+      out.autoArm=old.autoArm;
+      out.nightMode=old.nightMode;
+      out.timezoneOffsetHours=old.timezoneOffsetHours;
+      out.bootCount=old.bootCount;
+      out.armed=old.armed;
+      out.oledOn=old.oledOn;
+      memcpy(out.telegramBotToken,old.telegramBotToken,sizeof(old.telegramBotToken));
+      memcpy(out.telegramChatId,old.telegramChatId,sizeof(old.telegramChatId));
+      out.buzzerMasterEnabled=old.buzzerMasterEnabled;
+      out.longTermBuzzerDurationSec=old.longTermBuzzerDurationSec;
+      out.sustainedThresholdSec=old.sustainedThresholdSec;
+      memcpy(out.buzzerDeviceIp,old.buzzerDeviceIp,sizeof(old.buzzerDeviceIp));
+      memcpy(out.deviceName,old.deviceName,sizeof(old.deviceName));
+      memcpy(out.deviceId,old.deviceId,sizeof(old.deviceId));
+      memcpy(out.dashboardUsername,old.dashboardUsername,sizeof(old.dashboardUsername));
+      memcpy(out.dashboardPassword,old.dashboardPassword,sizeof(old.dashboardPassword));
+      memcpy(out.siblingDevices,old.siblingDevices,sizeof(old.siblingDevices));
+      out.shortTermBuzzerPattern=old.shortTermBuzzerPattern;
+      out.longTermBuzzerPattern=old.longTermBuzzerPattern;
+      memcpy(out.buzzerIps,old.buzzerIps,sizeof(old.buzzerIps));
+      out.sessionStartEpoch=old.sessionStartEpoch;
+      out.lastAliveEpoch=old.lastAliveEpoch;
+      memcpy(out.historyStart,old.historyStart,sizeof(old.historyStart));
+      memcpy(out.historyEnd,old.historyEnd,sizeof(old.historyEnd));
+      out.historyCount=old.historyCount;
+      out.displaySkin=old.displaySkin;
+      memcpy(out.currentMode,old.currentMode,sizeof(old.currentMode));
+      out.notifyOtherEnabled=old.notifyOtherEnabled;
+      out.entryDelaySec=0; out.exitDelaySec=0; out.sensitivityProfile=1;
+      return true;
+    }
+    case 13: {
+      SettingsV13 old; EEPROM.get(0,old);
+      if (memcmp(old.magic,legacyTag,4)!=0 || old.version!=13 || old.checksum!=checksumOfV13(old)) return false;
+      if (!memchr(old.wifiSSID,0,sizeof(old.wifiSSID))) return false;
+      if (!memchr(old.wifiPassword,0,sizeof(old.wifiPassword))) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.alarmEnabled)[0]>1) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.autoArm)[0]>1) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.nightMode)[0]>1) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.armed)[0]>1) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.oledOn)[0]>1) return false;
+      if (!memchr(old.telegramBotToken,0,sizeof(old.telegramBotToken))) return false;
+      if (!memchr(old.telegramChatId,0,sizeof(old.telegramChatId))) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.buzzerMasterEnabled)[0]>1) return false;
+      if (!memchr(old.buzzerDeviceIp,0,sizeof(old.buzzerDeviceIp))) return false;
+      if (!memchr(old.deviceName,0,sizeof(old.deviceName))) return false;
+      if (!memchr(old.deviceId,0,sizeof(old.deviceId))) return false;
+      if (!memchr(old.dashboardUsername,0,sizeof(old.dashboardUsername))) return false;
+      if (!memchr(old.dashboardPassword,0,sizeof(old.dashboardPassword))) return false;
+      if (!memchr(old.siblingDevices,0,sizeof(old.siblingDevices))) return false;
+      for (const auto &ip:old.buzzerIps) if (!memchr(ip,0,sizeof(ip))) return false;
+      if (!memchr(old.currentMode,0,sizeof(old.currentMode))) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.notifyOtherEnabled)[0]>1) return false;
+      out=defaults();
+      memcpy(out.wifiSSID,old.wifiSSID,sizeof(old.wifiSSID));
+      memcpy(out.wifiPassword,old.wifiPassword,sizeof(old.wifiPassword));
+      out.triggerDistanceCm=old.triggerDistanceCm;
+      out.wallDistanceCm=old.wallDistanceCm;
+      out.lastCalibrationEpoch=old.lastCalibrationEpoch;
+      out.alarmEnabled=old.alarmEnabled;
+      out.alarmDurationSec=old.alarmDurationSec;
+      out.autoArm=old.autoArm;
+      out.nightMode=old.nightMode;
+      out.timezoneOffsetHours=old.timezoneOffsetHours;
+      out.bootCount=old.bootCount;
+      out.armed=old.armed;
+      out.oledOn=old.oledOn;
+      memcpy(out.telegramBotToken,old.telegramBotToken,sizeof(old.telegramBotToken));
+      memcpy(out.telegramChatId,old.telegramChatId,sizeof(old.telegramChatId));
+      out.buzzerMasterEnabled=old.buzzerMasterEnabled;
+      out.longTermBuzzerDurationSec=old.longTermBuzzerDurationSec;
+      out.sustainedThresholdSec=old.sustainedThresholdSec;
+      memcpy(out.buzzerDeviceIp,old.buzzerDeviceIp,sizeof(old.buzzerDeviceIp));
+      memcpy(out.deviceName,old.deviceName,sizeof(old.deviceName));
+      memcpy(out.deviceId,old.deviceId,sizeof(old.deviceId));
+      memcpy(out.dashboardUsername,old.dashboardUsername,sizeof(old.dashboardUsername));
+      memcpy(out.dashboardPassword,old.dashboardPassword,sizeof(old.dashboardPassword));
+      memcpy(out.siblingDevices,old.siblingDevices,sizeof(old.siblingDevices));
+      out.shortTermBuzzerPattern=old.shortTermBuzzerPattern;
+      out.longTermBuzzerPattern=old.longTermBuzzerPattern;
+      memcpy(out.buzzerIps,old.buzzerIps,sizeof(old.buzzerIps));
+      out.sessionStartEpoch=old.sessionStartEpoch;
+      out.lastAliveEpoch=old.lastAliveEpoch;
+      memcpy(out.historyStart,old.historyStart,sizeof(old.historyStart));
+      memcpy(out.historyEnd,old.historyEnd,sizeof(old.historyEnd));
+      out.historyCount=old.historyCount;
+      out.displaySkin=old.displaySkin;
+      memcpy(out.currentMode,old.currentMode,sizeof(old.currentMode));
+      out.notifyOtherEnabled=old.notifyOtherEnabled;
+      out.nightStartHour=old.nightStartHour;
+      out.nightEndHour=old.nightEndHour;
+      out.entryDelaySec=0; out.exitDelaySec=0; out.sensitivityProfile=1;
+      return true;
+    }
+    case 14: {
+      SettingsV14 old; EEPROM.get(0,old);
+      if (memcmp(old.magic,legacyTag,4)!=0 || old.version!=14 || old.checksum!=checksumOfV14(old)) return false;
+      if (!memchr(old.wifiSSID,0,sizeof(old.wifiSSID))) return false;
+      if (!memchr(old.wifiPassword,0,sizeof(old.wifiPassword))) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.alarmEnabled)[0]>1) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.autoArm)[0]>1) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.nightMode)[0]>1) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.armed)[0]>1) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.oledOn)[0]>1) return false;
+      if (!memchr(old.telegramBotToken,0,sizeof(old.telegramBotToken))) return false;
+      if (!memchr(old.telegramChatId,0,sizeof(old.telegramChatId))) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.buzzerMasterEnabled)[0]>1) return false;
+      if (!memchr(old.buzzerDeviceIp,0,sizeof(old.buzzerDeviceIp))) return false;
+      if (!memchr(old.deviceName,0,sizeof(old.deviceName))) return false;
+      if (!memchr(old.deviceId,0,sizeof(old.deviceId))) return false;
+      if (!memchr(old.dashboardUsername,0,sizeof(old.dashboardUsername))) return false;
+      if (!memchr(old.dashboardPassword,0,sizeof(old.dashboardPassword))) return false;
+      if (!memchr(old.siblingDevices,0,sizeof(old.siblingDevices))) return false;
+      for (const auto &ip:old.buzzerIps) if (!memchr(ip,0,sizeof(ip))) return false;
+      if (!memchr(old.currentMode,0,sizeof(old.currentMode))) return false;
+      if (reinterpret_cast<const uint8_t*>(&old.notifyOtherEnabled)[0]>1) return false;
+      if (!memchr(old.telegramChatId2,0,sizeof(old.telegramChatId2))) return false;
+      if (!memchr(old.telegramChatId3,0,sizeof(old.telegramChatId3))) return false;
+      out=defaults();
+      memcpy(out.wifiSSID,old.wifiSSID,sizeof(old.wifiSSID));
+      memcpy(out.wifiPassword,old.wifiPassword,sizeof(old.wifiPassword));
+      out.triggerDistanceCm=old.triggerDistanceCm;
+      out.wallDistanceCm=old.wallDistanceCm;
+      out.lastCalibrationEpoch=old.lastCalibrationEpoch;
+      out.alarmEnabled=old.alarmEnabled;
+      out.alarmDurationSec=old.alarmDurationSec;
+      out.autoArm=old.autoArm;
+      out.nightMode=old.nightMode;
+      out.timezoneOffsetHours=old.timezoneOffsetHours;
+      out.bootCount=old.bootCount;
+      out.armed=old.armed;
+      out.oledOn=old.oledOn;
+      memcpy(out.telegramBotToken,old.telegramBotToken,sizeof(old.telegramBotToken));
+      memcpy(out.telegramChatId,old.telegramChatId,sizeof(old.telegramChatId));
+      out.buzzerMasterEnabled=old.buzzerMasterEnabled;
+      out.longTermBuzzerDurationSec=old.longTermBuzzerDurationSec;
+      out.sustainedThresholdSec=old.sustainedThresholdSec;
+      memcpy(out.buzzerDeviceIp,old.buzzerDeviceIp,sizeof(old.buzzerDeviceIp));
+      memcpy(out.deviceName,old.deviceName,sizeof(old.deviceName));
+      memcpy(out.deviceId,old.deviceId,sizeof(old.deviceId));
+      memcpy(out.dashboardUsername,old.dashboardUsername,sizeof(old.dashboardUsername));
+      memcpy(out.dashboardPassword,old.dashboardPassword,sizeof(old.dashboardPassword));
+      memcpy(out.siblingDevices,old.siblingDevices,sizeof(old.siblingDevices));
+      out.shortTermBuzzerPattern=old.shortTermBuzzerPattern;
+      out.longTermBuzzerPattern=old.longTermBuzzerPattern;
+      memcpy(out.buzzerIps,old.buzzerIps,sizeof(old.buzzerIps));
+      out.sessionStartEpoch=old.sessionStartEpoch;
+      out.lastAliveEpoch=old.lastAliveEpoch;
+      memcpy(out.historyStart,old.historyStart,sizeof(old.historyStart));
+      memcpy(out.historyEnd,old.historyEnd,sizeof(old.historyEnd));
+      out.historyCount=old.historyCount;
+      out.displaySkin=old.displaySkin;
+      memcpy(out.currentMode,old.currentMode,sizeof(old.currentMode));
+      out.notifyOtherEnabled=old.notifyOtherEnabled;
+      out.nightStartHour=old.nightStartHour;
+      out.nightEndHour=old.nightEndHour;
+      memcpy(out.telegramChatId2,old.telegramChatId2,sizeof(old.telegramChatId2));
+      memcpy(out.telegramChatId3,old.telegramChatId3,sizeof(old.telegramChatId3));
+      out.entryDelaySec=0; out.exitDelaySec=0; out.sensitivityProfile=1;
+      return true;
+    }
+    case 15: {
+      Settings old; EEPROM.get(0,old);
+      if (!Esg06::legacyMagic(old.magic,legacyTag) || old.version!=15 || old.checksum!=checksumOf(old)) return false;
+      if (!(Esg06::legacyText(old.wifiSSID) &&
+          Esg06::legacyText(old.wifiPassword) &&
+          Esg06::legacyText(old.telegramBotToken) &&
+          Esg06::legacyText(old.telegramChatId) &&
+          Esg06::legacyText(old.buzzerDeviceIp) &&
+          Esg06::legacyText(old.deviceName) &&
+          Esg06::legacyText(old.deviceId) &&
+          Esg06::legacyText(old.dashboardUsername) &&
+          Esg06::legacyText(old.dashboardPassword) &&
+          Esg06::legacyText(old.siblingDevices) &&
+          Esg06::legacyText(old.buzzerIps) &&
+          Esg06::legacyText(old.currentMode) &&
+          Esg06::legacyText(old.telegramChatId2) &&
+          Esg06::legacyText(old.telegramChatId3) &&
+          Esg06::legacyFlag(old.alarmEnabled) &&
+          Esg06::legacyFlag(old.autoArm) &&
+          Esg06::legacyFlag(old.nightMode) &&
+          Esg06::legacyFlag(old.armed) &&
+          Esg06::legacyFlag(old.oledOn) &&
+          Esg06::legacyFlag(old.buzzerMasterEnabled) &&
+          Esg06::legacyFlag(old.notifyOtherEnabled))) return false;
+      out=old; return true;
+    }
+    default:return false;
+  }
+}
+static bool migratedSettingsValid(const Settings &v) {
+  if (!(Esg06::legacyText(v.wifiSSID) &&
+      Esg06::legacyText(v.wifiPassword) &&
+      Esg06::legacyText(v.telegramBotToken) &&
+      Esg06::legacyText(v.telegramChatId) &&
+      Esg06::legacyText(v.buzzerDeviceIp) &&
+      Esg06::legacyText(v.deviceName) &&
+      Esg06::legacyText(v.deviceId) &&
+      Esg06::legacyText(v.dashboardUsername) &&
+      Esg06::legacyText(v.dashboardPassword) &&
+      Esg06::legacyText(v.siblingDevices) &&
+      Esg06::legacyText(v.buzzerIps) &&
+      Esg06::legacyText(v.currentMode) &&
+      Esg06::legacyText(v.telegramChatId2) &&
+      Esg06::legacyText(v.telegramChatId3) &&
+      Esg06::legacyFlag(v.alarmEnabled) &&
+      Esg06::legacyFlag(v.autoArm) &&
+      Esg06::legacyFlag(v.nightMode) &&
+      Esg06::legacyFlag(v.armed) &&
+      Esg06::legacyFlag(v.oledOn) &&
+      Esg06::legacyFlag(v.buzzerMasterEnabled) &&
+      Esg06::legacyFlag(v.notifyOtherEnabled))) return false;
+  return Esg06::legacyDistance(v.triggerDistanceCm) && Esg06::legacyDistance(v.wallDistanceCm) &&
+      v.nightStartHour<=23 && v.nightEndHour<=23 && v.sensitivityProfile<=2 &&
+      v.entryDelaySec<=300 && v.exitDelaySec<=300 &&
+      v.alarmDurationSec>=1 && v.alarmDurationSec<=120 &&
+      v.longTermBuzzerDurationSec>=1 && v.longTermBuzzerDurationSec<=300 &&
+      v.sustainedThresholdSec>=2 && v.sustainedThresholdSec<=600 &&
+      v.shortTermBuzzerPattern>=1 && v.shortTermBuzzerPattern<=4 &&
+      v.longTermBuzzerPattern>=1 && v.longTermBuzzerPattern<=4 && Esg06::legacyMode(v.currentMode);
+}
+static bool persistMigration(Settings &v) {
+  if (!migratedSettingsValid(v)) return false;
+  memcpy(v.magic,STORAGE_MAGIC,4); v.version=STORAGE_VERSION; v.checksum=checksumOf(v);
+  // A migration must not erase the only copy. No formatting or raw sector guess.
+  if (!journal.preserveVerified(v)) return false;
+  EEPROM.put(EEPROM_START_ADDR,v);
+  return EEPROM.commit();
+}
+bool migratePhysical(uint8_t version,const char *tag) {
+  if(!recoveryRequired || version<1 || version>15 || !tag || strlen(tag)!=4) return false;
+  // Both tags are documented in the retained source/schema. Require explicit USB selection.
+  if(strcmp(tag,"ESF1")!=0 && strcmp(tag,"SSS1")!=0) return false;
+  Settings v;
+  if (!migrateKnown(version,v,tag)) return false;
+  return persistMigration(v);
+}
 void begin() {
   EEPROM.begin(EEPROM_SIZE);
   Serial.print(F("[STORAGE] EEPROM initialized, size: "));
@@ -363,19 +1144,30 @@ void begin() {
 Settings load() {
   Settings s;
   EEPROM.get(EEPROM_START_ADDR, s);
-  if (memcmp(s.magic, STORAGE_MAGIC, 4) == 0 && s.version == STORAGE_VERSION && s.checksum == checksumOf(s)) {
+  const bool currentMagic=memcmp(s.magic,STORAGE_MAGIC,4)==0;
+  if (currentMagic && s.version==STORAGE_VERSION && s.checksum==checksumOf(s)) {
+    // Establish/refresh backup before rapid-boot writes. Never erase if backup fails.
+    if (!journal.preserve(s)) { writesBlocked=true; Serial.println(F("[STORAGE] Backup unavailable; current valid configuration retained, persistence blocked")); }
     return s;
   }
+  Settings backup;
+  if (journal.recover(backup) && memcmp(backup.magic,STORAGE_MAGIC,4)==0 &&
+      backup.version==STORAGE_VERSION && backup.checksum==checksumOf(backup)) {
+    if (save(backup)) { Serial.println(F("[STORAGE] Valid journal backup restored")); return backup; }
+    recoveryRequired=true; return defaults();
+  }
+  // Unknown legacy media and version changes require deliberate physical selection.
+  // Do not auto-guess the old layout or persist defaults over a nonblank record.
   // A nonblank invalid/unknown record must never be silently overwritten.
   bool blank = true;
   for (size_t i=0; i<880; ++i) if (EEPROM.read(i) != 0xff) { blank = false; break; }
   if (!blank) {
-    Serial.println(F("[STORAGE] Unsupported or corrupt V16 record. Halted without config overwrite; recover using saved firmware/storage backup."));
-    for (;;) { delay(1000); }
+    Serial.println(F("[STORAGE] Unsupported or corrupt record; read-only recovery mode, no overwrite"));
+    recoveryRequired=true; return defaults();
   }
   Settings d = defaults();
   for (size_t i=0; i<880; ++i) EEPROM.write(i, 0);
-  if (!save(d)) Serial.println(F("[STORAGE] Factory defaults could not be persisted."));
+  if (!save(d)) { recoveryRequired=true; Serial.println(F("[STORAGE] Factory defaults could not be persisted.")); }
   return d;
 }
 
@@ -383,15 +1175,19 @@ bool save(Settings &settings) {
   memcpy(settings.magic, STORAGE_MAGIC, 4);
   settings.version = STORAGE_VERSION;
   settings.checksum = checksumOf(settings);
+  if (persistenceBlocked()) return false;
+  if (!journal.preserve(settings)) {writesBlocked=true; return false;}
   EEPROM.put(EEPROM_START_ADDR, settings);
   bool ok = EEPROM.commit();
-  if (!ok) Serial.println(F("[STORAGE] ERROR: EEPROM.commit() failed."));
+  if (!ok) { writesBlocked=true; Serial.println(F("[STORAGE] ERROR: EEPROM.commit() failed; persistence blocked.")); }
   return ok;
 }
 
 bool factoryReset() {
   Settings d = defaults();
-  for (size_t i=0; i<880; ++i) EEPROM.write(i, 0);
+  memcpy(d.magic, STORAGE_MAGIC, 4); d.version=STORAGE_VERSION; d.checksum=checksumOf(d);
+  if(persistenceBlocked() || !journal.replaceAll(d)) return false;
+  for(size_t i=0;i<880;++i) EEPROM.write(i,0);
   return save(d);
 }
 

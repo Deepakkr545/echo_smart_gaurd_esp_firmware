@@ -1,6 +1,8 @@
 #include "stats.h"
+#include "esg_part15_policy.h"
 #include "config.h"
 #include <time.h>
+#include <limits.h>
 
 namespace Stats {
 
@@ -11,6 +13,7 @@ static uint32_t todayIntrusions = 0, todayAlerts = 0;
 
 static int invalidStreak = 0, validStreak = 0;
 static unsigned long lastReadingMillis = 0;
+static bool seenReading=false;
 static float readingRateHz = 0;
 
 static float lastDistinctValue = -1;
@@ -18,8 +21,9 @@ static unsigned long sameValueStreakStart = 0;
 static bool frozenFlag = false;
 
 static unsigned long lastTickMillis = 0;
-static unsigned long protectionMs = 0, pauseMs = 0, estopMs = 0;
-static unsigned long armedStartMillis = 0, longestArmedMs = 0;
+static uint64_t protectionMs = 0, pauseMs = 0, estopMs = 0;
+static uint64_t armedDurationMs = 0, longestArmedMs = 0, eligibleMs=0;
+static bool wasEligible=false;
 static bool wasArmed = false;
 
 static unsigned long wifiConnectedSince = 0, lastReconnect = 0;
@@ -49,9 +53,11 @@ void recordSensorReading(float distanceCm, bool valid) {
     if (dt > 0) readingRateHz = 1000.0f / dt;
   }
   lastReadingMillis = now;
+  seenReading=true;
 
   if (valid) {
-    validStreak++; invalidStreak = 0;
+    if(validStreak<INT_MAX) ++validStreak;
+    invalidStreak = 0;
     if (minDist < 0 || distanceCm < minDist) minDist = distanceCm;
     if (maxDist < 0 || distanceCm > maxDist) maxDist = distanceCm;
     avgAccum += distanceCm; avgCount++;
@@ -65,24 +71,26 @@ void recordSensorReading(float distanceCm, bool valid) {
       frozenFlag = true;
     }
   } else {
-    invalidStreak++; validStreak = 0;
+    if(invalidStreak<INT_MAX) ++invalidStreak;
+    validStreak=0; lastDistinctValue=-1; frozenFlag=false;
   }
 }
 
-void recordState(bool armed, bool muted, bool estopActive) {
+void recordState(bool armed, bool muted, bool estopActive, bool detectionEligible) {
   unsigned long now = millis();
   unsigned long dt = now - lastTickMillis;
   lastTickMillis = now;
 
-  if (armed) protectionMs += dt;
+  if (armed) protectionMs += dt; // legacy armed-time field
+  const bool eligible=detectionEligible && Esg15::fresh(seenReading,now,lastReadingMillis,3000UL) && !frozenFlag && invalidStreak==0 && validStreak>=3;
+  if (wasEligible && eligible && dt<=3000UL) eligibleMs+=dt;
+  wasEligible=eligible;
   if (muted) pauseMs += dt;
   if (estopActive) estopMs += dt;
 
-  if (armed && !wasArmed) armedStartMillis = now;
-  if (armed) {
-    unsigned long dur = now - armedStartMillis;
-    if (dur > longestArmedMs) longestArmedMs = dur;
-  }
+  if (!armed || !wasArmed) armedDurationMs=0;
+  else armedDurationMs+=dt;
+  if (armedDurationMs>longestArmedMs) longestArmedMs=armedDurationMs;
   wasArmed = armed;
 }
 
@@ -100,8 +108,11 @@ float getMaxDistanceToday() { return maxDist; }
 float getAvgDistanceToday() { return avgCount > 0 ? avgAccum / avgCount : -1; }
 
 String getSensorHealth() {
+  if (!seenReading) return "Unknown";
+  if (!Esg15::fresh(seenReading,millis(),lastReadingMillis,3000UL)) return "Stale";
   if (invalidStreak >= 8) return "Error";
-  if (invalidStreak >= 3) return "Warning";
+  if (frozenFlag) return "Frozen";
+  if (invalidStreak > 0 || validStreak < 3) return "Warning";
   return "Good";
 }
 
@@ -109,10 +120,11 @@ float getSensorUpdateRateHz() { return readingRateHz; }
 bool isSensorFrozen() { return frozenFlag; }
 uint32_t getTodayIntrusions() { return todayIntrusions; }
 uint32_t getTodayAlerts() { return todayAlerts; }
-unsigned long getProtectionTimeMs() { return protectionMs; }
-unsigned long getPauseTimeMs() { return pauseMs; }
-unsigned long getEstopTimeMs() { return estopMs; }
-unsigned long getLongestArmedMs() { return longestArmedMs; }
+uint64_t getProtectionTimeMs() { return protectionMs; }
+uint64_t getDetectionEligibleTimeMs() { return eligibleMs; }
+uint64_t getPauseTimeMs() { return pauseMs; }
+uint64_t getEstopTimeMs() { return estopMs; }
+uint64_t getLongestArmedMs() { return longestArmedMs; }
 unsigned long getWifiConnectedSinceMillis() { return wifiConnectedSince; }
 unsigned long getLastReconnectMillis() { return lastReconnect; }
 
@@ -121,11 +133,11 @@ void resetAll() {
   lastDay = -1;
   todayIntrusions = 0; todayAlerts = 0;
   invalidStreak = 0; validStreak = 0;
-  lastReadingMillis = 0; readingRateHz = 0;
+  lastReadingMillis = 0; seenReading=false; readingRateHz = 0;
   lastDistinctValue = -1; sameValueStreakStart = 0; frozenFlag = false;
   lastTickMillis = millis();
-  protectionMs = 0; pauseMs = 0; estopMs = 0;
-  armedStartMillis = 0; longestArmedMs = 0; wasArmed = false;
+  protectionMs = 0; pauseMs = 0; estopMs = 0; eligibleMs=0; wasEligible=false;
+  armedDurationMs = 0; longestArmedMs = 0; wasArmed = false;
   wifiConnectedSince = 0; lastReconnect = 0;
   Serial.println(F("[STATS] All counters cleared (factory reset)."));
 }

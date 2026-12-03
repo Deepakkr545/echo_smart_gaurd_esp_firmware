@@ -10,6 +10,7 @@
 #error "ESG production Sensor requires local TLS, identity and peer material; no HTTP fallback"
 #endif
 #include "config.h"
+#include "esg_part15_policy.h"
 #include "display.h"
 #include "sensor.h"
 #include "storage.h"
@@ -18,7 +19,11 @@
 #include "alarm.h"
 #include "webserver.h"
 #include "notify.h"
+#include "esg_part13_direct.h"
+#include "esg_part14_auto.h"
 #include "stats.h"
+#include "esg_part06_alarm_state.h"
+#include "esg_part06_serial.h"
 #include <time.h>
 #include <EEPROM.h>
 #if __has_include("esg_identity_secret_local.h") && __has_include("esg_tls_secret_local.h")
@@ -36,12 +41,9 @@ int consecutiveInZone = 0; // Requires INTRUSION_CONFIRM_READINGS in a row befor
 unsigned long entryGraceUntilMillis = 0; // 0 = no pending entry-delay countdown; disarming while this is set cancels the pending alarm
 unsigned long exitGraceUntilMillis = 0; // 0 = not in an exit-delay window; armed=true already but intrusion checks are held off until this passes
 bool exitGraceConfirmPending = false; // true = still owe the "System Armed" confirmation once the exit window actually closes
-unsigned long zoneStartMillis = 0; // When continuous in-zone presence began (0 = not currently in zone)
-bool sustainedFired = false;       // Ensures the sustained alert fires only once per continuous presence
-float sustainedMin = 99999, sustainedMax = -1; // Track reading variance during the current window (informational only)
-bool frozenAlertSent = false; // Edge-trigger flag for the sensor-frozen Telegram warning (runs 24/7, independent of arm state)
-unsigned long tamperStartMillis = 0; // 0 = not currently in a close-reading streak
-bool tamperAlertSent = false; // edge-trigger flag for the tamper Telegram warning
+static Esg06::Detection detection;
+static Esg06::FaultStreak echoFault;
+static bool frozenAlertSent = false;
 float lastDistanceCm = -1.0;   // Most recent sensor reading, shared with the dashboard via a pointer
 bool emergencyStopActive = false;
 unsigned long emergencyStopStartMillis = 0;
@@ -102,7 +104,7 @@ void checkRapidBootCycle() {
   }
 
   EEPROM.put(BOOTCYCLE_EEPROM_ADDR, data);
-  if (!EEPROM.commit()) Serial.println(F("[BOOTCYCLE] Counter commit failed"));
+  // Committed together with boot history before normal startup.
   bootMillisMark = millis();
 }
 
@@ -114,7 +116,7 @@ void clearBootCycleCounterIfStable() {
   data.count = 0;
   EEPROM.put(BOOTCYCLE_EEPROM_ADDR, data);
   bootCycleCounterCleared = true; // no flash-erase retry storm on failure
-  if (!EEPROM.commit()) { Serial.println(F("[BOOTCYCLE] Counter clear failed")); return; }
+  if (!Storage::save(settings)) { Serial.println(F("[BOOTCYCLE] Counter clear failed")); return; }
   Serial.println(F("[BOOTCYCLE] Stable for 10s — rapid-restart counter reset to 0."));
 }
 
@@ -149,12 +151,17 @@ void setup() {
   // deviceId to show real device identity (not just generic firmware info).
   Storage::begin();
   settings = Storage::load();
+  if (Storage::needsRecovery()) {
+    displayAvailable=Display::begin();
+    if(displayAvailable) Display::showMessage("CONFIG INVALID","USB recovery needed");
+    Serial.println(F("[RECOVERY] Sensor not protecting; backup/restore via physical USB; RECOVERY_STATUS or RECOVERY_REBOOT"));
+    return;
+  }
   checkRapidBootCycle();
 
   Serial.print(F("[MAIN] Boot count: "));
   Serial.println(settings.bootCount);
-  settings.bootCount++;
-  Storage::save(settings);
+  if (settings.bootCount != UINT32_MAX) ++settings.bootCount;
 
   armed = settings.armed; // Restore across power loss
   Serial.print(F("[MAIN] Restored ARMED state: "));
@@ -186,10 +193,10 @@ void setup() {
     settings.historyStart[idx] = settings.sessionStartEpoch;
     settings.historyEnd[idx] = settings.lastAliveEpoch;
     settings.historyCount++;
-    Storage::save(settings);
     Serial.println(F("[MAIN] Recorded previous session into diagnostics history."));
   }
   settings.sessionStartEpoch = 0; // Will be set once NTP syncs this session
+  if (!Storage::save(settings)) Serial.println(F("[STORAGE] Boot history save failed"));
 
   // Initialize display. If it fails, we keep running (Serial still
   // works) — a missing display should never brick the whole system.
@@ -216,7 +223,9 @@ void setup() {
     Display::showConnectingScreen(); // Same visual style as the boot screen that follows it
   }
 
-  if (forceApModeRequested) {
+  if (Esg13Direct::enabled()) {
+    WiFiManager::begin(settings);
+  } else if (forceApModeRequested) {
     WiFiManager::forceAccessPoint();
   } else {
     WiFiManager::begin(settings);
@@ -226,18 +235,21 @@ void setup() {
     Alarm::announceNow(settings); // Push identity to buzzers immediately (was: wait up to 60s)
   }
 
-  DashboardServer::begin(&settings, &armed, &armedByNightMode, &lastDistanceCm,
+  if (!Esg13Direct::enabled()) DashboardServer::begin(&settings, &armed, &armedByNightMode, &lastDistanceCm,
                           &emergencyStopActive, &emergencyStopStartMillis, &muteStartMillis);
 #if __has_include("esg_tls_secret_local.h")
   String dashboardUrl = "https://" + WiFiManager::getIPAddress();
 #else
   String dashboardUrl = "http://" + WiFiManager::getIPAddress();
 #endif
-  Serial.print(F("[MAIN] Dashboard available at: "));
-  Serial.println(dashboardUrl);
-  Notify::sendTextMessage("✅ A Sensor device is back online\n\nDashboard: " + dashboardUrl);
+  if(Esg13Direct::enabled())Serial.println(F("[DIRECT BENCH] Dashboard and Internet unavailable; peer alarm transport only"));
+  else {
+    Serial.print(F("[MAIN] Dashboard available at: "));
+    Serial.println(dashboardUrl);
+    Notify::sendTextMessage("✅ A Sensor device is back online\n\nDashboard: " + dashboardUrl);
+  }
 
-  if (WiFiManager::getMode() != WiFiManager::MODE_ACCESS_POINT || settings.wifiSSID[0] != 0) {
+  if (!Esg13Direct::enabled() && (WiFiManager::getMode() != WiFiManager::MODE_ACCESS_POINT || settings.wifiSSID[0] != 0)) {
     configTime(NTP_GMT_OFFSET_SEC, 0, "pool.ntp.org", "time.nist.gov");
   }
 
@@ -281,13 +293,14 @@ void onCalibrationProgress(int percent) {
 void checkSerialCommands() {
   if (!Serial.available()) return;
 
-  String line = Serial.readStringUntil('\n');
-  line.trim();
+  String line;
+  if (!Esg06::readSerialLine(line)) return;
 
   if (line.length() == 0) {
     return;
   }
 
+  if ((Esg13Direct::enabled() || Esg14::active()) && line!="OTAIDENTITY" && line.startsWith("OTA")) { Serial.println(F("DIRECT_BENCH_OTA_DISABLED")); return; }
   if (DashboardServer::maintenanceCommand(line)) return;
 
   if (line == "APMODE") {
@@ -297,6 +310,7 @@ void checkSerialCommands() {
   }
 
   if (line == "CALIBRATE") {
+    if (armed || Alarm::deliveryPending() || Alarm::isActive()) { Serial.println(F("Disarm and stop alarm before calibration")); return; }
     bool ok = Calibration::run(settings, onCalibrationProgress);
     if (displayAvailable) {
       if (ok) {
@@ -321,6 +335,8 @@ void checkSerialCommands() {
   if (line == "DISARM") {
     armed = false;
     armedByNightMode = false;
+    entryGraceUntilMillis=0; exitGraceUntilMillis=0; exitGraceConfirmPending=false;
+    detection.reset(); Sensor::discardPartial();
     settings.armed = false;
     Storage::save(settings);
     Serial.println(F("[MAIN] System DISARMED."));
@@ -434,8 +450,48 @@ void updateDisplayScreen(bool armedState, bool alarmActive, float distanceCm, bo
                               settings.deviceName, settings.triggerDistanceCm);
 }
 
+static void fireIntrusion(float distanceCm) {
+  Alarm::trigger(settings);
+  Stats::recordIntrusion();
+  if (settings.alarmEnabled) Notify::sendIntruderAlert(distanceCm, Alarm::getTriggerCount());
+}
+static void serviceGrace() {
+  if (!armed || emergencyStopActive) {
+    entryGraceUntilMillis=0; exitGraceUntilMillis=0; exitGraceConfirmPending=false;
+    detection.reset(); consecutiveInZone=0;
+    return;
+  }
+  const uint32_t now=millis();
+  if (Esg06::due(now, exitGraceUntilMillis)) {
+    exitGraceUntilMillis=0; detection.reset(); Sensor::discardPartial(); consecutiveInZone=0;
+    if (exitGraceConfirmPending) {
+      exitGraceConfirmPending=false;
+      Notify::sendTextMessage("Exit delay ended. Check sensor health and calibration for protection status.");
+    }
+  }
+  if (Esg06::due(now, entryGraceUntilMillis)) {
+    entryGraceUntilMillis=0;
+    if (exitGraceUntilMillis==0) fireIntrusion(lastDistanceCm);
+  }
+}
 void loop() {
-  WiFiManager::retry(settings);       // Keeps trying the saved network forever if disconnected — never auto-AP
+  if (Storage::needsRecovery()) {
+    String command;
+    if (Esg06::readSerialLine(command)) {
+      if(command=="RECOVERY_STATUS") Serial.println(F("CONFIG_INVALID NOT_PROTECTING NO_WRITES"));
+      else if(command=="RECOVERY_REBOOT") ESP.restart();
+      else {
+        uint8_t version=0; String tag;
+        if(Esg06::migrationCommand(command,version,tag)) {
+          const bool ok=Storage::migratePhysical(version,tag.c_str());
+          Serial.println(ok?F("MIGRATION_COMMITTED_REBOOT_REQUIRED"):F("MIGRATION_REJECTED_NO_CONFIRMED_COMMIT"));
+        } else Serial.println(F("Physical recovery only: RECOVERY_MIGRATE_V<number>:<verified old tag>"));
+      }
+    }
+    delay(10); return;
+  }
+  serviceGrace();
+  WiFiManager::retry(settings,!armed && !Alarm::isActive() && !Alarm::deliveryPending());       // Keeps trying the saved network forever if disconnected — never auto-AP
   clearBootCycleCounterIfStable();    // Clears the rapid-power-cycle counter once we've been up 10s
 
   // --- OLED self-heal ---
@@ -464,7 +520,7 @@ void loop() {
   // click landing during one of those checks would sit queued for
   // seconds before being handled — this is what caused the inconsistent
   // "sometimes fast, sometimes slow" button response.
-  DashboardServer::handleClient();
+  if (!Esg13Direct::enabled()) DashboardServer::handleClient();
   // Enrollment rendering must not depend on valid ultrasonic readings.
   static unsigned long lastSetupFrame = 0;
   if (WiFiManager::getMode() == WiFiManager::MODE_ACCESS_POINT &&
@@ -554,9 +610,17 @@ void loop() {
   // Temporary test tools — see checkSerialCommands() above.
   checkSerialCommands();
 
-  // MUST run every loop iteration — non-blocking check for whether the
-  // current alarm's duration has elapsed (see alarm.h/.cpp).
-  Alarm::update(settings, armed && !emergencyStopActive);
+  static bool previousEnabled=false;
+  static bool previousTest=false;
+  const bool enabled=armed && !emergencyStopActive && exitGraceUntilMillis==0 && Esg15::usableTrigger(settings.triggerDistanceCm);
+  const bool testMode=Notify::isTestMode();
+  if (enabled!=previousEnabled || testMode!=previousTest) {
+    detection.reset(); consecutiveInZone=0; Sensor::discardPartial();
+    previousEnabled=enabled; previousTest=testMode;
+  }
+  serviceGrace();
+  Stats::recordState(armed, !settings.alarmEnabled, emergencyStopActive, enabled);
+  Alarm::update(settings, armed && !emergencyStopActive && exitGraceUntilMillis==0);
 
   // Fresh uncalibrated setup only: no pulseIn delay or fake distance samples.
   // Commissioned, armed, night-mode, pending or active alarms never take this branch.
@@ -568,24 +632,16 @@ void loop() {
     return;
   }
 
-  // Keep armed detection and pending alarms on the original synchronous cadence.
-  // While disarmed, serve the normal loop between individual pings instead of
-  // sleeping through the two inter-ping gaps. Never publish a partial batch.
+  // Interrupt-captured echo; each poll starts or consumes a sample without waiting.
   float distanceCm = -1.0f;
-  if (armed || Alarm::isActive() || Alarm::deliveryPending() ||
-      entryGraceUntilMillis != 0 || exitGraceUntilMillis != 0) {
-    distanceCm = Sensor::readDistanceCM();
-  } else if (!Sensor::pollDistanceCM(distanceCm)) {
-    delay(1);
-    return;
-  }
+  if (!Sensor::pollDistanceCM(distanceCm)) { delay(1); return; }
   lastDistanceCm = distanceCm; // Shared with the dashboard's /status endpoint
 
   // Routine raw serial output is bounded, but transitions are still logged immediately.
   static int8_t lastReadingState = -2;
   static uint32_t lastReadingLog = 0;
   if (distanceCm > 0) {
-    bool calibrated = (settings.triggerDistanceCm > 0);
+    bool calibrated = Esg15::usableTrigger(settings.triggerDistanceCm);
     bool inZone = calibrated && (distanceCm < settings.triggerDistanceCm);
     const int8_t readingState = !calibrated ? 0 : (inZone ? 2 : 1);
     if (readingState != lastReadingState || millis() - lastReadingLog >= 2000UL) {
@@ -602,113 +658,25 @@ void loop() {
       Serial.println();
     }
 
-    // --- Debounced intrusion detection (false-positive fix) ---
-    // How many consecutive in-zone readings are required before this
-    // counts as a real crossing depends on sensitivityProfile: Normal
-    // matches the original fixed 2-reading behavior; Pet-Friendly
-    // requires a longer hold (a pet passing through won't sustain in
-    // the beam as long as a person walking up to it); High fires on
-    // the very first reading.
-    int requiredConfirms = (settings.sensitivityProfile == 0) ? 5 :  // Pet-Friendly
-                            (settings.sensitivityProfile == 2) ? 1 :  // High
-                            INTRUSION_CONFIRM_READINGS;               // Normal (2)
-    if (inZone) consecutiveInZone++; else consecutiveInZone = 0;
-
-    if (calibrated && armed && !emergencyStopActive && (exitGraceUntilMillis == 0 || static_cast<int32_t>(millis() - exitGraceUntilMillis) >= 0) &&
-        consecutiveInZone == requiredConfirms && entryGraceUntilMillis == 0) {
-      if (settings.entryDelaySec > 0) {
-        // Hold off actually sounding the alarm — gives a real occupant
-        // time to disarm on the way in. If still armed once this
-        // window closes, the check further below fires for real.
-        entryGraceUntilMillis = millis() + (unsigned long)settings.entryDelaySec * 1000UL;
-        if (entryGraceUntilMillis == 0) entryGraceUntilMillis = 1;
-        Serial.println(F("[ALARM] Intrusion confirmed — entry delay grace period started."));
-      } else {
-        Alarm::trigger(settings);
-        Stats::recordIntrusion();
-        if (settings.alarmEnabled) {
-          Notify::sendIntruderAlert(distanceCm, Alarm::getTriggerCount());
-          Stats::recordAlertSent();
-        }
+    const uint8_t required=(settings.sensitivityProfile==0)?5:
+        (settings.sensitivityProfile==2)?1:INTRUSION_CONFIRM_READINGS;
+    if (detection.sample(enabled,true,inZone,required)) {
+      if (!entryGraceUntilMillis) {
+        if (settings.entryDelaySec>0) {
+          entryGraceUntilMillis=Esg06::deadline(millis(),uint32_t(settings.entryDelaySec)*1000UL);
+          Serial.println(F("[ALARM] Intrusion confirmed; entry grace started."));
+        } else fireIntrusion(distanceCm);
       }
     }
-    // Entry-delay grace period expiring — fire for real if still armed
-    // (a disarm during the grace window already reset this to 0 in the
-    // disarm handler, so reaching here means nobody disarmed in time).
-    if (entryGraceUntilMillis > 0 && static_cast<int32_t>(millis() - entryGraceUntilMillis) >= 0) {
-      entryGraceUntilMillis = 0;
-      if (armed && !emergencyStopActive) {
-        Alarm::trigger(settings);
-        Stats::recordIntrusion();
-        if (settings.alarmEnabled) {
-          Notify::sendIntruderAlert(distanceCm, Alarm::getTriggerCount());
-          Stats::recordAlertSent();
-        }
-      }
-    }
-    // Exit-delay window closing — the sensor genuinely starts watching
-    // as of this moment, so this is when "System Armed" actually means
-    // it, not back when the button was first tapped.
-    if (exitGraceUntilMillis != 0 && static_cast<int32_t>(millis() - exitGraceUntilMillis) >= 0) {
-      exitGraceUntilMillis = 0;
-      if (exitGraceConfirmPending) {
-        exitGraceConfirmPending = false;
-        Notify::sendTextMessage("🛡️ System Armed\n\nThe sensor is now watching.");
-      }
-    }
-
-    // --- Sustained / strong activity detection ---
-    // Tracks continuous in-zone time (separate from the short-term
-    // debounce above). If activity continues past sustainedThresholdSec,
-    // fires ONE additional high-probability alert with a distinct
-    // pulsed buzzer pattern — signals "this looks like a real, ongoing
-    // presence" rather than a brief crossing.
-    //
-    // FAULT DETECTION: a real object/person always produces some tiny
-    // reading variation (breathing, micro-movement, sensor noise). If
-    // EVERY reading in the window is bit-for-bit identical, that could
-    // mean a static object (a box, a wall within range) rather than a
-    // moving person — NOT necessarily a sensor fault. A real stationary
-    // object legitimately produces near-zero variance, so this is only
-    // used as an informational note, never to auto-restart the device
-    // (an earlier version did that and caused false-positive restart
-    // loops whenever something static sat in the zone — removed).
-    if (calibrated && inZone) {
-      if (distanceCm < sustainedMin) sustainedMin = distanceCm;
-      if (distanceCm > sustainedMax) sustainedMax = distanceCm;
-
-      if (zoneStartMillis == 0) {
-        zoneStartMillis = millis();
-        sustainedFired = false;
-        sustainedMin = distanceCm;
-        sustainedMax = distanceCm;
-      } else if (!sustainedFired &&
-                 (millis() - zoneStartMillis) >= (unsigned long)settings.sustainedThresholdSec * 1000UL) {
-        sustainedFired = true;
-        bool lowVariance = (sustainedMax - sustainedMin) < 0.05f;
-
-        if (armed && !emergencyStopActive) {
-          Alarm::triggerSustained(settings);
-          if (settings.alarmEnabled) {
-            String note = lowVariance ?
-              "\nThe reading stayed very stable, likely a static object rather than movement." : "";
-            Notify::sendTextMessage("🆘 Strong / Sustained Activity Detected\n\n"
-              "Continuous movement in the protected zone for " +
-              String(settings.sustainedThresholdSec) + "+ seconds." + note + "\n"
-              "Time: " + Notify::currentTimeString() + "\n\n"
-              "This suggests a prolonged presence, please check as soon as you can.", false, true);
-          }
-        }
-      }
-    } else {
-      zoneStartMillis = 0;
-      sustainedFired = false;
-      sustainedMin = 99999;
-      sustainedMax = -1;
+    consecutiveInZone=detection.count;
+    if (detection.sustainedTick(enabled,true,inZone,entryGraceUntilMillis!=0,
+          millis(),uint32_t(settings.sustainedThresholdSec)*1000UL)) {
+      Alarm::triggerSustained(settings);
+      if (settings.alarmEnabled) Notify::sendTextMessage(
+          "Sustained presence detected in the protected zone. Please check the area.",false,true);
     }
 
     Stats::recordSensorReading(distanceCm, true);
-    Stats::recordState(armed, !settings.alarmEnabled, emergencyStopActive);
 
     updateDisplayScreen(armed, Alarm::isActive(), distanceCm, true);
 
@@ -718,30 +686,23 @@ void loop() {
       lastReadingLog = millis();
       Serial.println(F("[SENSOR] INVALID / TIMEOUT — no reliable reading"));
     }
-    // Don't reset consecutiveInZone here — a momentary sensor dropout
-    // shouldn't be treated as "object left the zone" mid-confirmation.
+    detection.sample(enabled,false,false,1);
+    consecutiveInZone=detection.count;
     Stats::recordSensorReading(0, false);
-    Stats::recordState(armed, !settings.alarmEnabled, emergencyStopActive);
     updateDisplayScreen(armed, Alarm::isActive(), 0, false);
   }
 
-  // --- Tamper check (armed only — a close reading while disarmed is
-  // just normal foot traffic near the sensor, not suspicious) ---
-  // Distinct from the frozen-sensor check below: frozen means the SAME
-  // reading forever (any distance); tamper means a very CLOSE reading
-  // held for a while, which is what covering the sensor with a hand,
-  // tape, or a box looks like.
-  if (armed && distanceCm > 0 && distanceCm < TAMPER_DISTANCE_CM) {
-    if (tamperStartMillis == 0) tamperStartMillis = millis();
-    if (!tamperAlertSent && (millis() - tamperStartMillis) >= (unsigned long)TAMPER_SUSTAINED_SEC * 1000UL) {
-      tamperAlertSent = true;
-      Notify::sendTextMessage("🚫 Possible Tamper Detected\n\nThe sensor has read an object closer than " +
-        String((int)TAMPER_DISTANCE_CM) + "cm for over " + String(TAMPER_SUSTAINED_SEC) +
-        " seconds. This can mean something is covering or blocking the sensor.\n\nPlease check it in person.", false, true);
-    }
-  } else {
-    tamperStartMillis = 0;
-    tamperAlertSent = false;
+  // Do not infer a physical cover from a timeout, or trust <20cm as distance.
+  const auto quality=Sensor::lastReadingKind();
+  if (echoFault.sample(static_cast<uint8_t>(quality), enabled, millis(),
+        uint32_t(TAMPER_SUSTAINED_SEC)*1000UL)) {
+    const char *reason=quality==Sensor::ReadingKind::BlindZone ?
+        "Repeated blind-zone echoes; possible obstruction" :
+        quality==Sensor::ReadingKind::Timeout ? "Repeated missing echoes" :
+        quality==Sensor::ReadingKind::OutOfRange ? "Repeated out-of-range echoes" : "Repeated unreliable echoes";
+    Serial.printf("[SENSOR] Protection degraded: %s\n", reason);
+    Notify::sendTextMessage(String("Sensor health warning: ")+reason+
+        ". This is not proof of tampering. Check sensor placement and wiring.",false,true);
   }
 
   // --- Sensor-frozen health check (runs always, independent of armed/zone) ---
@@ -757,13 +718,14 @@ void loop() {
   } else {
     frozenAlertSent = false;
   }
+  Notify::expirePending();
   // Optional network tasks never precede local detection or queued alarm delivery.
   if (WiFiManager::isConnected() && !Alarm::deliveryPending() && !Alarm::isActive() &&
       entryGraceUntilMillis==0 && exitGraceUntilMillis==0 && (!armed || consecutiveInZone==0 || consecutiveInZone>=5)) {
     static uint8_t esgNetworkTurn=0;
     if (++esgNetworkTurn==3) esgNetworkTurn=0;
     if (esgNetworkTurn==0) Alarm::checkHeartbeat(settings);
-    else if (esgNetworkTurn==1) Notify::servicePending();
-    else Notify::checkIncomingCommands();
+    else if (!Esg13Direct::enabled() && !Esg14::active() && esgNetworkTurn==1) Notify::servicePending();
+    else if (!Esg13Direct::enabled() && !Esg14::active()) Notify::checkIncomingCommands();
   }
 }

@@ -19,8 +19,11 @@ inline bool sendOne(const String &token,const String &chat,const String &text) {
   if (WiFi.status()!=WL_CONNECTED || ESP.getFreeHeap()<9000) return false;
   BearSSL::X509List trust(ESG_TELEGRAM_ROOT_CA);
   BearSSL::WiFiClientSecure client;
+  if (!client.setSSLVersion(BR_TLS12,BR_TLS12)) return false;
   client.setTrustAnchors(&trust); client.setBufferSizes(512,512); client.setTimeout(2200);
   if (!client.connect("api.telegram.org",443)) { client.stop(); return false; }
+  // BearSSL resets its read timeout after the handshake in core 3.1.2.
+  client.setTimeout(2200);
   const String path=String("/bot")+token+"/sendMessage?chat_id="+encode(chat)+"&text="+encode(text);
   client.print(String("GET ")+path+" HTTP/1.1\r\nHost: api.telegram.org\r\nConnection: close\r\n\r\n");
   String line, body; bool status=false, headers=true, first=true;
@@ -36,7 +39,7 @@ inline bool sendOne(const String &token,const String &chat,const String &text) {
         } else if(c!='\r') { if(line.length()>=512) { client.stop(); return false; } line+=c; }
       } else {
         if(c!=' '&&c!='\t'&&c!='\r'&&c!='\n') body+=c;
-        if(body.indexOf("\"ok\":true")>=0) { client.stop(); return status; }
+        if(body.startsWith("{\"ok\":true,") || body=="{\"ok\":true}") { client.stop(); return status; }
         if(body.length()>=256) { client.stop(); return false; }
       }
     }
@@ -47,7 +50,7 @@ inline bool sendOne(const String &token,const String &chat,const String &text) {
 struct Job { String text; bool priority=false; uint8_t next=0; uint32_t queuedAt=0; };
 class Queue {
   Job jobs[3]; uint8_t used=0; String token, chats[3];
-  uint32_t lastAttempt=0; bool attempted=false;
+  uint32_t lastAttempt=0; bool attempted=false; bool lastPriority=false;
   void pop() { if(!used)return; for(uint8_t i=1;i<used;++i) jobs[i-1]=jobs[i]; jobs[--used]=Job(); }
 public:
   void clear() { while(used)pop(); token=""; for(auto &c:chats)c=""; attempted=false; }
@@ -73,19 +76,38 @@ public:
     jobs[at].queuedAt=millis(); ++used; return true;
   }
   bool pending() const { return used!=0; }
+  bool priorityPending() const { return used!=0 && jobs[0].priority; }
+  uint8_t count() const { return used; }
+  // Routine jobs expire at five minutes. An urgent event may be retained
+  // for ten minutes to survive a maximum-length siren, always labelled late.
+  // This is queue retention, not a promise of timely WAN delivery.
+  static uint32_t ttl(bool priority) { return priority?600000UL:300000UL; }
+  uint8_t expire(uint32_t now) {
+    uint8_t expired=0;
+    for(uint8_t i=0;i<used;) {
+      if(uint32_t(now-jobs[i].queuedAt)<ttl(jobs[i].priority)) { ++i; continue; }
+      for(uint8_t j=i+1;j<used;++j) jobs[j-1]=jobs[j];
+      jobs[--used]=Job(); ++expired;
+    }
+    return expired;
+  }
+  bool deliveredPriority() const { return lastPriority; }
   // 0=no attempt, 1=confirmed success, -1=failure/uncertain. Never replay.
   int tick(const char*t,const char*a,const char*b,const char*c) {
     if(!sync(t,a,b,c)||!used)return 0;
     const uint32_t now=millis();
     // Report expired jobs as failed, even after prolonged WAN loss. Never
     // send a stale notification hours later as if it had just happened.
-    if(uint32_t(now-jobs[0].queuedAt)>=300000UL){pop();return -1;}
+    if(uint32_t(now-jobs[0].queuedAt)>=ttl(jobs[0].priority)){pop();return -1;}
     if(WiFi.status()!=WL_CONNECTED)return 0;
     if(attempted && uint32_t(now-lastAttempt)<1500UL)return 0;
     while(jobs[0].next<3 && !chats[jobs[0].next].length())++jobs[0].next;
     if(jobs[0].next==3){pop();return 0;}
-    attempted=true;
-    const bool ok=sendOne(token,chats[jobs[0].next++],jobs[0].text);
+    attempted=true; lastPriority=jobs[0].priority;
+    const uint32_t age=uint32_t(now-jobs[0].queuedAt);
+    String message=jobs[0].text;
+    if(age>=15000UL) message+=String("\n\nDelayed notification: queued ")+String(age/1000UL)+" seconds ago. Check current state.";
+    const bool ok=sendOne(token,chats[jobs[0].next++],message);
     lastAttempt=millis();
     if(jobs[0].next==3)pop(); return ok?1:-1;
   }

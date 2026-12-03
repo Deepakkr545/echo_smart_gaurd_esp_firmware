@@ -5,9 +5,13 @@
 */
 
 #include "alarm.h"
+#include "esg_part15_policy.h"
+#include "esg_part13_direct.h"
+#include "esg_part14_auto.h"
 #include "config.h"
 #include "notify.h"
 #include "wifi.h"
+#include "esg_connectivity.h"
 #include <ESP8266WiFi.h>
 #include <ESP8266HTTPClient.h>
 #if __has_include("esg_peer_table_secret_local.h") && __has_include("esg_peer_tls_secret_local.h")
@@ -41,14 +45,22 @@ static const char *lastEvent = "unknown";
 static String pendingPath;
 static String pendingIps[MAX_BUZZER_UNITS];
 static int pendingSlot = 0;
+static bool pendingManual=false, pendingStop=false;
+static unsigned pendingAttempts=0;
+static uint32_t lastAttemptAt=0;
+static bool attemptedSlot=false;
+static uint32_t slotAckAt[MAX_BUZZER_UNITS]={};
+static String slotAckIp[MAX_BUZZER_UNITS];
 static bool pending = false;
+static bool sustainedDeferred=false;
+static uint32_t sustainedRequestedAt=0;
 static unsigned long pendingSince = 0;
 bool deliveryPending() { return pending; }
 const char *eventKind() { return lastEvent; }
 bool reportableActive() { return active && (strcmp(lastEvent, "intrusion") == 0 || strcmp(lastEvent, "panic") == 0); }
 uint32_t reportedAlarmCount() { return reportCount; }
 static void cancelPending() {
-  pending = false;
+  pending = false; pendingManual=false; pendingStop=false; pendingAttempts=0; attemptedSlot=false;
   pendingPath = "";
   for (int i = 0; i < MAX_BUZZER_UNITS; ++i) pendingIps[i] = "";
 }
@@ -82,43 +94,97 @@ static void recordConnStateChange(int i, bool nowOk) {
   }
 }
 
-// UDP discovery is only an address hint. Every command still requires the
-// independently pinned peer public key and fresh challenge/acknowledgement.
+// Fresh, key-bound address hints only. A hint never authorizes an alarm.
 #if __has_include("esg_peer_table_secret_local.h") && __has_include("esg_peer_tls_secret_local.h") && __has_include("esg_tls_secret_local.h")
 static WiFiUDP peerDiscovery;
 static bool peerDiscoveryStarted = false;
-static String discoveredPeerAddress;
-static unsigned long discoveredPeerAt = 0;
+static IPAddress peerNetworkIp, peerNetworkMask;
+static bool peerBindAttempted=false, peerRound=false;
+static uint32_t peerBindAt=0, peerRoundAt=0;
+static String peerRoundNonce;
+struct EsgAddressHint { IPAddress address; uint32_t learned=0; bool valid=false, accepted=false; };
+static EsgAddressHint peerHints[MAX_BUZZER_UNITS];
 static String acknowledgedPeerAddress;
+static const size_t esgPeerCount=sizeof(ESG_PEERS)/sizeof(ESG_PEERS[0]);
+static_assert(esgPeerCount>0 && esgPeerCount<=MAX_BUZZER_UNITS,"Invalid peer table size");
+static void resetPeerDiscovery() {
+  if (peerDiscoveryStarted) peerDiscovery.stop();
+  peerDiscoveryStarted=false; peerBindAttempted=false; peerRound=false; peerRoundNonce="";
+  for (auto &hint:peerHints) hint=EsgAddressHint();
+}
 static void receivePeerAddress() {
-  if (WiFi.status() != WL_CONNECTED) {
-    if (peerDiscoveryStarted) peerDiscovery.stop();
-    peerDiscoveryStarted = false;
-    discoveredPeerAddress = "";
-    return;
+  if ((Esg13Direct::enabled() || Esg14::active()) || !EsgConnectivity::hasLease()) { resetPeerDiscovery(); return; }
+  const IPAddress own=WiFi.localIP(), mask=WiFi.subnetMask();
+  if (own!=peerNetworkIp || mask!=peerNetworkMask) {
+    resetPeerDiscovery(); peerNetworkIp=own; peerNetworkMask=mask;
   }
-  if (sizeof(ESG_PEERS)/sizeof(ESG_PEERS[0]) != 1) return;
-  if (!peerDiscoveryStarted) peerDiscoveryStarted = peerDiscovery.begin(42173) != 0;
+  const uint32_t now=millis();
+  if (!peerDiscoveryStarted) {
+    if (peerBindAttempted && Esg07::elapsed(now,peerBindAt)<3000UL) return;
+    peerBindAttempted=true; peerBindAt=now;
+    peerDiscoveryStarted=peerDiscovery.begin(42173)!=0;
+  }
   if (!peerDiscoveryStarted) return;
-  const int size = peerDiscovery.parsePacket();
-  if (size <= 0) return;
-  char buffer[128];
-  if (size >= (int)sizeof(buffer)) { while (peerDiscovery.available()) peerDiscovery.read(); return; }
-  const int count = peerDiscovery.read(reinterpret_cast<uint8_t*>(buffer), size);
-  if (count != size) return;
-  buffer[count] = 0;
-  const String source = peerDiscovery.remoteIP().toString();
-  const String message = "esg-peer-address-v1:" + source;
-  const String expected = message + "|" + EsgPeer::mac(ESG_PEERS[0].key, message);
-  if (expected.length() == (unsigned)count && EsgPeer::equal(String(buffer), expected, expected.length())) {
-    discoveredPeerAddress = source;
-    discoveredPeerAt = millis();
+  // At most one packet per loop. Reject truncation, foreign subnet and malformed data.
+  const int size=peerDiscovery.parsePacket();
+  if (size>0) {
+    char buffer[160];
+    if (size>=(int)sizeof(buffer)) { while (peerDiscovery.available()) peerDiscovery.read(); return; }
+    const int count=peerDiscovery.read(reinterpret_cast<uint8_t*>(buffer),size);
+    const IPAddress source=peerDiscovery.remoteIP();
+    if (count==size && peerDiscovery.remotePort()==42172 &&
+        Esg07::onLink(static_cast<uint32_t>(source),static_cast<uint32_t>(own),static_cast<uint32_t>(mask)) &&
+        peerRound && Esg07::elapsed(now,peerRoundAt)<4500UL) {
+      buffer[count]=0;
+      const String packet(buffer);
+      const String message=String("esg-peer-found-v2:")+peerRoundNonce+":"+own.toString()+":"+source.toString();
+      int match=-1;
+      if (packet.length()==message.length()+65 && packet.startsWith(message+"|")) {
+        const String proof=packet.substring(message.length()+1);
+        for (size_t i=0;i<esgPeerCount;++i) {
+          if (!EsgPeer::equal(proof,EsgPeer::mac(ESG_PEERS[i].key,message),64)) continue;
+          if (match>=0) { match=-2; break; } // ambiguous duplicate provisioned key
+          match=static_cast<int>(i);
+        }
+      }
+      if (match>=0 && Esg07::replyWindow(peerRound,peerHints[match].accepted,now,peerRoundAt)) {
+        bool conflict=false;
+        for (size_t i=0;i<esgPeerCount;++i) {
+          if (i!=static_cast<size_t>(match) && Esg07::cacheFresh(peerHints[i].valid,now,peerHints[i].learned) && peerHints[i].address==source) {
+            peerHints[i].valid=false; conflict=true;
+          }
+        }
+        peerHints[match].accepted=true;
+        peerHints[match].valid=!conflict;
+        peerHints[match].address=source; peerHints[match].learned=now;
+      }
+    }
+  }
+  // Jitter by chip ID; bounded traffic. No flash writes, no TLS in discovery.
+  if (peerRound && Esg07::elapsed(now,peerRoundAt)<6000UL+(ESP.getChipId()%1000UL)) return;
+  if (ESP.getFreeHeap()<12000UL || ESP.getMaxFreeBlockSize()<6000UL) return;
+  const uint32_t addr=static_cast<uint32_t>(own), netmask=static_cast<uint32_t>(mask);
+  if (!addr || !netmask || netmask==0xffffffffUL) return;
+  peerRoundNonce=EsgPeer::nonce();
+  if (!EsgPeer::isHex(peerRoundNonce,32)) return;
+  peerRound=true; peerRoundAt=now;
+  const IPAddress broadcast(addr|~netmask);
+  const String query=String("esg-peer-find-v2:")+peerRoundNonce+":"+own.toString();
+  for (size_t i=0;i<esgPeerCount;++i) {
+    peerHints[i].accepted=false;
+    const String proof=EsgPeer::mac(ESG_PEERS[i].key,query);
+    if (!EsgPeer::isHex(proof,64)) continue;
+    const String packet=query+"|"+proof;
+    if (peerDiscovery.beginPacket(broadcast,42172)) {
+      peerDiscovery.write(reinterpret_cast<const uint8_t*>(packet.c_str()),packet.length());
+      peerDiscovery.endPacket();
+    }
   }
 }
 #endif
 
 #if __has_include("esg_peer_table_secret_local.h") || __has_include("esg_peer_secret_local.h")
-static bool sendAuthenticated(const String &ip, const String &path, unsigned long timeoutMs) {
+static bool sendAuthenticated(const String &ip, const String &path, unsigned long timeoutMs, uint32_t started, uint32_t budget, bool *commandAttempted) {
   using namespace EsgPeer;
   // Each target has an independent wired-provisioned key.
   // Never downgrade to legacy if the secure peer is missing or rejects a request.
@@ -128,14 +194,28 @@ static bool sendAuthenticated(const String &ip, const String &path, unsigned lon
   acknowledgedPeerAddress = "";
 #endif
 #if __has_include("esg_peer_table_secret_local.h") && __has_include("esg_peer_tls_secret_local.h") && __has_include("esg_tls_secret_local.h")
-  if (sizeof(ESG_PEERS)/sizeof(ESG_PEERS[0]) == 1) {
-    receivePeerAddress();
-    credentialLabel = ESG_PEERS[0].ip;
-    if (discoveredPeerAddress.length() && millis()-discoveredPeerAt < 15000UL) destination = discoveredPeerAddress;
+  receivePeerAddress();
+  // Existing single-peer installs may already have persisted a DHCP address.
+  // Multi-peer installs keep each original provisioning label distinct.
+  if (esgPeerCount==1) credentialLabel=ESG_PEERS[0].ip;
+  for (size_t i=0;i<esgPeerCount;++i) {
+    if (credentialLabel==ESG_PEERS[i].ip && Esg07::cacheFresh(peerHints[i].valid,millis(),peerHints[i].learned)) {
+      destination=peerHints[i].address.toString(); break;
+    }
   }
 #endif
   const uint8_t *secret = keyFor(credentialLabel);
-  if (!secret || WiFi.status() != WL_CONNECTED) return false;
+  if (!secret || !EsgConnectivity::hasLease() || Esg14::probing()) return false;
+  if((Esg13Direct::enabled() || Esg14::active())) {
+#if __has_include("esg_peer_table_secret_local.h") && __has_include("esg_peer_tls_secret_local.h")
+    if(!Esg13::directPair(sizeof(ESG_PEERS)/sizeof(ESG_PEERS[0]),sizeof(ESG_TLS_PEERS)/sizeof(ESG_TLS_PEERS[0])) || !Esg13Direct::linked(secret))return false;
+    destination=WiFi.gatewayIP().toString();
+#else
+    return false;
+#endif
+  }
+  if(budget && !Esg13::remaining(millis(),started,budget))return false;
+
   String request = canonical(path);
   if (!request.length() || request.length() > 768) return false;
   String clientNonce = nonce();
@@ -145,18 +225,25 @@ static bool sendAuthenticated(const String &ip, const String &path, unsigned lon
 #if __has_include("esg_tls_secret_local.h")
 #if __has_include("esg_peer_tls_secret_local.h")
   const char *publicPem = nullptr;
-  for (const auto &entry : ESG_TLS_PEERS) if (credentialLabel == entry.ip) publicPem = entry.publicKey;
-  if (!publicPem) return false;
+  size_t peerIndex=0, index=0;
+  for (const auto &entry : ESG_TLS_PEERS) {
+    if (credentialLabel==entry.ip) { publicPem=entry.publicKey; peerIndex=index; break; }
+    ++index;
+  }
+  if (!publicPem || peerIndex>=MAX_BUZZER_UNITS) return false;
   BearSSL::PublicKey peerKey(publicPem);
   if (ESP.getFreeHeap() < 9000 || ESP.getMaxFreeBlockSize() < 5000) {
     Serial.println(F("[ALARM] Peer TLS deferred: insufficient heap; no acknowledgement")); return false;
   }
-  BearSSL::Session peerSession;
+  // One session per immutable provisioned key-table entry; never shared across peers.
+  static BearSSL::Session peerSessions[MAX_BUZZER_UNITS];
   BearSSL::WiFiClientSecure challengeClient;
-  challengeClient.setSession(&peerSession);
+  challengeClient.setSession(&peerSessions[peerIndex]);
   // Match the already compiled peer server profile. Hardware TLS compatibility must be measured.
   challengeClient.setBufferSizes(4421, 1109);
+  if (!challengeClient.setSSLVersion(BR_TLS12,BR_TLS12)) return false;
   challengeClient.setKnownKey(&peerKey);
+  challengeClient.setTimeout(timeoutMs);
   String root = "https://" + destination;
 #else
   return false;
@@ -178,15 +265,19 @@ static bool sendAuthenticated(const String &ip, const String &path, unsigned lon
   if (response.length() != 97 || response[32] != '|') return false;
   String serverNonce = response.substring(0, 32);
   if (!isHex(serverNonce, 32) || !equal(response.substring(33), mac(secret, "server:" + clientNonce + ":" + serverNonce), 64)) return false;
+  if(budget && !Esg13::remaining(millis(),started,budget))return false;
   String commandMac = mac(secret, "request:" + serverNonce + ":" + request);
   if (!isHex(commandMac, 64)) return false;
+  challengeClient.setTimeout(timeoutMs); // stop() resets BearSSL timeout
   HTTPClient command;
   command.setTimeout(timeoutMs);
   if (!command.begin(challengeClient, root + path)) return false;
+  if(budget && !Esg13::remaining(millis(),started,budget)){command.end();return false;}
   const char *headers[] = {"X-ESG-Ack"};
   command.collectHeaders(headers, 1);
   command.addHeader("X-ESG-Nonce", serverNonce);
   command.addHeader("X-ESG-Mac", commandMac);
+  if(commandAttempted) *commandAttempted=true;
   int code = command.GET();
   bool ok = code == 200 && equal(command.header("X-ESG-Ack"), mac(secret, "ack:" + serverNonce + ":" + request + ":200"), 64);
   command.end();
@@ -197,9 +288,10 @@ static bool sendAuthenticated(const String &ip, const String &path, unsigned lon
 }
 #endif
 
-static bool sendRemote(const String &ip, const String &path, unsigned long timeoutMs = 1500) {
+static bool sendRemote(const String &ip, const String &path, unsigned long timeoutMs = 1500, uint32_t started=0,uint32_t budget=0,bool *commandAttempted=nullptr) {
+  if(commandAttempted) *commandAttempted=false;
 #if __has_include("esg_peer_table_secret_local.h") || __has_include("esg_peer_secret_local.h")
-  return sendAuthenticated(ip, path, timeoutMs);
+  return sendAuthenticated(ip, path, timeoutMs,started,budget,commandAttempted);
 #else
   (void)ip; (void)path; (void)timeoutMs;
   return false;  // Never silently send an unauthenticated alarm.
@@ -211,6 +303,11 @@ static void broadcastToBuzzers(const Settings &settings, const String &pathAndQu
   cancelPending();
   lastTargets = 0;
   lastAcknowledged = 0;
+  if((Esg13Direct::enabled() || Esg14::active())) {
+    for(int j=0;j<MAX_BUZZER_UNITS;++j)if(strlen(settings.buzzerIps[j]))++lastTargets;
+    if(lastTargets!=1){Serial.println(F("[DIRECT BENCH] Exactly one configured target required; no command sent"));return;}
+    lastTargets=0;
+  }
   for (int i = 0; i < MAX_BUZZER_UNITS; i++) {
     if (strlen(settings.buzzerIps[i]) > 0) {
       lastTargets++;
@@ -249,35 +346,60 @@ void begin() {
 
 // The ESP8266 HTTP/TLS exchange is still synchronous; dispatch at most
 // one peer per loop, and never retry an alarm whose execution is uncertain.
-static void queueDelivery(const Settings &settings, const String &path) {
+static void queueDelivery(const Settings &settings, const String &path, bool manual=false, bool stop=false) {
   cancelPending();
   lastTargets = lastAcknowledged = 0;
-  pendingPath = path;
+  pendingPath = path; pendingManual=manual; pendingStop=stop;
   pendingSlot = 0;
   pendingSince = millis();
   for (int i = 0; i < MAX_BUZZER_UNITS; ++i) {
     pendingIps[i] = settings.buzzerIps[i];
     if (pendingIps[i].length()) ++lastTargets;
   }
-  pending = lastTargets > 0;
+  pending = lastTargets > 0 && (!(Esg13Direct::enabled() || Esg14::active()) || lastTargets==1);
+  if((Esg13Direct::enabled() || Esg14::active()) && lastTargets!=1)Serial.println(F("[DIRECT BENCH] Exactly one configured target required; delivery rejected"));
 }
 
 void update(const Settings &settings, bool allowAutomaticDelivery) {
 #if __has_include("esg_peer_table_secret_local.h") && __has_include("esg_peer_tls_secret_local.h") && __has_include("esg_tls_secret_local.h")
   receivePeerAddress();
 #endif
+  for (int i=0;i<MAX_BUZZER_UNITS;++i) {
+    if(!EsgConnectivity::hasLease() || slotAckIp[i]!=settings.buzzerIps[i] ||
+       !Esg15::fresh(slotReachable[i],millis(),slotAckAt[i],BUZZER_HEARTBEAT_INTERVAL_MS*(MAX_BUZZER_UNITS+1UL))) {
+      if(slotReachable[i]) recordConnStateChange(i,false);
+      slotReachable[i]=false;
+    }
+  }
   if (active && millis() - alarmStartMillis >= alarmDurationMs) active = false;
-  if (!pending) return;
-  if (!allowAutomaticDelivery || !settings.buzzerMasterEnabled || millis() - pendingSince >= 30000UL) {
+  if (!allowAutomaticDelivery || !settings.buzzerMasterEnabled ||
+      (sustainedDeferred && uint32_t(millis()-sustainedRequestedAt)>=30000UL)) sustainedDeferred=false;
+  if (!pending) {
+    if (sustainedDeferred) { sustainedDeferred=false; triggerSustained(settings); }
+    return;
+  }
+  if ((!pendingStop && ((!pendingManual && !allowAutomaticDelivery) || !settings.buzzerMasterEnabled)) || millis() - pendingSince >= 30000UL) {
     cancelPending();
     Serial.println(F("[ALARM] Pending delivery cancelled or expired; incomplete acknowledgements retained."));
     return;
   }
+  if(!EsgConnectivity::hasLease() || Esg14::probing() || (Esg14::active() && !WiFiManager::isConnected()))return;
   while (pendingSlot < MAX_BUZZER_UNITS) {
-    const int i = pendingSlot++;
-    if (!pendingIps[i].length()) continue;
-    // Never send to a changed target from an old configuration snapshot.
-    if (pendingIps[i] == settings.buzzerIps[i] && sendRemote(pendingIps[i], pendingPath)) ++lastAcknowledged;
+    const int i = pendingSlot;
+    if (!pendingIps[i].length() || pendingIps[i]!=settings.buzzerIps[i]) {
+      ++pendingSlot; pendingAttempts=0; attemptedSlot=false; continue;
+    }
+    if(attemptedSlot && uint32_t(millis()-lastAttemptAt)<1000UL)return;
+    attemptedSlot=true; lastAttemptAt=millis(); ++pendingAttempts;
+    bool commandAttempted=false;
+    const bool ok=sendRemote(pendingIps[i],pendingPath,1500,pendingSince,30000UL,&commandAttempted);
+    if(ok) {
+      ++lastAcknowledged; recordConnStateChange(i,true); slotReachable[i]=true; slotAckAt[i]=millis(); slotAckIp[i]=pendingIps[i];
+    } else if(Esg15::retryable(commandAttempted,pendingAttempts,millis(),pendingSince)) {
+      Serial.println(F("[ALARM] Pre-command failure; bounded retry queued")); return;
+    }
+    if(!ok) {recordConnStateChange(i,false); slotReachable[i]=false; Serial.println(F("[ALARM] Peer unconfirmed; no blind retransmit after possible execution"));}
+    ++pendingSlot; pendingAttempts=0; attemptedSlot=false;
     break;
   }
   while (pendingSlot < MAX_BUZZER_UNITS && !pendingIps[pendingSlot].length()) ++pendingSlot;
@@ -289,6 +411,11 @@ void update(const Settings &settings, bool allowAutomaticDelivery) {
 
 static void triggerEvent(const Settings &settings, bool manualPanic) {
   if (!manualPanic && Notify::isTestMode() && reportableActive()) return;
+  // Preserve unfinished delivery. Normal events coalesce; STOP is never replaced by an automatic alarm.
+  if(pending && (pendingStop || !manualPanic || pendingManual)) {
+    Serial.println(F("[ALARM] Existing delivery retained; overlapping trigger coalesced")); return;
+  }
+  sustainedDeferred=false;
   cancelPending();
   lastTargets = lastAcknowledged = 0;
   lastEvent = manualPanic ? "panic" : (Notify::isTestMode() ? "test" : "intrusion");
@@ -314,11 +441,7 @@ static void triggerEvent(const Settings &settings, bool manualPanic) {
   String path = "/trigger?duration=" + String(alarmDurationMs) +
                 "&pattern=" + String(settings.shortTermBuzzerPattern) +
                 identitySuffix(settings) + "&event=" + lastEvent;
-  if (manualPanic) broadcastToBuzzers(settings, path);
-  else {
-    queueDelivery(settings, path);
-    update(settings, true);
-  }
+  queueDelivery(settings, path, manualPanic);
   Serial.print(F("[ALARM] Trigger requested for "));
   Serial.print(durationSec);
   Serial.println(F("s."));
@@ -329,6 +452,11 @@ void triggerManualPanic(const Settings &settings) { triggerEvent(settings, true)
 
 void triggerSustained(const Settings &settings) {
   if (Notify::isTestMode() && reportableActive()) return;
+  if (pendingStop) return;
+  if (pending) {
+    if (!sustainedDeferred) { sustainedDeferred=true; sustainedRequestedAt=millis(); }
+    return;
+  }
   cancelPending();
   lastTargets = lastAcknowledged = 0;
   lastEvent = Notify::isTestMode() ? "test" : "intrusion";
@@ -348,7 +476,6 @@ void triggerSustained(const Settings &settings) {
   queueDelivery(settings, "/pulse?duration=" + String(alarmDurationMs) +
                 "&pattern=" + String(settings.longTermBuzzerPattern) +
                 identitySuffix(settings) + "&event=" + lastEvent);
-  update(settings, true);
   Serial.print(F("[ALARM] Pulse requested for "));
   Serial.print(durationSec);
   Serial.println(F("s."));
@@ -367,9 +494,10 @@ void testBuzzer(const Settings &settings) {
 }
 
 void emergencyStop(const Settings &settings) {
+  sustainedDeferred=false;
   active = false;
-  broadcastToBuzzers(settings, "/stop");
-  Serial.println(deliveryComplete() ? "[ALARM] STOP acknowledged by all configured peers." : "[ALARM] STOP not fully acknowledged; check buzzers immediately.");
+  queueDelivery(settings, "/stop", true, true);
+  Serial.println(F("[ALARM] STOP queued with priority; acknowledgement pending, check buzzers immediately."));
 }
 
 bool isActive() {
@@ -407,6 +535,7 @@ void announceNow(const Settings &settings) {
 
 void checkHeartbeat(Settings &settings) {
   if (pending) return;
+  if((Esg13Direct::enabled() || Esg14::active())){int count=0;for(int j=0;j<MAX_BUZZER_UNITS;++j)if(strlen(settings.buzzerIps[j]))++count;if(count!=1)return;}
   unsigned long now = millis();
   if (now - lastHeartbeatMillis < BUZZER_HEARTBEAT_INTERVAL_MS) return;
   lastHeartbeatMillis = now;
@@ -432,7 +561,7 @@ void checkHeartbeat(Settings &settings) {
 
 #if __has_include("esg_peer_table_secret_local.h") && __has_include("esg_peer_tls_secret_local.h") && __has_include("esg_tls_secret_local.h")
     // Change displayed/persisted IP only after authenticated TLS and command acknowledgement.
-    if (ok && sizeof(ESG_PEERS)/sizeof(ESG_PEERS[0]) == 1 && acknowledgedPeerAddress.length() && acknowledgedPeerAddress != settings.buzzerIps[i]) {
+    if (!(Esg13Direct::enabled() || Esg14::active()) && ok && sizeof(ESG_PEERS)/sizeof(ESG_PEERS[0]) == 1 && acknowledgedPeerAddress.length() && acknowledgedPeerAddress != settings.buzzerIps[i]) {
       int configured = 0;
       for (int j=0; j<MAX_BUZZER_UNITS; ++j) if (strlen(settings.buzzerIps[j])) ++configured;
       if (configured == 1) {
@@ -451,6 +580,7 @@ void checkHeartbeat(Settings &settings) {
     }
     recordConnStateChange(i, ok);
     slotReachable[i] = ok;
+    if(ok){slotAckAt[i]=millis();slotAckIp[i]=settings.buzzerIps[i];}
     break; // Checked one real slot this cycle — done until next call.
   }
 }
@@ -459,14 +589,14 @@ void checkHeartbeat(Settings &settings) {
 // for a simple overall "connected" indicator on the dashboard.
 bool isBuzzerReachable() {
   for (int i = 0; i < MAX_BUZZER_UNITS; i++) {
-    if (slotReachable[i]) return true;
+    if (Esg15::fresh(slotReachable[i],millis(),slotAckAt[i],BUZZER_HEARTBEAT_INTERVAL_MS*(MAX_BUZZER_UNITS+1UL))) return true;
   }
   return false;
 }
 
 bool isBuzzerSlotReachable(int index) {
   if (index < 0 || index >= MAX_BUZZER_UNITS) return false;
-  return slotReachable[index];
+  return Esg15::fresh(slotReachable[index],millis(),slotAckAt[index],BUZZER_HEARTBEAT_INTERVAL_MS*(MAX_BUZZER_UNITS+1UL));
 }
 
 // 0 if not currently connected (or time not synced when it connected).
@@ -489,6 +619,7 @@ void getBuzzerHistory(int index, int n, uint32_t &connectEpoch, uint32_t &discon
 }
 
 void resetAll() {
+  sustainedDeferred=false;
   cancelPending();
   reportCount = 0;
   lastEvent = "unknown";

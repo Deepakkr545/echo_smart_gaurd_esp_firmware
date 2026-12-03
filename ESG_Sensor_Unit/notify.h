@@ -14,6 +14,8 @@ namespace Notify {
   // few seconds). Responds to the /status command with a full report.
   void checkIncomingCommands();
   void servicePending();
+  void expirePending();
+  uint8_t pendingCount();
 
   String currentTimeString();
   String timeStringPlusSeconds(long secs);

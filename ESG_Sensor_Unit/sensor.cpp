@@ -20,6 +20,8 @@
 
 #include "sensor.h"
 #include "config.h"
+#include <esp8266_peri.h>
+#include "esg_part12_echo.h"
 
 namespace Sensor {
 
@@ -28,31 +30,9 @@ namespace Sensor {
 // Returns -1.0 if the pulse timed out (no echo received in time) or the
 // reading fell outside the sensor's valid range (blind zone / out of spec).
 // -----------------------------------------------------------------------
-static float pingOnce() {
-  // Trigger pulse: LOW settle, then 10µs HIGH, per JSN-SR04T datasheet.
-  digitalWrite(PIN_SENSOR_TRIG, LOW);
-  delayMicroseconds(4);
-  digitalWrite(PIN_SENSOR_TRIG, HIGH);
-  delayMicroseconds(10);
-  digitalWrite(PIN_SENSOR_TRIG, LOW);
-
-  unsigned long durationUs = pulseIn(PIN_SENSOR_ECHO, HIGH, SENSOR_TIMEOUT_US);
-
-  if (durationUs == 0) {
-    // pulseIn returns 0 on timeout — no echo came back in time.
-    return -1.0;
-  }
-
-  float distanceCm = (float)durationUs / (float)SENSOR_US_PER_CM;
-
-  if (distanceCm < SENSOR_MIN_RANGE_CM || distanceCm > SENSOR_MAX_RANGE_CM) {
-    // Outside the sensor's honest operating range — treat as invalid
-    // rather than trusting a number we know the hardware can't reliably
-    // produce.
-    return -1.0;
-  }
-
-  return distanceCm;
+static Esg12::EchoCapture echoCapture;
+static void IRAM_ATTR echoEdge() {
+  echoCapture.edge(micros(),(GPI & (1UL<<PIN_SENSOR_ECHO))!=0,SENSOR_TIMEOUT_US);
 }
 
 // -----------------------------------------------------------------------
@@ -69,10 +49,19 @@ void begin() {
   pinMode(PIN_SENSOR_TRIG, OUTPUT);
   pinMode(PIN_SENSOR_ECHO, INPUT);
   digitalWrite(PIN_SENSOR_TRIG, LOW);
-  Serial.println(F("[SENSOR] JSN-SR04T driver initialized."));
+  static_assert(PIN_SENSOR_ECHO<16,"Echo pin must support GPIO interrupt");
+  attachInterrupt(digitalPinToInterrupt(PIN_SENSOR_ECHO),echoEdge,CHANGE);
+  Serial.println(F("[SENSOR] Interrupt echo capture initialized."));
 }
 
+static ReadingKind latestKind = ReadingKind::Unknown;
+ReadingKind lastReadingKind() { return latestKind; }
 static float filteredMedian(float s1, float s2, float s3) {
+  const uint8_t blind=(s1==-2.0f)+(s2==-2.0f)+(s3==-2.0f);
+  const uint8_t far=(s1==-3.0f)+(s2==-3.0f)+(s3==-3.0f);
+  const uint8_t timeout=(s1==-1.0f)+(s2==-1.0f)+(s3==-1.0f);
+  latestKind=blind>=2?ReadingKind::BlindZone:far>=2?ReadingKind::OutOfRange:
+      timeout>=2?ReadingKind::Timeout:ReadingKind::Unknown;
   // Count how many samples were valid. We need at least 2 valid samples
   // to trust a median — if only 0 or 1 samples are valid, the sensor is
   // either genuinely seeing nothing in range or something's wrong, and
@@ -86,6 +75,7 @@ static float filteredMedian(float s1, float s2, float s3) {
     return -1.0;
   }
 
+  latestKind=ReadingKind::Valid;
   // The median of exactly two valid observations is their midpoint.
   // Previously duplicating the first valid observation made the result
   // depend on the order of the invalid echo. Keep the three-valid median.
@@ -98,46 +88,63 @@ static float filteredMedian(float s1, float s2, float s3) {
   return s2; // median
 }
 
-// Only the unarmed main-loop path uses these partial samples. Calibration and
-// every armed/pending/active alarm path retain the original complete read.
+// Normal sensing is edge-captured; calibration waits cooperatively on the same
+// engine. No pulseIn() and no inter-ping sleep in the operational loop.
 static float pendingSamples[3];
 static uint8_t pendingCount = 0;
 static uint32_t lastPingFinished = 0;
 static bool hasPing = false;
-static float trackedPing() {
-  const float value = pingOnce();
-  lastPingFinished = millis();
-  hasPing = true;
-  return value;
+static bool inFlight = false;
+void discardPartial() {
+  noInterrupts(); echoCapture.reset(); interrupts();
+  if(inFlight) { lastPingFinished=millis();hasPing=true; }
+  inFlight=false;pendingCount=0;latestKind=ReadingKind::Unknown;
 }
-
-float readDistanceCM() {
-  // Discard partial idle readings before a synchronous safety/calibration read.
-  pendingCount = 0;
-  if (hasPing) {
-    const uint32_t elapsed = millis() - lastPingFinished;
-    if (elapsed < SENSOR_SAMPLE_GAP_MS) delay(SENSOR_SAMPLE_GAP_MS - elapsed);
-  }
-  const float s1 = trackedPing();
-  delay(SENSOR_SAMPLE_GAP_MS);
-  const float s2 = trackedPing();
-  delay(SENSOR_SAMPLE_GAP_MS);
-  const float s3 = trackedPing();
-  // Original synchronous cadence is unchanged between complete readings.
-  hasPing = false;
-  return filteredMedian(s1, s2, s3);
+static void startPing() {
+  // Do not accept a line already stuck HIGH as the start of a valid echo.
+  noInterrupts();echoCapture.begin(micros());
+  if(GPI & (1UL<<PIN_SENSOR_ECHO)) echoCapture.phase=4; // stale HIGH: ignore edges until timeout
+  const bool low=echoCapture.phase==1;
+  interrupts();
+  inFlight=true;
+  if(!low) return;
+  digitalWrite(PIN_SENSOR_TRIG,LOW);delayMicroseconds(4);
+  digitalWrite(PIN_SENSOR_TRIG,HIGH);delayMicroseconds(10);
+  digitalWrite(PIN_SENSOR_TRIG,LOW);
 }
-
+static float distanceFromPulse(uint32_t width) {
+  if(width==0 || width>=SENSOR_TIMEOUT_US) return -1.0f;
+  const float cm=float(width)/float(SENSOR_US_PER_CM);
+  if(cm<SENSOR_MIN_RANGE_CM) return -2.0f;
+  if(cm>SENSOR_MAX_RANGE_CM) return -3.0f;
+  return cm;
+}
 bool pollDistanceCM(float &distanceCm) {
-  const uint32_t elapsed = millis() - lastPingFinished;
-  // A long network operation must not turn an old partial batch into a fresh report.
-  if (pendingCount && elapsed > 500UL) pendingCount = 0;
-  if (hasPing && elapsed < SENSOR_SAMPLE_GAP_MS) return false;
-  pendingSamples[pendingCount++] = trackedPing();
-  if (pendingCount < 3) return false;
-  distanceCm = filteredMedian(pendingSamples[0], pendingSamples[1], pendingSamples[2]);
-  pendingCount = 0;
-  return true;
+  if(inFlight) {
+    uint32_t width=0;
+    noInterrupts();const bool ready=echoCapture.take(micros(),SENSOR_TIMEOUT_US,250000UL,width);interrupts();
+    if(!ready)return false;
+    inFlight=false;
+    if(pendingCount && millis()-lastPingFinished>500UL)pendingCount=0;
+    lastPingFinished=millis();hasPing=true;
+    pendingSamples[pendingCount++]=distanceFromPulse(width);
+    if(pendingCount<3)return false;
+    distanceCm=filteredMedian(pendingSamples[0],pendingSamples[1],pendingSamples[2]);
+    pendingCount=0;return true;
+  }
+  const uint32_t elapsed=millis()-lastPingFinished;
+  if(pendingCount && elapsed>500UL)pendingCount=0;
+  if(hasPing && elapsed<SENSOR_SAMPLE_GAP_MS)return false;
+  startPing();return false;
+}
+float readDistanceCM() {
+  discardPartial();float value=-1.0f;
+  const uint32_t started=millis();
+  while(!pollDistanceCM(value)) {
+    if(millis()-started>1500UL) { discardPartial();latestKind=ReadingKind::Timeout;return -1.0f; }
+    delay(1);
+  }
+  return value;
 }
 
 } // namespace Sensor
