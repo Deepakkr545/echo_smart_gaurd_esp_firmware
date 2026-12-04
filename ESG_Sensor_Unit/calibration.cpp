@@ -5,7 +5,7 @@
 */
 
 #include "calibration.h"
-#include "esg_part15_policy.h"
+#include "esg_alarm_policy.h"
 #include "config.h"
 #include "sensor.h"
 #include <time.h>

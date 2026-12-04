@@ -16,12 +16,12 @@ inline bool parse(const uint8_t*p,size_t n,uint8_t role,uint32_t chip,View& out)
   View v;v.identity.data=p+10;v.identity.size=32;v.count=p[5];size_t pos=Header,end=n-4;
   auto take=[&](size_t len,Slice &s){if(pos>end||len>end-pos)return false;s.data=p+pos;s.size=len;pos+=len;return true;};
   const size_t cert=u16(p+42),key=u16(p+44);
-  if(cert<128||cert>1536||key<128||key>2048||!take(cert,v.cert)||!take(key,v.privateKey))return false;
+  if(cert<128||cert>1536||key<32||key>2048||!take(cert,v.cert)||!take(key,v.privateKey))return false;
   for(size_t i=0;i<v.count;++i){
     if(!take(32,v.peers[i].key)||!nonzero(v.peers[i].key.data,32)||!memcmp(v.identity.data,v.peers[i].key.data,32)||end-pos<2)return false;
     for(size_t j=0;j<i;++j)if(!memcmp(v.peers[j].key.data,v.peers[i].key.data,32))return false;
     const size_t len=u16(p+pos);pos+=2;
-    if((role==1&&(len<128||len>512))||(role==2&&len!=0)||!take(len,v.peers[i].publicKey))return false;
+    if((role==1&&(len<64||len>512))||(role==2&&len!=0)||!take(len,v.peers[i].publicKey))return false;
   }
   if(pos!=end)return false;
   out=v;return true;

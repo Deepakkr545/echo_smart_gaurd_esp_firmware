@@ -1,7 +1,7 @@
 #pragma once
 #include <Arduino.h>
 #include <bearssl/bearssl.h>
-#include "esg_runtime_provision.h"
+#include "esg_identity_store.h"
 namespace EsgIdentity {
 static bool validNonce(const String &s) {
   if (s.length() != 32) return false;

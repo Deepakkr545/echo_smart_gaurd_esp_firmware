@@ -11,6 +11,8 @@ BearSSL::X509List *certificate();
 BearSSL::PrivateKey *privateKey();
 bool begin();
 bool ready();
+const char *certificateFingerprint();
+int appendPeer(const uint8_t *peerKey,const uint8_t *spki,size_t spkiLen);
 void printStatus();
 void service();
 }

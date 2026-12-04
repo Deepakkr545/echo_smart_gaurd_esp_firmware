@@ -1,7 +1,7 @@
 #pragma once
 #include <Arduino.h>
 #include <bearssl/bearssl.h>
-#include "esg_runtime_provision.h"
+#include "esg_identity_store.h"
 
 namespace EsgPeer {
 static String hex(const uint8_t *bytes, size_t size) {

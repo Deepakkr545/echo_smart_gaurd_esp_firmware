@@ -4,7 +4,7 @@
 #include <ESP8266WiFi.h>
 #include <bearssl/bearssl.h>
 #include <string.h>
-#include "esg_part13_policy.h"
+#include "esg_network_policy.h"
 // A physically selected, isolated bench profile. Never use the setup AP password.
 namespace Esg13Direct {
 inline bool enabled() {return ESG13_DIRECT_BENCH != 0;}

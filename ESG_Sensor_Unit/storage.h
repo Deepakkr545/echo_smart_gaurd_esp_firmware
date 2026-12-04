@@ -175,6 +175,7 @@ namespace Storage {
   // defaults instead — and saves them, so the next boot has a valid
   // baseline to read.
   Settings load();
+  void loadInto(Settings &settings);
   bool needsRecovery();
   bool persistenceBlocked();
   bool migratePhysical(uint8_t version,const char *tag);

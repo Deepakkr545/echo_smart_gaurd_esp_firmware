@@ -215,7 +215,7 @@ void forceAccessPoint() {
 
   if (apOk) {
 #if 1 && 1
-    Serial.println(F("[SETUP] Private TLS build; OLED pairing code active (10 min, 5 attempts)"));
+    Serial.println(F("[SETUP] App claim available for 10 minutes on unconfigured device"));
 #else
     Serial.println(F("[SETUP] Public build: private sketch required for pairing"));
 #endif

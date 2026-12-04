@@ -7,7 +7,7 @@
 #include "storage.h"
 #include "esg_part06_journal.h"
 #include "esg_atomic_record.h"
-#include "esg_part06_legacy.h"
+#include "esg_storage_policy.h"
 #include "config.h"
 #include <EEPROM.h>
 #if 1 && 1
@@ -311,8 +311,8 @@ static uint16_t checksumOfV12(const SettingsV12 &s) { return computeChecksum((co
 static uint16_t checksumOfV13(const SettingsV13 &s) { return computeChecksum((const uint8_t*)&s, offsetof(SettingsV13, checksum)); }
 static uint16_t checksumOfV14(const SettingsV14 &s) { return computeChecksum((const uint8_t*)&s, offsetof(SettingsV14, checksum)); }
 
-static Settings defaults() {
-  Settings s; memset(&s, 0, sizeof(Settings));
+static void defaultsInto(Settings &s) {
+  memset(&s, 0, sizeof(Settings));
   memcpy(s.magic, STORAGE_MAGIC, 4);
   s.version = STORAGE_VERSION;
   s.alarmEnabled = true;
@@ -347,7 +347,10 @@ static Settings defaults() {
   s.entryDelaySec = 15;  // standard 15s grace on the way back in before the alarm actually sounds
   s.sensitivityProfile = 1; // Normal — matches the original fixed 2-reading confirm behavior
   s.checksum = checksumOf(s);
-  return s;
+}
+
+Settings defaults() {
+  Settings s; defaultsInto(s); return s;
 }
 
 static bool migrateKnown(uint8_t version,Settings &out,const char *legacyTag) {
@@ -1130,30 +1133,32 @@ void begin() {
   Serial.println(EEPROM_SIZE);
 }
 
-Settings load() {
-  Settings s{};
+void loadInto(Settings &s) {
+  memset(&s,0,sizeof(s));
   const auto state=configRecord.read(s);
-  if(state==Esg18::ReadResult::Valid && memcmp(s.magic,STORAGE_MAGIC,4)==0 && s.version==STORAGE_VERSION && s.checksum==checksumOf(s))return s;
+  if(state==Esg18::ReadResult::Valid && memcmp(s.magic,STORAGE_MAGIC,4)==0 && s.version==STORAGE_VERSION && s.checksum==checksumOf(s))return;
   if(state!=Esg18::ReadResult::Missing){
-    recoveryRequired=true;Serial.println(F("[STORAGE] Authoritative record inaccessible/invalid; no stale EEPROM fallback"));return defaults();
+    recoveryRequired=true;Serial.println(F("[STORAGE] Authoritative record inaccessible/invalid; no stale EEPROM fallback"));defaultsInto(s);return;
   }
   EEPROM.get(EEPROM_START_ADDR,s);
   // First upgrade only: prefer valid EEPROM over the former pre-commit backup.
   if(memcmp(s.magic,STORAGE_MAGIC,4)==0 && s.version==STORAGE_VERSION && s.checksum==checksumOf(s)){
     if(!configRecord.commit(s)){writesBlocked=true;Serial.println(F("[STORAGE] Migration failed; persistence blocked"));}
-    return s;
+    return;
   }
-  Settings backup{};
-  if(journal.recover(backup) && memcmp(backup.magic,STORAGE_MAGIC,4)==0 && backup.version==STORAGE_VERSION && backup.checksum==checksumOf(backup)){
-    if(!configRecord.commit(backup)){writesBlocked=true;Serial.println(F("[STORAGE] Legacy backup migration failed; persistence blocked"));}
-    return backup;
+  if(journal.recover(s) && memcmp(s.magic,STORAGE_MAGIC,4)==0 && s.version==STORAGE_VERSION && s.checksum==checksumOf(s)){
+    if(!configRecord.commit(s)){writesBlocked=true;Serial.println(F("[STORAGE] Legacy backup migration failed; persistence blocked"));}
+    return;
   }
   bool blank=true;
   for(size_t i=0;i<880;++i)if(EEPROM.read(i)!=0xff){blank=false;break;}
-  if(!blank){recoveryRequired=true;Serial.println(F("[STORAGE] Unknown legacy record; physical recovery required"));return defaults();}
-  Settings d=defaults();
-  if(!save(d)){recoveryRequired=true;Serial.println(F("[STORAGE] Defaults not persisted"));}
-  return d;
+  if(!blank){recoveryRequired=true;Serial.println(F("[STORAGE] Unknown legacy record; physical recovery required"));defaultsInto(s);return;}
+  defaultsInto(s);
+  if(!save(s)){recoveryRequired=true;Serial.println(F("[STORAGE] Defaults not persisted"));}
+}
+
+Settings load() {
+  Settings s; loadInto(s); return s;
 }
 
 bool save(Settings &settings) {

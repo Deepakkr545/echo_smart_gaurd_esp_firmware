@@ -5,7 +5,7 @@
 */
 
 #include "alarm.h"
-#include "esg_part15_policy.h"
+#include "esg_alarm_policy.h"
 #include "esg_part13_direct.h"
 #include "esg_part14_auto.h"
 #include "config.h"
@@ -19,7 +19,7 @@
 #endif
 #if 1
 #include <WiFiClientSecureBearSSL.h>
-#include "esg_runtime_provision.h"
+#include "esg_identity_store.h"
 #endif
 #include <time.h>
 #if 1 || 0

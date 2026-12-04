@@ -10,9 +10,8 @@
 #error "ESG production Sensor requires local TLS, identity and peer material; no HTTP fallback"
 #endif
 #include "config.h"
-#include "esg_runtime_provision.h"
-#include "esg_part15_policy.h"
-#include "display.h"
+#include "esg_identity_store.h"
+#include "esg_alarm_policy.h"
 #include "sensor.h"
 #include "storage.h"
 #include "esg_atomic_record.h"
@@ -24,7 +23,7 @@
 #include "esg_part13_direct.h"
 #include "esg_part14_auto.h"
 #include "stats.h"
-#include "esg_part06_alarm_state.h"
+#include "esg_alarm_policy.h"
 #include "esg_part06_serial.h"
 #include <time.h>
 #include <EEPROM.h>
@@ -33,7 +32,6 @@
 #endif
 
 Settings settings; // Global — loaded once in setup(), used/updated across loop()
-bool displayAvailable = false; // Set in setup(), used by the calibration progress callback
 bool armed = true;             // Initialized from settings.armed in setup(); persisted on change
 bool armedByNightMode = false; // true ONLY if Night Mode itself set armed=true — lets us tell
 bool nightModeFailsafeGuess = false; // true when armedByNightMode was set by the boot-time failsafe below, not a genuine night-arm — see its self-correction further down
@@ -50,7 +48,6 @@ float lastDistanceCm = -1.0;   // Most recent sensor reading, shared with the da
 bool emergencyStopActive = false;
 unsigned long emergencyStopStartMillis = 0;
 unsigned long muteStartMillis = 0;
-unsigned long identifyUntilMillis = 0; // set by webserver.cpp's /identify handler; 0 = not identifying
 bool sessionMarked = false;             // True once this session's start time is recorded (needs NTP)
 unsigned long lastAliveSaveMillis = 0;  // Throttles periodic diagnostics EEPROM saves
 
@@ -72,56 +69,10 @@ unsigned long lastAliveSaveMillis = 0;  // Throttles periodic diagnostics EEPROM
 // the counter up to 3 before any single boot gets the chance to run
 // long enough to reset it.
 // ---------------------------------------------------------------------
-#define BOOTCYCLE_EEPROM_ADDR 900  // Comfortably past any Settings struct size
-#define BOOTCYCLE_EEPROM_SIZE 1024 // Single owner: Storage::begin()
-#define BOOTCYCLE_MAGIC 0xB5
-#define BOOTCYCLE_TRIGGER_COUNT 3
-#define BOOTCYCLE_STABLE_MS 10000UL
 
-struct BootCycleData {
-  uint8_t magic;
-  uint8_t count;
-};
-static Esg18::AtomicRecord<BootCycleData,0x455319BCUL> bootRecord("/esg-boot19.bin","/esg-boot19.tmp");
 
-bool forceApModeRequested = false;
-unsigned long bootMillisMark = 0;
-bool bootCycleCounterCleared = false;
 
-void checkRapidBootCycle() {
-  static_assert(BOOTCYCLE_EEPROM_ADDR + sizeof(BootCycleData) <= BOOTCYCLE_EEPROM_SIZE, "Boot counter out of range");
-  BootCycleData data;
-  const auto state=bootRecord.read(data);
-  if(state==Esg18::ReadResult::Missing)EEPROM.get(BOOTCYCLE_EEPROM_ADDR,data);
-  else if(state!=Esg18::ReadResult::Valid){bootCycleCounterCleared=true;Serial.println(F("[BOOTCYCLE] Counter inaccessible; use physical setup command"));return;}
-  if (data.magic != BOOTCYCLE_MAGIC) {
-    data.magic = BOOTCYCLE_MAGIC;
-    data.count = 0;
-  }
-  data.count++;
-  Serial.print(F("[BOOTCYCLE] Rapid-restart count: "));
-  Serial.println(data.count);
 
-  if (data.count >= BOOTCYCLE_TRIGGER_COUNT) {
-    forceApModeRequested = true;
-    data.count = 0; // consume it immediately so it can't double-trigger
-    Serial.println(F("[BOOTCYCLE] 3 rapid power-cycles detected — will force Access Point (WiFi setup) mode."));
-  }
-
-  if(!bootRecord.commit(data)){forceApModeRequested=false;bootCycleCounterCleared=true;Serial.println(F("[BOOTCYCLE] Atomic count commit failed"));return;}
-  bootMillisMark = millis();
-}
-
-void clearBootCycleCounterIfStable() {
-  if (bootCycleCounterCleared) return;
-  if (millis() - bootMillisMark < BOOTCYCLE_STABLE_MS) return;
-  BootCycleData data;
-  data.magic = BOOTCYCLE_MAGIC;
-  data.count = 0;
-  bootCycleCounterCleared=true;
-  if(!bootRecord.commit(data)){Serial.println(F("[BOOTCYCLE] Counter clear failed"));return;}
-  Serial.println(F("[BOOTCYCLE] Stable for 10s — rapid-restart counter reset to 0."));
-}
 
 // Optional locally provisioned public key. No private key belongs in firmware.
 #if __has_include("esg_ota_public_key.h")
@@ -140,7 +91,7 @@ void setup() {
   Serial.begin(SERIAL_BAUD_RATE);
   delay(200); // Give the serial monitor time to attach after upload
   if(!EsgRuntime::begin()){
-    displayAvailable=Display::begin();if(displayAvailable)Display::showMessage("PROVISION REQUIRED","Factory USB only");return;
+    Serial.println(F("[RECOVERY] Identity unavailable"));return;
   }
 
 
@@ -156,14 +107,13 @@ void setup() {
   // Storage loads FIRST now — the boot screen needs settings.deviceName/
   // deviceId to show real device identity (not just generic firmware info).
   Storage::begin();
-  settings = Storage::load();
+  Storage::loadInto(settings);
+  Serial.println(F("[BOOT] Configuration loaded in place"));
   if (Storage::needsRecovery()) {
-    displayAvailable=Display::begin();
-    if(displayAvailable) Display::showMessage("CONFIG INVALID","USB recovery needed");
+
     Serial.println(F("[RECOVERY] Sensor not protecting; backup/restore via physical USB; RECOVERY_STATUS or RECOVERY_REBOOT"));
     return;
   }
-  checkRapidBootCycle();
 
   Serial.print(F("[MAIN] Boot count: "));
   Serial.println(settings.bootCount);
@@ -204,20 +154,6 @@ void setup() {
   settings.sessionStartEpoch = 0; // Will be set once NTP syncs this session
   if (!Storage::save(settings)) Serial.println(F("[STORAGE] Boot history save failed"));
 
-  // Initialize display. If it fails, we keep running (Serial still
-  // works) — a missing display should never brick the whole system.
-  // This "degrade gracefully" pattern will repeat for every module:
-  // a failure in one module should never silently freeze the others.
-  bool displayOk = Display::begin();
-  displayAvailable = displayOk;
-  if (displayOk) {
-    Display::setSkin(settings.displaySkin); // Apply the saved reading-screen skin before anything gets drawn
-    Display::showBootScreen(settings.deviceName, settings.deviceId);
-    Serial.println(F("[OLED] Unified OLED v2 welcome"));
-  } else {
-    Serial.println(F("[MAIN] Continuing without display."));
-  }
-
   Sensor::begin();
   Alarm::begin();
   Notify::begin(&settings, &armed, &lastDistanceCm,
@@ -225,17 +161,7 @@ void setup() {
   Stats::begin();
   Serial.println(armed ? "[MAIN] System armed" : "[MAIN] System disarmed");
 
-  if (displayOk) {
-    Display::showConnectingScreen(); // Same visual style as the boot screen that follows it
-  }
-
-  if (Esg13Direct::enabled()) {
-    WiFiManager::begin(settings);
-  } else if (forceApModeRequested) {
-    WiFiManager::forceAccessPoint();
-  } else {
-    WiFiManager::begin(settings);
-  }
+  WiFiManager::begin(settings);
 
   if (!Esg13Direct::enabled()) DashboardServer::begin(&settings, &armed, &armedByNightMode, &lastDistanceCm,
                           &emergencyStopActive, &emergencyStopStartMillis, &muteStartMillis);
@@ -254,11 +180,6 @@ void setup() {
     configTime(NTP_GMT_OFFSET_SEC, 0, "pool.ntp.org", "time.nist.gov");
   }
 
-  if (displayOk) {
-    bool apMode = (WiFiManager::getMode() == WiFiManager::MODE_ACCESS_POINT);
-    Display::setPower(apMode || settings.oledOn);
-    Display::showWifiBootScreen(apMode, WiFiManager::getIPAddress());
-  }
 
   Serial.println(F("[MAIN] Commands: CALIBRATE | SETWIFI:ssid,password | ARM | DISARM | TEST | STOP | RESETLOGIN | APMODE"));
 
@@ -280,10 +201,7 @@ void setup() {
 
 // Called by Calibration::run() after each sample, so calibration itself
 // doesn't need to know anything about the OLED.
-void onCalibrationProgress(int percent) {
-  if (!displayAvailable) return;
-  Display::showMessage("Calibrating...", String(percent) + "% (keep stairs empty)");
-}
+
 
 // -------------------------------------------------------------------
 // TEMPORARY TEST TOOL (Step 5/6 only) — parses Serial commands. Both
@@ -293,134 +211,11 @@ void onCalibrationProgress(int percent) {
 // -------------------------------------------------------------------
 void checkSerialCommands() {
   if (!Serial.available()) return;
-
   String line;
   if (!Esg06::readSerialLine(line)) return;
-  if(line=="ESG_FACTORY_STATUS"){EsgRuntime::printStatus();return;}
-
-  if (line.length() == 0) {
-    return;
-  }
-
-  if ((Esg13Direct::enabled() || Esg14::active()) && line!="OTAIDENTITY" && line.startsWith("OTA")) { Serial.println(F("DIRECT_BENCH_OTA_DISABLED")); return; }
-  if (DashboardServer::maintenanceCommand(line)) return;
-
-  if (line == "APMODE") {
-    Serial.println(F("[MAIN] Manual command — switching to Access Point (WiFi setup) mode now."));
-    WiFiManager::forceAccessPoint();
-    return;
-  }
-
-  if (line == "CALIBRATE") {
-    if (armed || Alarm::deliveryPending() || Alarm::isActive()) { Serial.println(F("Disarm and stop alarm before calibration")); return; }
-    bool ok = Calibration::run(settings, onCalibrationProgress);
-    if (displayAvailable) {
-      if (ok) {
-        Display::showMessage("Calibration OK", String(settings.wallDistanceCm, 1) + " cm wall");
-      } else {
-        Display::showMessage("Calibration", "FAILED - check sensor");
-      }
-      delay(2000);
-    }
-    return;
-  }
-
-  if (line == "ARM") {
-    armed = true;
-    armedByNightMode = false; // manual action — Night Mode should never auto-disarm this
-    settings.armed = true;
-    Storage::save(settings);
-    Serial.println(F("[MAIN] System ARMED."));
-    return;
-  }
-
-  if (line == "DISARM") {
-    armed = false;
-    armedByNightMode = false;
-    entryGraceUntilMillis=0; exitGraceUntilMillis=0; exitGraceConfirmPending=false;
-    detection.reset(); Sensor::discardPartial();
-    settings.armed = false;
-    Storage::save(settings);
-    Serial.println(F("[MAIN] System DISARMED."));
-    return;
-  }
-
-  if (line == "TEST") {
-    Alarm::testBuzzer(settings);
-    return;
-  }
-
-  if (line == "STOP") {
-    Alarm::emergencyStop(settings);
-    return;
-  }
-
-  // Physical USB provisioning only. Never print the entered secret.
-  if (line.startsWith("SETLOGIN:")) {
-    String value = line.substring(9);
-    int split = value.indexOf(',');
-    String user = split > 0 ? value.substring(0, split) : String();
-    String pass = split > 0 ? value.substring(split + 1) : String();
-    if (user.length() == 0 || user.indexOf(':') >= 0 || pass.length() < 12 ||
-        user.length() >= sizeof(settings.dashboardUsername) || pass.length() >= sizeof(settings.dashboardPassword)) {
-      Serial.println(F("[AUTH] Invalid login. Use SETLOGIN:user,password (12+ password characters)")); return;
-    }
-    user.toCharArray(settings.dashboardUsername, sizeof(settings.dashboardUsername));
-    pass.toCharArray(settings.dashboardPassword, sizeof(settings.dashboardPassword));
-    Serial.println(Storage::save(settings) ? "[AUTH] Login saved" : "[AUTH] Persistence failed; review before use");
-    return;
-  }
-  if (line == "RESETLOGIN") {
-#if 1 && 1
-    strncpy(settings.dashboardUsername, "admin", sizeof(settings.dashboardUsername)-1);
-    EsgIdentity::sign("esg-admin-v1").substring(0,20).toCharArray(settings.dashboardPassword, sizeof(settings.dashboardPassword));
-    Serial.println(Storage::save(settings) ? "[AUTH] Private factory login restored" : "[AUTH] Persistence failed");
-#else
-    Serial.println(F("[AUTH] Private identity required"));
-#endif
-    return;
-  }
-
-  if (line.startsWith("SETWIFI:")) {
-    String payload = line.substring(String("SETWIFI:").length());
-    int commaIndex = payload.indexOf(',');
-    if (commaIndex < 0) {
-      Serial.println(F("[MAIN] Invalid format. Use: SETWIFI:ssid,password"));
-      return;
-    }
-
-    String ssid = payload.substring(0, commaIndex);
-    String password = payload.substring(commaIndex + 1);
-
-    if (ssid.length() == 0 || ssid.length() >= sizeof(settings.wifiSSID) ||
-        password.length() >= sizeof(settings.wifiPassword)) {
-      Serial.println(F("[MAIN] SSID/password empty or too long."));
-      return;
-    }
-
-    ssid.toCharArray(settings.wifiSSID, sizeof(settings.wifiSSID));
-    password.toCharArray(settings.wifiPassword, sizeof(settings.wifiPassword));
-    if (!Storage::save(settings)) {
-      Serial.println(F("[MAIN] WiFi persistence failed; USB retry required"));
-      return;
-    }
-
-    // Keep diagnostics accurate even for this quick restart.
-    time_t nowT = time(nullptr);
-    if (nowT > 100000 && settings.sessionStartEpoch > 0) {
-      settings.lastAliveEpoch = (uint32_t)nowT;
-      Storage::save(settings);
-    }
-
-    Serial.print(F("[MAIN] Saved new WiFi credentials for SSID: "));
-    Serial.println(ssid);
-    Serial.println(F("[MAIN] Restarting to apply..."));
-    delay(500);
-    ESP.restart();
-    return;
-  }
-
-  Serial.println(F("[MAIN] Unknown command. Use: CALIBRATE | SETWIFI:ssid,password | ARM | DISARM | TEST | STOP"));
+  if (line == "OTAIDENTITY") { DashboardServer::maintenanceCommand(line); return; }
+  if (line == "STATUS") { EsgRuntime::printStatus(); return; }
+  Serial.println(F("Diagnostic only: STATUS or OTAIDENTITY"));
 }
 
 // While the device is in Access Point (first-time setup) mode, the OLED
@@ -429,28 +224,7 @@ void checkSerialCommands() {
 // sensor dashboard summary before the device is even reachable on the
 // person's own network. Once it's in Station mode (connected to a real
 // network), it shows the normal reading screen as before.
-void updateDisplayScreen(bool armedState, bool alarmActive, float distanceCm, bool distanceValid) {
-  if (WiFiManager::getMode() == WiFiManager::MODE_ACCESS_POINT) return;
-  if (identifyUntilMillis > 0) {
-    if (static_cast<int32_t>(millis() - identifyUntilMillis) < 0) {
-      Display::setPower(true); // force the panel on even if the user had it set to off, every loop iteration is cheap/idempotent to call
-      // Blink every 300ms — alternating a bold message with a blank
-      // screen reads as an obvious "look at me" flash, not just a
-      // static screen you might mistake for normal content.
-      if ((millis() / 300) % 2 == 0) {
-        Display::showMessage("IDENTIFY", settings.deviceName);
-      } else {
-        Display::showMessage("", "");
-      }
-      return;
-    }
-    identifyUntilMillis = 0; // flash window over, resume normal display
-    Display::setPower(settings.oledOn); // restore whatever the saved on/off preference actually was
-  }
-  Display::showReadingScreen(armedState, alarmActive, distanceCm, distanceValid,
-                              WiFiManager::isConnected(), Alarm::isBuzzerReachable(),
-                              settings.deviceName, settings.triggerDistanceCm);
-}
+
 
 static void fireIntrusion(float distanceCm) {
   Alarm::trigger(settings);
@@ -481,8 +255,7 @@ void loop() {
   if (Storage::needsRecovery()) {
     String command;
     if (Esg06::readSerialLine(command)) {
-      if(command=="ESG_FACTORY_STATUS")EsgRuntime::printStatus();
-      else if(command=="RECOVERY_STATUS") Serial.println(F("CONFIG_INVALID NOT_PROTECTING NO_WRITES"));
+      if(command=="RECOVERY_STATUS") Serial.println(F("CONFIG_INVALID NOT_PROTECTING NO_WRITES"));
       else if(command=="RECOVERY_REBOOT") ESP.restart();
       else {
         uint8_t version=0; String tag;
@@ -505,27 +278,6 @@ void loop() {
     bootNoticeQueued=true;
     Notify::sendTextMessage("✅ A Sensor device is back online\n\nDashboard: https://" + WiFiManager::getIPAddress());
   }
-  clearBootCycleCounterIfStable();    // Clears the rapid-power-cycle counter once we've been up 10s
-
-  // --- OLED self-heal ---
-  // If the display failed to initialize at boot (most commonly: its
-  // power rail hadn't settled yet, or a wire was momentarily loose), keep
-  // retrying every 10s instead of requiring a full device restart to ever
-  // recover it. Cheap: Display::begin() itself is fast when it fails.
-  static unsigned long lastDisplayRetryMillis = 0;
-  if (!displayAvailable && millis() - lastDisplayRetryMillis > 10000UL) {
-    lastDisplayRetryMillis = millis();
-    if (Display::beginOnce()) {
-      displayAvailable = true;
-      Display::setPower(settings.oledOn); // Respect the saved on/off preference
-      Serial.println(F("[MAIN] Display recovered — now initialized."));
-    }
-  }
-  // Guards against a marginal I2C wire slowly corrupting the panel's
-  // internal registers (symptom: whole screen turns into a uniform glow
-  // instead of showing content) — see display.h for the full explanation.
-  Display::periodicMaintenance();
-  displayAvailable = Display::isAvailable();
 
   // Dashboard requests get top priority — processed BEFORE any periodic
   // network checks (Telegram poll, buzzer heartbeat), which can each
@@ -534,15 +286,6 @@ void loop() {
   // seconds before being handled — this is what caused the inconsistent
   // "sometimes fast, sometimes slow" button response.
   if (!Esg13Direct::enabled()) DashboardServer::handleClient();
-  // Enrollment rendering must not depend on valid ultrasonic readings.
-  static unsigned long lastSetupFrame = 0;
-  if (WiFiManager::getMode() == WiFiManager::MODE_ACCESS_POINT &&
-      millis() - lastSetupFrame >= 250UL) {
-    lastSetupFrame = millis();
-    Display::showApInstructions(String(WIFI_AP_SSID) + "-" + String(ESP.getChipId(), HEX), WiFiManager::getIPAddress());
-  }
-
-
   // --- Diagnostics: mark this session's start once NTP time is known,
   // and periodically save "last alive" so next boot can show an
   // approximate shutdown time + on/off history. ---
@@ -691,7 +434,6 @@ void loop() {
 
     Stats::recordSensorReading(distanceCm, true);
 
-    updateDisplayScreen(armed, Alarm::isActive(), distanceCm, true);
 
   } else {
     if (lastReadingState != -1 || millis() - lastReadingLog >= 2000UL) {
@@ -702,7 +444,7 @@ void loop() {
     detection.sample(enabled,false,false,1);
     consecutiveInZone=detection.count;
     Stats::recordSensorReading(0, false);
-    updateDisplayScreen(armed, Alarm::isActive(), 0, false);
+
   }
 
   // Do not infer a physical cover from a timeout, or trust <20cm as distance.

@@ -4,7 +4,7 @@
 #include <memory>
 #include <new>
 #include <cstring>
-#include "esg_part06_crc.h"
+#include "esg_storage_policy.h"
 namespace Esg18 {
 enum class ReadResult { Valid, Missing, Unavailable, Corrupt };
 // One authoritative record; staging is never considered committed.

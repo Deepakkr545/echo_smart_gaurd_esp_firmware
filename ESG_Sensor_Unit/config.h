@@ -22,7 +22,7 @@
 // FIRMWARE IDENTITY
 // ---------------------------------------------------------------------
 #define FIRMWARE_NAME     "Echo Smart Gaurd"
-#define FIRMWARE_VERSION  "1.2.0"
+#define FIRMWARE_VERSION  "1.3.0"
 #define ESG_BUILD_ID "ESG-RUNTIME-SENSOR"
 
 #define NTP_GMT_OFFSET_SEC 19800   // IST (+5:30)
@@ -54,8 +54,6 @@
 
 // OLED (I2C) — uses hardware I2C, so these are informational; the
 // Wire library uses D1/D2 as SCL/SDA by default on NodeMCU already.
-#define PIN_OLED_SDA   D2   // GPIO4
-#define PIN_OLED_SCL   D1   // GPIO5
 
 // Ultrasonic sensor (JSN-SR04T)
 #define PIN_SENSOR_TRIG D5  // GPIO14

@@ -2,7 +2,7 @@
 #include <Arduino.h>
 #include <ESP8266WiFi.h>
 #include <string.h>
-#include "esg_part07_policy.h"
+#include "esg_network_policy.h"
 
 // Diagnostic state only: no credential persistence, no fixed addresses,
 // no new network endpoints, no changes to existing secure pairing.

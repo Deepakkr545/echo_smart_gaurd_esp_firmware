@@ -4,9 +4,9 @@
 #include <bearssl/bearssl.h>
 #include "esg_part09_image_binding.h"
 
-// Compiled only in TLS + signed-updater builds. One USB-authorized image.
+// TLS authenticated, signed updater. One owner-authorized image.
 namespace EsgMaintenance {
-static const char imageIdentity[] PROGMEM = "[ESG15_TRIAL_IMAGE:" ESG_MAINTENANCE_ROLE ":" FIRMWARE_VERSION ":END]";
+static const char imageIdentity[] PROGMEM = "[ESG09_IMAGE:" ESG_MAINTENANCE_ROLE ":" FIRMWARE_VERSION ":END]";
 static Esg09::MarkerScan markerScan;
 static String expectedHash, expectedVersion;
 static size_t expectedSize = 0, written = 0;
@@ -50,10 +50,20 @@ static String hashHex() {
 }
 template<class Server, class Safe, class Auth>
 static void registerRoute(Server &server, Safe safe, Auth auth) {
+  server.on("/esg/maintenance/approval", HTTP_POST, [&server,safe,auth]() {
+    if(!auth() || !safe() || server.args()!=3 || !server.hasArg("sha256") || !server.hasArg("size") || !server.hasArg("version")) {server.send(403,"text/plain","Maintenance unavailable");return;}
+    const String command=String("OTAARM:")+server.arg("sha256")+":"+server.arg("size")+":"+server.arg("version");
+    if(!authorize(command,FIRMWARE_VERSION,true)){server.send(400,"text/plain","Image approval rejected");return;}
+    server.send(200,"text/plain","OTA_ARMED");
+  });
+  server.on("/esg/maintenance/reboot", HTTP_POST, [&server,safe,auth]() {
+    if(!auth()||!safe()||!staged){server.send(403,"text/plain","Reboot unavailable");return;}
+    server.send(200,"text/plain","SIGNED_IMAGE_REBOOTING");delay(150);ESP.restart();
+  });
   server.on("/esg/maintenance/approval", HTTP_GET, [&server,safe,auth]() {
     if (!auth() || !safe() || !armed || active || staged || millis()-opened>120000UL ||
         server.arg("sha256")!=expectedHash || server.arg("size")!=String(expectedSize)) {
-      server.send(403,"text/plain","USB approval required"); return;
+      server.send(403,"text/plain","Wireless approval required"); return;
     }
     server.send(200,"text/plain","OTA_ARMED");
   });
@@ -69,7 +79,7 @@ static void registerRoute(Server &server, Safe safe, Auth auth) {
     }
     active=false; complete=false;
     if (!Update.end(false)) { failed=true; server.send(422,"text/plain","Signed image verification failed"); return; }
-    staged=true; server.send(200,"text/plain","SIGNED_IMAGE_STAGED_USB_REBOOT_REQUIRED");
+    staged=true; server.send(200,"text/plain","SIGNED_IMAGE_STAGED_REBOOT_REQUIRED");
   }, [&server,safe,auth]() {
     auto &upload=server.upload();
     if (upload.status==UPLOAD_FILE_START) {

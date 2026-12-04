@@ -3,7 +3,7 @@
 #include <LittleFS.h>
 #include <memory>
 #include <new>
-#include "esg_part06_crc.h"
+#include "esg_storage_policy.h"
 namespace Esg06 {
 // Backup in an EXISTING LittleFS partition only. Never format or choose raw
 // sectors. EEPROM remains the compatibility copy; CRC protects backup payload.

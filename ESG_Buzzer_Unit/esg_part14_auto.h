@@ -1,6 +1,6 @@
 #pragma once
 #include "esg_part13_direct.h"
-#include "esg_part14_policy.h"
+#include "esg_network_policy.h"
 namespace Esg14 {
 // This candidate is a single-pair engineering trial, not a certified production mode.
 inline bool &active(){static bool value=false;return value;}
