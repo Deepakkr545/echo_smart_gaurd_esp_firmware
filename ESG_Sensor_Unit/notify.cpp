@@ -196,15 +196,11 @@ static void sendFullStatusReport() {
   r += "🔕 Total Pause Time: " + fmtDur(Stats::getPauseTimeMs()) + "\n";
   r += "⛔ Total Emergency Stop Time: " + fmtDur(Stats::getEstopTimeMs()) + "\n\n";
 
-  r += "— Device —\n";
-  r += "💡 OLED: " + String(gSettings->oledOn ? "ON" : "OFF") + "\n";
-  r += "🔊 Peer relay acknowledgement is not proof of audible output\n\n";
-
-  r += "— Buzzer Timing —\n";
+  r += "— Device & Timing —\n";
   r += "🔊 Buzzer Hardware: " + String(gSettings->buzzerMasterEnabled ? "ON" : "OFF") + "\n";
-  r += "⏱️ Short-term Duration: " + String(gSettings->alarmDurationSec) + "s\n";
-  r += "⏱️ Long-term (Sustained) Duration: " + String(gSettings->longTermBuzzerDurationSec) + "s\n";
-  r += "⏳ Sustained Activity Threshold: " + String(gSettings->sustainedThresholdSec) + "s";
+  r += "⏱️ Short/Long/Threshold: " + String(gSettings->alarmDurationSec) + "s / " +
+       String(gSettings->longTermBuzzerDurationSec) + "s / " +
+       String(gSettings->sustainedThresholdSec) + "s";
 
   sendTextMessage(r);
 }
@@ -228,6 +224,7 @@ void checkIncomingCommands() {
   client.print(String("GET ") + url + " HTTP/1.0\r\nHost: api.telegram.org\r\nConnection: close\r\n\r\n");
 
   String response;
+  response.reserve(2048);
   unsigned long t0 = millis();
   while ((client.connected() || client.available()) && millis() - t0 < TELEGRAM_POLL_MAX_WAIT_MS) {
     while (client.available() && millis()-t0<TELEGRAM_POLL_MAX_WAIT_MS) {

@@ -37,8 +37,8 @@ inline EsgDelivery::Outcome sendOne(const String &token,const String &chat,const
   std::unique_ptr<EsgDelivery::Response> response(buffer ? new(std::nothrow) EsgDelivery::Response(buffer.get(),cap) : nullptr);
   if(!response || !path.length()) { client.stop(); return Outcome::NotSent; }
   String request;
-  if(!request.reserve(path.length()+96) || !request.concat("GET ") || !request.concat(path) ||
-     !request.concat(" HTTP/1.0\r\nHost: api.telegram.org\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n")) {
+  if(!request.reserve(path.length()+112) || !request.concat("GET ") || !request.concat(path) ||
+     !request.concat(" HTTP/1.1\r\nHost: api.telegram.org\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n")) {
     client.stop(); return Outcome::NotSent;
   }
   const unsigned long start=millis();
@@ -65,7 +65,7 @@ public:
   }
   bool push(const String &text,bool priority,const char*t,const char*a,const char*b,const char*c) {
     sync(t,a,b,c);
-    if(text.length()>1024 || ESP.getFreeHeap()<10000)return false;
+    if(text.length()>1536 || ESP.getFreeHeap()<10000)return false;
     if(used==3) {
       if(!priority)return false;
       int victim=-1; for(uint8_t i=0;i<used;++i)if(!jobs[i].priority){victim=i;break;}

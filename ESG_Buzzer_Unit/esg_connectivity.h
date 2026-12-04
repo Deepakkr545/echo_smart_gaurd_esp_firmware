@@ -111,31 +111,11 @@ inline void poll(bool apMode) {
 // Recovery is only for a boot which has NEVER acquired a lease. Do not
 // reopen enrollment automatically after a working device loses its router.
 struct RecoveryState {
-  bool observed = false, everLease = false, attempted = false;
-  unsigned long first = 0;
   bool requested = false, running = false, ready = false;
   unsigned long scanAt = 0, finishedAt = 0;
   String result;
 };
 inline RecoveryState &recovery() { static RecoveryState r; return r; }
-inline bool shouldRecover(bool ap) {
-  RecoveryState &r = recovery();
-  if (ap) return false;
-  if (hasLease()) { r.everLease = true; return false; }
-  if (!state().installed || !state().target[0] || r.everLease || r.attempted) return false;
-  if (!r.observed) { r.observed = true; r.first = millis(); return false; }
-  if (millis() - r.first < 90000UL || state().scanning) return false;
-  r.attempted = true;
-  // Stop SDK station retries before using the existing AP setup routine.
-  WiFi.setAutoReconnect(false);
-  WiFi.disconnect(false);
-  return true;
-}
-inline void enteredSetup() {
-  RecoveryState &r = recovery();
-  r.requested = r.running = r.ready = false;
-  r.result = "";
-}
 inline bool requestSetupScan() {
   RecoveryState &r = recovery();
   if (r.ready && millis() - r.finishedAt < 45000UL) return true;

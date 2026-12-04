@@ -208,7 +208,9 @@ static bool sendAuthenticated(const String &ip, const String &path, unsigned lon
   credentialLabel=peerLabelForAddress(ip);
   if(!credentialLabel.length())return false;
   for (size_t i=0;i<esgPeerCount();++i) {
-    if (credentialLabel==EsgRuntime::peer(i)->label && Esg07::cacheFresh(peerHints[i].valid,millis(),peerHints[i].learned)) {
+    if (credentialLabel==EsgRuntime::peer(i)->label &&
+        (Esg07::cacheFresh(peerHints[i].valid,millis(),peerHints[i].learned) ||
+         (peerHints[i].valid && Esg07::elapsed(millis(),peerHints[i].learned)<300000UL))) {
       destination=peerHints[i].address.toString(); break;
     }
   }
@@ -252,8 +254,8 @@ static bool sendAuthenticated(const String &ip, const String &path, unsigned lon
   static BearSSL::Session peerSessions[MAX_BUZZER_UNITS];
   BearSSL::WiFiClientSecure challengeClient;
   challengeClient.setSession(&peerSessions[peerIndex]);
-  // Match the already compiled peer server profile. Hardware TLS compatibility must be measured.
-  challengeClient.setBufferSizes(4421, 1109);
+  // WiFiClientSecure::setBufferSizes adds 325/85 internally for TLS record framing.
+  challengeClient.setBufferSizes(4096, 1024);
   if (!challengeClient.setSSLVersion(BR_TLS12,BR_TLS12)) return false;
   challengeClient.setKnownKey(provisioned->tlsKey);
   challengeClient.setTimeout(timeoutMs);
@@ -267,36 +269,37 @@ static bool sendAuthenticated(const String &ip, const String &path, unsigned lon
   String root = "http://" + destination;
   WiFiClient challengeClient;
 #endif
-  HTTPClient challenge;
-  challenge.setTimeout(timeoutMs);
-  if (!challenge.begin(challengeClient, root + "/peer/challenge?client=" + clientNonce + "&proof=" + proof)) return false;
-  int status = challenge.GET();
+  HTTPClient http;
+  http.setReuse(true);
+  http.setTimeout(timeoutMs);
+  if (!http.begin(challengeClient, root + "/peer/challenge?client=" + clientNonce + "&proof=" + proof)) return false;
+  int status = http.GET();
   String response;
-  if (status == 200 && challenge.getSize() == 97) response = challenge.getString();
-  challenge.end();
-  challengeClient.stop();
-  if (status <= 0) { peerCooldownUntil[peerIndex] = millis() + 8000UL; }
-  if (response.length() != 97 || response[32] != '|') return false;
+  if (status == 200 && http.getSize() == 97) response = http.getString();
+  http.end();
+  if (status <= 0) { challengeClient.stop(); peerCooldownUntil[peerIndex] = millis() + 8000UL; }
+  if (response.length() != 97 || response[32] != '|') { challengeClient.stop(); return false; }
   String serverNonce = response.substring(0, 32);
-  if (!isHex(serverNonce, 32) || !equal(response.substring(33), mac(secret, "server:" + clientNonce + ":" + serverNonce), 64)) return false;
-  if(budget && !Esg13::remaining(millis(),started,budget))return false;
+  if (!isHex(serverNonce, 32) || !equal(response.substring(33), mac(secret, "server:" + clientNonce + ":" + serverNonce), 64)) {
+    challengeClient.stop();
+    return false;
+  }
+  if(budget && !Esg13::remaining(millis(),started,budget)) { challengeClient.stop(); return false; }
   String commandMac = mac(secret, "request:" + serverNonce + ":" + request);
-  if (!isHex(commandMac, 64)) return false;
-  challengeClient.setTimeout(timeoutMs); // stop() resets BearSSL timeout
-  HTTPClient command;
-  command.setTimeout(timeoutMs);
-  if (!command.begin(challengeClient, root + path)) return false;
-  if(budget && !Esg13::remaining(millis(),started,budget)){command.end();return false;}
+  if (!isHex(commandMac, 64)) { challengeClient.stop(); return false; }
+  if (!http.begin(challengeClient, root + path)) { challengeClient.stop(); return false; }
+  if(budget && !Esg13::remaining(millis(),started,budget)){http.end();challengeClient.stop();return false;}
   const char *headers[] = {"X-ESG-Ack"};
-  command.collectHeaders(headers, 1);
-  command.addHeader("X-ESG-Nonce", serverNonce);
-  command.addHeader("X-ESG-Mac", commandMac);
+  http.collectHeaders(headers, 1);
+  http.addHeader("X-ESG-Nonce", serverNonce);
+  http.addHeader("X-ESG-Mac", commandMac);
   if(commandAttempted) *commandAttempted=true;
-  int code = command.GET();
-  bool ok = code == 200 && equal(command.header("X-ESG-Ack"), mac(secret, "ack:" + serverNonce + ":" + request + ":200"), 64);
+  int code = http.GET();
+  bool ok = code == 200 && equal(http.header("X-ESG-Ack"), mac(secret, "ack:" + serverNonce + ":" + request + ":200"), 64);
   if (ok) { peerCooldownUntil[peerIndex] = 0; }
   else if (code <= 0) { peerCooldownUntil[peerIndex] = millis() + 8000UL; }
-  command.end();
+  http.end();
+  challengeClient.stop();
 #if 1 && 1 && 1
 #endif
   return ok;

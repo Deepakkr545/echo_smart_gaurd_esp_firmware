@@ -1,4 +1,4 @@
-#define ESG12_BENCH_ACTIVE_TELEGRAM 1
+#define ESG12_BENCH_ACTIVE_TELEGRAM 0
 #pragma once
 #include <Arduino.h>
 #include <esp8266_peri.h>

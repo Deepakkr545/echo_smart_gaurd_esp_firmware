@@ -137,7 +137,7 @@ void retry(const Settings &settings, bool safeRouterProbe, bool deliveryPending)
     const uint8_t *first=firstConfiguredKey(settings);
     if(!Esg14::active())selectedDirectKey=first;
     const uint32_t now=millis();
-    if(first && Esg14::eligible(directKey())) {
+    if(first && Esg14::eligible(directKey()) && EsgRuntime::peerCount()==1) {
       if(Esg14::active()) {
         if(Esg14::probing()) {
           if(EsgConnectivity::hasLease() && WiFi.SSID()==settings.wifiSSID) {

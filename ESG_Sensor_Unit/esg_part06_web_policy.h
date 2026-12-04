@@ -49,4 +49,31 @@ template<class Server> bool browserRequestAllowed(Server &s, const String &local
 template<class Server> bool mutationAllowed(Server &s,const String &localIp) {
   return s.header("X-ESG-Intent")=="1" && browserRequestAllowed(s,localIp);
 }
+// Stream PROGMEM gzip payload in 1 KB records matching BearSSL's TX buffer so
+// large dashboards complete in ~22 TLS records instead of hundreds of 64-byte stalls.
+template<class Server> bool streamGzipHtml(Server &s, const uint8_t *gz, size_t total) {
+  s.setContentLength(total);
+  s.sendHeader(F("Cache-Control"), F("no-store"));
+  s.sendHeader(F("Content-Encoding"), F("gzip"));
+  s.send(200, F("text/html; charset=utf-8"), F(""));
+  auto client = s.client();
+  client.setNoDelay(true);
+  uint8_t buf[1024];
+  size_t offset = 0;
+  const uint32_t started = millis();
+  while (offset < total) {
+    if (!client.connected() || uint32_t(millis() - started) > 12000UL) return false;
+    size_t n = total - offset;
+    if (n > sizeof(buf)) n = sizeof(buf);
+    memcpy_P(buf, gz + offset, n);
+    size_t written = client.write(buf, n);
+    if (written == 0) {
+      delay(1);
+    } else {
+      offset += written;
+    }
+    yield();
+  }
+  return true;
+}
 }

@@ -267,7 +267,8 @@ void loop() {
     delay(10); return;
   }
   serviceGrace();
-  WiFiManager::retry(settings,!armed && !Alarm::isActive() && !Alarm::deliveryPending(),Alarm::deliveryPending());
+  Calibration::tick();
+  WiFiManager::retry(settings,!Alarm::isActive() && !Alarm::deliveryPending(),Alarm::deliveryPending());
   static bool wasPeerConnected=false, bootNoticeQueued=false;
   const bool peerConnected=WiFiManager::isConnected();
   if(peerConnected && !wasPeerConnected) { Stats::recordWifiConnected(); Alarm::announceNow(settings); }
