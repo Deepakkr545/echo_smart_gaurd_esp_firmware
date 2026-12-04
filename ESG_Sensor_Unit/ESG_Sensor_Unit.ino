@@ -23,7 +23,6 @@
 #include "esg_part13_direct.h"
 #include "esg_part14_auto.h"
 #include "stats.h"
-#include "esg_alarm_policy.h"
 #include "esg_part06_serial.h"
 #include <time.h>
 #include <EEPROM.h>

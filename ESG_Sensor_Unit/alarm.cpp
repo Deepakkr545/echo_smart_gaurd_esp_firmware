@@ -295,7 +295,8 @@ static bool sendAuthenticated(const String &ip, const String &path, unsigned lon
 }
 #endif
 
-static bool sendRemote(const String &ip, const String &path, unsigned long timeoutMs = 1500, uint32_t started=0,uint32_t budget=0,bool *commandAttempted=nullptr) {
+static bool sendRemote(const String &ip, const String &path, unsigned long timeoutMs = 1000, uint32_t started=0,uint32_t budget=0,bool *commandAttempted=nullptr) {
+  yield();
   if(commandAttempted) *commandAttempted=false;
 #if 1 || 0
   return sendAuthenticated(ip, path, timeoutMs,started,budget,commandAttempted);

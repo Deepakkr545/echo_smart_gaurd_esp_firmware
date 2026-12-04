@@ -42,7 +42,7 @@ inline void prepare(const char *ssid) {
     });
     s.dhcpTimeout = WiFi.onStationModeDHCPTimeout([]() {
       state().dhcpFailed = true;
-      Serial.println("[ESG-CONNECT] DHCP timed out; existing station retry will recover. No static fallback.");
+      Serial.println(F("[ESG-CONNECT] DHCP timed out; existing station retry will recover. No static fallback."));
     });
     s.installed = true;
   }
@@ -89,7 +89,7 @@ inline void poll(bool apMode) {
       }
       Serial.printf("[ESG-CONNECT] 2.4GHz scan count=%d targetSeen=%s bestRSSI=%d channel=%d\n", n, s.ssidSeen ? "YES" : "NO", best, channel);
     } else {
-      Serial.println("[ESG-CONNECT] Scan unavailable; existing retry continues.");
+      Serial.println(F("[ESG-CONNECT] Scan unavailable; existing retry continues."));
     }
     WiFi.scanDelete();
     return;
@@ -106,7 +106,7 @@ inline void poll(bool apMode) {
   s.lastScan = now ? now : 1;
   const int result = WiFi.scanNetworks(true, true);
   s.scanning = result == WIFI_SCAN_RUNNING || result >= 0;
-  if (!s.scanning) Serial.println("[ESG-CONNECT] Scan start failed; existing retry continues.");
+  if (!s.scanning) Serial.println(F("[ESG-CONNECT] Scan start failed; existing retry continues."));
 }
 // Recovery is only for a boot which has NEVER acquired a lease. Do not
 // reopen enrollment automatically after a working device loses its router.

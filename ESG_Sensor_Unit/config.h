@@ -1,6 +1,6 @@
 /*
   =====================================================================
-  config.h — WiFi Echo Smart Gaurd
+  config.h — WiFi Echo Smart Guard
   =====================================================================
   Central place for:
     - Firmware identity (name/version) — shown on OLED boot screen
@@ -21,7 +21,7 @@
 // ---------------------------------------------------------------------
 // FIRMWARE IDENTITY
 // ---------------------------------------------------------------------
-#define FIRMWARE_NAME     "Echo Smart Gaurd"
+#define FIRMWARE_NAME     "Echo Smart Guard"
 #define FIRMWARE_VERSION  "1.3.0"
 #define ESG_BUILD_ID "ESG-RUNTIME-SENSOR"
 

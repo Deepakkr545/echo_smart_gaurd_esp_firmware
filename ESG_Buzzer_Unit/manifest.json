@@ -7,5 +7,5 @@
   "file_size_bytes": 0,
   "sha256": "",
   "mandatory": false,
-  "note": "Declutter source update only; not a signed release manifest. Wireless integration and final build pending."
+  "note": "No OTA binary published yet. Populate download_url, file_size_bytes, sha256, and set release_available=true when publishing a signed release."
 }
