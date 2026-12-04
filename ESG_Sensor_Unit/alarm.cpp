@@ -240,6 +240,11 @@ static bool sendAuthenticated(const String &ip, const String &path, unsigned lon
   size_t peerIndex=0;
   for(;peerIndex<EsgRuntime::peerCount();++peerIndex)if(EsgRuntime::peer(peerIndex)==provisioned)break;
   if(peerIndex>=MAX_BUZZER_UNITS)return false;
+  static uint32_t peerCooldownUntil[MAX_BUZZER_UNITS] = {};
+  if (request.startsWith("/announce") && peerCooldownUntil[peerIndex] &&
+      static_cast<int32_t>(millis() - peerCooldownUntil[peerIndex]) < 0) {
+    return false;
+  }
   if (ESP.getFreeHeap() < 9000 || ESP.getMaxFreeBlockSize() < 5000) {
     Serial.println(F("[ALARM] Peer TLS deferred: insufficient heap; no acknowledgement")); return false;
   }
@@ -270,6 +275,7 @@ static bool sendAuthenticated(const String &ip, const String &path, unsigned lon
   if (status == 200 && challenge.getSize() == 97) response = challenge.getString();
   challenge.end();
   challengeClient.stop();
+  if (status <= 0) { peerCooldownUntil[peerIndex] = millis() + 8000UL; }
   if (response.length() != 97 || response[32] != '|') return false;
   String serverNonce = response.substring(0, 32);
   if (!isHex(serverNonce, 32) || !equal(response.substring(33), mac(secret, "server:" + clientNonce + ":" + serverNonce), 64)) return false;
@@ -288,6 +294,8 @@ static bool sendAuthenticated(const String &ip, const String &path, unsigned lon
   if(commandAttempted) *commandAttempted=true;
   int code = command.GET();
   bool ok = code == 200 && equal(command.header("X-ESG-Ack"), mac(secret, "ack:" + serverNonce + ":" + request + ":200"), 64);
+  if (ok) { peerCooldownUntil[peerIndex] = 0; }
+  else if (code <= 0) { peerCooldownUntil[peerIndex] = millis() + 8000UL; }
   command.end();
 #if 1 && 1 && 1
 #endif
