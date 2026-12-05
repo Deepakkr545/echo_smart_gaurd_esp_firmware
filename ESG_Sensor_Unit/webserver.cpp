@@ -1569,6 +1569,10 @@ static String esgJsonEscape(const String &value) {
 static void handleStatus() {
 
   if (!checkAuth()) return;
+  const bool familyViewer = !(WiFiManager::getMode() == WiFiManager::MODE_ACCESS_POINT) &&
+      !Esg13Direct::enabled() && !Esg14::active() && EsgFamily::homeLan(httpServer) &&
+      httpServer.authenticate("esg-family", EsgFamily::token()) &&
+      !httpServer.authenticate(gSettings->dashboardUsername, gSettings->dashboardPassword);
   float distanceCm = (gLastDistanceCm != nullptr) ? *gLastDistanceCm : -1.0f;
   bool distanceValid = (distanceCm > 0);
   bool calibrated = Esg15::usableTrigger(gSettings->triggerDistanceCm);
@@ -1627,6 +1631,7 @@ static void handleStatus() {
   json += "\"ipAddress\":\"" + WiFiManager::getIPAddress() + "\",";
   json += "\"ssid\":\"" + esgJsonEscape(String(gSettings->wifiSSID)) + "\",";
   json += "\"rssi\":" + String(WiFiManager::getRSSI()) + ",";
+  json += "\"resetReason\":\"" + esgJsonEscape(ESP.getResetReason()) + "\",";
   json += "\"uptimeSec\":" + String(millis()/1000) + ",";
   json += "\"nightMode\":" + String(gSettings->nightMode ? "true":"false") + ",";
   json += "\"muted\":" + String(!gSettings->alarmEnabled ? "true":"false") + ",";
@@ -1665,8 +1670,8 @@ static void handleStatus() {
   json += "\"notifyOtherEnabled\":" + String(gSettings->notifyOtherEnabled ? "true" : "false") + ",";
   json += "\"nightStartHour\":" + String(gSettings->nightStartHour) + ",";
   json += "\"nightEndHour\":" + String(gSettings->nightEndHour) + ",";
-  json += "\"telegramChatId2\":\"" + esgJsonEscape(String(gSettings->telegramChatId2)) + "\",";
-  json += "\"telegramChatId3\":\"" + esgJsonEscape(String(gSettings->telegramChatId3)) + "\",";
+  json += "\"telegramChatId2\":\"" + (familyViewer ? String("") : esgJsonEscape(String(gSettings->telegramChatId2))) + "\",";
+  json += "\"telegramChatId3\":\"" + (familyViewer ? String("") : esgJsonEscape(String(gSettings->telegramChatId3))) + "\",";
   json += "\"exitDelaySec\":" + String(gSettings->exitDelaySec) + ",";
   json += "\"entryDelaySec\":" + String(gSettings->entryDelaySec) + ",";
   json += "\"sensitivityProfile\":" + String(gSettings->sensitivityProfile) + ",";
@@ -1697,7 +1702,7 @@ static void handleStatus() {
     json += "\"buzzerHistory2\":" + hist2Arr + ",";
   }
 
-  json += "\"siblingDevices\":\"" + esgJsonEscape(String(gSettings->siblingDevices)) + "\",";
+  json += "\"siblingDevices\":\"" + (familyViewer ? String("") : esgJsonEscape(String(gSettings->siblingDevices))) + "\",";
   json += "\"buzzerReachable\":" + String(Alarm::isBuzzerReachable() ? "true":"false") + ",";
 
   // --- Diagnostics ---
@@ -1726,6 +1731,7 @@ static void handleStatus() {
 extern unsigned long entryGraceUntilMillis;
 extern unsigned long exitGraceUntilMillis;
 extern bool exitGraceConfirmPending;
+extern bool nightDisarmSuppressed;
 #if 1
 static String esgControlNonce;
 static unsigned long esgControlAt = 0;
@@ -1763,8 +1769,9 @@ static void handleArm() { if (!esgControlAuth()) return;
   const bool priorSavedArmed=gSettings->armed;
   gSettings->armed=true;
   if (!Storage::save(*gSettings)) { gSettings->armed=priorSavedArmed; esgControlReply(503, "Persistence failed; live arm state unchanged; recovery required"); return; }
-  *gArmed=true; *gArmedByNightMode=false;
+  *gArmed=true; *gArmedByNightMode=false; nightDisarmSuppressed=false;
   esgControlReply(200, "OK");
+  Esg06::broadcastStateHint(WiFiManager::getMode() == WiFiManager::MODE_ACCESS_POINT);
   bool silent = esgSilentControl(); // set by the app during a mode-change, which sends its own single consolidated message instead
   if (!wasArmed) {
     if (gSettings->exitDelaySec > 0) {
@@ -1784,8 +1791,9 @@ static void handleDisarm() { if (!esgControlAuth()) return;
   const bool priorSavedArmed=gSettings->armed;
   gSettings->armed=false;
   if (!Storage::save(*gSettings)) { gSettings->armed=priorSavedArmed; esgControlReply(503, "Persistence failed; live arm state unchanged; recovery required"); return; }
-  *gArmed=false; *gArmedByNightMode=false;
+  *gArmed=false; *gArmedByNightMode=false; nightDisarmSuppressed=true;
   esgControlReply(200, "OK");
+  Esg06::broadcastStateHint(WiFiManager::getMode() == WiFiManager::MODE_ACCESS_POINT);
   bool silent = esgSilentControl();
   // Cancel any pending exit-delay window or entry-delay grace period —
   // disarming should always immediately stand everything down, not
@@ -1850,7 +1858,7 @@ static void handleApplyMode() { if (!checkAuth()) return;
     memcpy(gSettings->currentMode,priorMode,sizeof(priorMode));
     httpServer.send(503,"text/plain","Persistence failed; live mode unchanged; recovery required"); return;
   }
-  *gArmed=targetArmed; *gArmedByNightMode=false;
+  *gArmed=targetArmed; *gArmedByNightMode=false; nightDisarmSuppressed=false;
   Notify::setTestMode(value == "test");
   if (!targetArmed) { exitGraceUntilMillis = 0; exitGraceConfirmPending = false; entryGraceUntilMillis = 0; }
   else if (!wasArmed && gSettings->exitDelaySec > 0) {
@@ -1859,6 +1867,7 @@ static void handleApplyMode() { if (!checkAuth()) return;
     exitGraceConfirmPending = false;
   }
   httpServer.send(200,"text/plain","OK");
+  Esg06::broadcastStateHint(WiFiManager::getMode() == WiFiManager::MODE_ACCESS_POINT);
   if (changed) Notify::sendTextMessage("Mode Activated: " + value);
 }
 static void handleSetMode() { if (!checkAuth()) return;
@@ -1879,6 +1888,7 @@ static void handleSetMode() { if (!checkAuth()) return;
   if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; live configuration restored; recovery required"); return; }
   configGuard.commit();
   httpServer.send(200,"text/plain","OK");
+  Esg06::broadcastStateHint(WiFiManager::getMode() == WiFiManager::MODE_ACCESS_POINT);
   if (!changed) return; // re-applying the same mode you're already in, nothing new to report
   String label = value == "off" ? "Off" : value == "home" ? "Home" :
                  value == "red_alert" ? "Red Alert" : value == "test" ? "Test" : value;
@@ -1891,6 +1901,7 @@ static void sendAlarmDeliveryResult() {
       : (Alarm::deliveryPending() ? 202 : 503);
   httpServer.send(code, "text/plain",
     String(Alarm::deliveryPending() ? "Delivery queued; check status; " : "") + "Peer acknowledgements: " + String(Alarm::deliveryAcknowledged()) + "/" + String(Alarm::deliveryTargets()) + "; physical output not verified");
+  Esg06::broadcastStateHint(WiFiManager::getMode() == WiFiManager::MODE_ACCESS_POINT);
 }
 static void handleTest() { if (!checkAuth()) return;
   if (Alarm::deliveryPending() || Alarm::isActive()) { httpServer.send_P(409, PSTR("text/plain"), PSTR("Alarm delivery in progress")); return; }
@@ -1902,8 +1913,8 @@ static void handlePanic() { if (!checkAuth()) return;
   Notify::sendTextMessage("🆘 PANIC BUTTON PRESSED\n\nManually triggered from the app. Check peer delivery and physical buzzer output.\n\nTime: " + Notify::currentTimeString(), true, true);
 }
 static void handleStop() { if (!checkAuth()) return; Alarm::emergencyStop(*gSettings); sendAlarmDeliveryResult(); }
-static void handleBuzzerOn() { if (!checkAuth()) return; const bool prior=gSettings->buzzerMasterEnabled; gSettings->buzzerMasterEnabled = true; if (!Storage::save(*gSettings)) { gSettings->buzzerMasterEnabled=prior; httpServer.send(503,"text/plain","Persistence failed; recovery required"); return; } httpServer.send(200,"text/plain","OK"); }
-static void handleBuzzerOff() { if (!checkAuth()) return; const bool prior=gSettings->buzzerMasterEnabled; gSettings->buzzerMasterEnabled = false; if (!Storage::save(*gSettings)) { gSettings->buzzerMasterEnabled=prior; httpServer.send(503,"text/plain","Persistence failed; recovery required"); return; } httpServer.send(200,"text/plain","OK"); }
+static void handleBuzzerOn() { if (!checkAuth()) return; const bool prior=gSettings->buzzerMasterEnabled; gSettings->buzzerMasterEnabled = true; if (!Storage::save(*gSettings)) { gSettings->buzzerMasterEnabled=prior; httpServer.send(503,"text/plain","Persistence failed; recovery required"); return; } httpServer.send(200,"text/plain","OK"); Esg06::broadcastStateHint(WiFiManager::getMode() == WiFiManager::MODE_ACCESS_POINT); }
+static void handleBuzzerOff() { if (!checkAuth()) return; const bool prior=gSettings->buzzerMasterEnabled; gSettings->buzzerMasterEnabled = false; if (!Storage::save(*gSettings)) { gSettings->buzzerMasterEnabled=prior; httpServer.send(503,"text/plain","Persistence failed; recovery required"); return; } httpServer.send(200,"text/plain","OK"); Esg06::broadcastStateHint(WiFiManager::getMode() == WiFiManager::MODE_ACCESS_POINT); }
 static void handleOledOn() { if (!checkAuth()) return; httpServer.send(410,"text/plain","Display hardware removed"); }
 static void handleOledOff() { if (!checkAuth()) return; httpServer.send(410,"text/plain","Display hardware removed"); }
 static void handleRestart() { if (!checkAuth()) return;
@@ -1914,6 +1925,7 @@ static void handleRestart() { if (!checkAuth()) return;
 
 static void webCalibrationProgress(int percent) { Serial.printf("[CALIBRATION] %d%%\n",percent); }
 static void webCalibrationFinished(bool ok) {
+  Esg06::broadcastStateHint(WiFiManager::getMode() == WiFiManager::MODE_ACCESS_POINT);
   if (ok) {
     Notify::sendTextMessage("📐 Calibration Complete\n\nBaseline Distance: " + String(gSettings->wallDistanceCm,1) +
                              " cm\nTrigger Distance: " + String(gSettings->triggerDistanceCm,1) + " cm");
@@ -1932,6 +1944,7 @@ static void handleCalibrate() { if (!checkAuth()) return;
     httpServer.send(503, "text/plain", "Unable to start calibration"); return;
   }
   httpServer.send(202, "text/plain", "Calibration started");
+  Esg06::broadcastStateHint(WiFiManager::getMode() == WiFiManager::MODE_ACCESS_POINT);
 }
 
 static bool esg15UniqueArg(const char *name) {
@@ -1952,6 +1965,7 @@ static void handleSetTrigger() { if (!checkAuth()) return;
   gSettings->triggerDistanceCm = val;
   if (!Storage::save(*gSettings)) { gSettings->triggerDistanceCm=prior; httpServer.send(503,"text/plain","Persistence failed; refresh and check recovery"); return; }
   httpServer.send(200,"text/plain","OK");
+  Esg06::broadcastStateHint(WiFiManager::getMode() == WiFiManager::MODE_ACCESS_POINT);
 }
 
 static void handleSetDeviceInfo() { if (!checkAuth()) return;
@@ -2249,7 +2263,9 @@ static void handleSetExtraRecipients() { if (!checkAuth()) return;
 static void handleNightOn() { if (!checkAuth()) return;
   bool wasOff = !gSettings->nightMode; // edge-detect, Vacation/Home mode may call this repeatedly even when already on
   const bool prior=gSettings->nightMode; gSettings->nightMode = true; if (!Storage::save(*gSettings)) { gSettings->nightMode=prior; httpServer.send(503,"text/plain","Persistence failed; recovery required"); return; }
+  nightDisarmSuppressed = false;
   httpServer.send(200,"text/plain","OK");
+  Esg06::broadcastStateHint(WiFiManager::getMode() == WiFiManager::MODE_ACCESS_POINT);
   bool silent = httpServer.hasArg("silent");
   if (wasOff && !silent) {
     Notify::sendTextMessage("🌙 Night Mode Enabled\n\nSystem will auto-arm between 10 PM and 7 AM.");
@@ -2258,7 +2274,9 @@ static void handleNightOn() { if (!checkAuth()) return;
 static void handleNightOff() { if (!checkAuth()) return;
   bool wasOn = gSettings->nightMode;
   const bool prior=gSettings->nightMode; gSettings->nightMode = false; if (!Storage::save(*gSettings)) { gSettings->nightMode=prior; httpServer.send(503,"text/plain","Persistence failed; recovery required"); return; }
+  nightDisarmSuppressed = false;
   httpServer.send(200,"text/plain","OK");
+  Esg06::broadcastStateHint(WiFiManager::getMode() == WiFiManager::MODE_ACCESS_POINT);
   bool silent = httpServer.hasArg("silent");
   if (wasOn && !silent) {
     Notify::sendTextMessage("🌙 Night Mode Disabled");
@@ -2289,6 +2307,7 @@ static void handleMute() { if (!checkAuth()) return;
   if (!Storage::save(*gSettings)) { gSettings->alarmEnabled=prior; httpServer.send(503,"text/plain","Persistence failed; recovery required"); return; }
   *gMuteStartMillis = millis();
   httpServer.send(200,"text/plain","OK");
+  Esg06::broadcastStateHint(WiFiManager::getMode() == WiFiManager::MODE_ACCESS_POINT);
   Notify::sendTextMessage("🔕 Telegram Alerts Paused\n\nPaused since: " + Notify::currentTimeString() +
                            "\nTelegram notifications are OFF until you resume them manually. The buzzer is unaffected, control it from the buzzer unit's own dashboard.", true);
 }
@@ -2298,6 +2317,7 @@ static void handleUnmute() { if (!checkAuth()) return;
   gSettings->alarmEnabled = true;
   if (!Storage::save(*gSettings)) { gSettings->alarmEnabled=prior; httpServer.send(503,"text/plain","Persistence failed; recovery required"); return; }
   httpServer.send(200,"text/plain","OK");
+  Esg06::broadcastStateHint(WiFiManager::getMode() == WiFiManager::MODE_ACCESS_POINT);
   bool silent = httpServer.hasArg("silent");
   if (!silent) {
     Notify::sendTextMessage("🔔 Telegram Alerts Resumed\n\nAlerts were paused for " + formatDuration(elapsed) +
@@ -2307,6 +2327,7 @@ static void handleUnmute() { if (!checkAuth()) return;
 static void handleTestModeOn() { if (!checkAuth()) return;
   Notify::setTestMode(true);
   httpServer.send(200,"text/plain","OK");
+  Esg06::broadcastStateHint(WiFiManager::getMode() == WiFiManager::MODE_ACCESS_POINT);
   if (!httpServer.hasArg("silent")) {
     Notify::sendTextMessage("🧪 Test Mode Started\n\nWalk in front of the sensor to verify the full chain. Every alert while this is on is tagged as a test.");
   }
@@ -2314,6 +2335,7 @@ static void handleTestModeOn() { if (!checkAuth()) return;
 static void handleTestModeOff() { if (!checkAuth()) return;
   Notify::setTestMode(false);
   httpServer.send(200,"text/plain","OK");
+  Esg06::broadcastStateHint(WiFiManager::getMode() == WiFiManager::MODE_ACCESS_POINT);
   if (!httpServer.hasArg("silent")) {
     Notify::sendTextMessage("✅ Test Mode Ended");
   }
@@ -2328,6 +2350,7 @@ static void handleEstopToggle() { if (!checkAuth()) return;
     *gEStopActive = false;
   }
   httpServer.send(200,"text/plain","OK");
+  Esg06::broadcastStateHint(WiFiManager::getMode() == WiFiManager::MODE_ACCESS_POINT);
   if (activating) {
     long resumeIn = (long)EMERGENCY_STOP_DURATION_MIN*60;
     Notify::sendTextMessage("⛔ Emergency Stop Activated\n\nDuration: " + String(EMERGENCY_STOP_DURATION_MIN) +

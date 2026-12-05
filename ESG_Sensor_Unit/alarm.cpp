@@ -12,6 +12,7 @@
 #include "notify.h"
 #include "wifi.h"
 #include "esg_connectivity.h"
+#include "esg_part06_web_policy.h"
 #include <ESP8266WiFi.h>
 #include <ESP8266HTTPClient.h>
 #if 1 && 1
@@ -370,7 +371,10 @@ void update(const Settings &settings, bool allowAutomaticDelivery) {
       slotReachable[i]=false;
     }
   }
-  if (active && millis() - alarmStartMillis >= alarmDurationMs) active = false;
+  if (active && millis() - alarmStartMillis >= alarmDurationMs) {
+    active = false;
+    Esg06::broadcastStateHint(WiFiManager::getMode() == WiFiManager::MODE_ACCESS_POINT);
+  }
   if (!allowAutomaticDelivery || !settings.buzzerMasterEnabled ||
       (sustainedDeferred && uint32_t(millis()-sustainedRequestedAt)>=30000UL)) sustainedDeferred=false;
   if (!pending) {
@@ -413,6 +417,7 @@ void update(const Settings &settings, bool allowAutomaticDelivery) {
   while (pendingSlot < MAX_BUZZER_UNITS && !pendingIps[pendingSlot].length()) ++pendingSlot;
   if (pendingSlot >= MAX_BUZZER_UNITS) {
     cancelPending();
+    Esg06::broadcastStateHint(WiFiManager::getMode() == WiFiManager::MODE_ACCESS_POINT);
     Serial.printf("[ALARM] Batch completed: %d/%d peer acknowledgements (not sound proof)\n", lastAcknowledged, lastTargets);
   }
 }

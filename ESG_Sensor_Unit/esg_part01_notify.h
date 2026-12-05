@@ -20,7 +20,7 @@ inline String encode(const String &raw) {
 // A synchronous DNS/TCP/TLS connection is NOT a real-time bound.
 inline EsgDelivery::Outcome sendOne(const String &token,const String &chat,const String &text) {
   using EsgDelivery::Outcome;
-  if (WiFi.status()!=WL_CONNECTED || ESP.getFreeHeap()<9000) return Outcome::NotSent;
+  if (WiFi.status()!=WL_CONNECTED || ESP.getFreeHeap()<9000 || ESP.getMaxFreeBlockSize()<4096) return Outcome::NotSent;
   BearSSL::X509List trust(ESG_TELEGRAM_ROOT_CA);
   BearSSL::WiFiClientSecure client;
   if (!client.setSSLVersion(BR_TLS12,BR_TLS12)) return Outcome::NotSent;

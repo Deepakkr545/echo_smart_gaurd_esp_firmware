@@ -206,7 +206,7 @@ static void sendFullStatusReport() {
 }
 
 void checkIncomingCommands() {
-  if (!isConfigured() || WiFi.status()!=WL_CONNECTED || ESP.getFreeHeap()<9000) return;
+  if (!isConfigured() || WiFi.status()!=WL_CONNECTED || ESP.getFreeHeap()<9000 || ESP.getMaxFreeBlockSize()<4096) return;
   unsigned long now = millis();
   if (now - lastPollMillis < TELEGRAM_POLL_INTERVAL_MS) return;
   lastPollMillis = now;

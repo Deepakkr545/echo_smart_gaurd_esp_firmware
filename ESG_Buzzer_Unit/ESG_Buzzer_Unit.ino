@@ -40,7 +40,6 @@
 #include <WiFiClientSecure.h> // Telegram integration (added BZ06)
 #include "telegram_trust_anchor.h"
 #include "esg_part01_notify.h"
-#include <math.h> // sin/cos/fmod — used by the Radar Sweep, Sonar Pulse, and Analog Gauge skins
 #include <EEPROM.h>
 #if !1 || !1 || !1
 #error "ESG production Buzzer requires local TLS, identity and peer material; no HTTP fallback"
@@ -573,6 +572,7 @@ static void esgLanHint(bool ap) {
 ESP8266WebServer server(80);
 #endif
 bool apMode = false;
+bool apModeForcedByButton = false;
 static bool esg13DirectReady=false;
 static Esg14Policy::Loss esg14RouterLoss;
 static uint32_t esg14ApAttempt=0,esg14LeaseAt=0;
@@ -588,27 +588,12 @@ unsigned long lastNtpWarnMillis = 0;
 // ---------------------------------------------------------------------
 // Buzzer pattern engine (non-blocking)
 // ---------------------------------------------------------------------
-#define MAX_PATTERN_STEPS 4
-struct PatternDef {
-  int stepCount;
-  unsigned long steps[MAX_PATTERN_STEPS];
-};
-PatternDef PATTERNS[] = {
-  /* unused */ {2, {0, 0, 0, 0}},
-  /* 1: Continuous       */ {2, {3600000UL, 0, 0, 0}},
-  /* 2: Slow Pulse        */ {2, {600, 600, 0, 0}},
-  /* 3: Fast Pulse         */ {2, {120, 120, 0, 0}},
-  /* 4: Double-Beep Burst  */ {4, {150, 150, 150, 600}},
-};
 #define PATTERN_COUNT 4
 
 bool buzzActive = false;
 unsigned long buzzStartMillis = 0;
 unsigned long buzzDurationMs = 0;
 int currentPattern = 1;
-int currentStep = 0;
-unsigned long stepStartMillis = 0;
-bool buzzerPinState = false;
 unsigned long lastBuzzMillis = 0;
 static uint32_t esgAlarmSequence = 0;
 static const char *esgAlarmEventKind = "unknown";
@@ -749,6 +734,7 @@ void updateBuzzer() {
   // synchronous networking is in progress. Main loop only reconciles state.
   if (!Esg12Buzzer::running() || millis()-buzzStartMillis>=buzzDurationMs) {
     Esg12Buzzer::stop(); buzzActive=false;
+    Esg06::broadcastStateHint(apMode);
     if (buzzWasRealTrigger) {
       sendTelegramMessage("✅ Buzzer Alert Ended"); buzzWasRealTrigger=false;
     }
@@ -761,6 +747,7 @@ void checkEstopAutoResume() {
   if (buzzerEStopActive && millis() - buzzerEStopStartMillis >= ESTOP_DURATION_MS) {
     buzzerEStopActive = false;
     Esg12Buzzer::mute(cfg.buzzerPaused);
+    Esg06::broadcastStateHint(apMode);
     Serial.println("[MAIN] Emergency Stop auto-resumed after 5 minutes.");
   }
 }
@@ -814,9 +801,6 @@ void startPattern(int patternId, unsigned long durationMs) {
   buzzActive = true;
   buzzStartMillis = millis();
   lastBuzzMillis = millis();
-  currentStep = 0;
-  stepStartMillis = millis();
-  buzzerPinState = false;
   // The ISR owns pattern edges and cutoff from the instant of acceptance.
   Esg12Buzzer::start(patternId,durationMs,cfg.buzzerPaused || buzzerEStopActive);
 }
@@ -932,7 +916,9 @@ void handleTrigger() {
     if (strcmp(esgAlarmEventKind,"panic")==0 && server.arg("event")!="panic") {
       buzzDurationMs=(millis()-buzzStartMillis)+dur;
       Esg12Buzzer::extend(dur);
-      esgPeerOk(); return;
+      esgPeerOk();
+      Esg06::broadcastStateHint(apMode);
+      return;
     }
   }
   startPattern(pattern, dur);
@@ -942,6 +928,7 @@ void handleTrigger() {
   Serial.print("[BUZZ] Trigger — pattern "); Serial.print(pattern);
   Serial.print(" for "); Serial.print(dur); Serial.println("ms");
   esgPeerOk();
+  Esg06::broadcastStateHint(apMode);
   int idx = lastTriggerSensorIdx;
   String from = (idx >= 0) ? sensors[idx].name + " (" + sensors[idx].id + ")" : "an unnamed sensor";
   if (buzzWasRealTrigger) sendTelegramMessage(String(strcmp(esgAlarmEventKind, "panic") == 0 ? "Manual panic requested" : "Buzzer output requested") + "\n\nSource: " + from);
@@ -963,6 +950,7 @@ void handleTest() {
   buzzWasRealTrigger = false;
   Serial.println("[BUZZ] Test beep");
   esgPeerOk();
+  Esg06::broadcastStateHint(apMode);
 }
 
 void handlePulse() {
@@ -983,7 +971,9 @@ void handlePulse() {
     if (strcmp(esgAlarmEventKind,"panic")==0 && server.arg("event")!="panic") {
       buzzDurationMs=(millis()-buzzStartMillis)+dur;
       Esg12Buzzer::extend(dur);
-      esgPeerOk(); return;
+      esgPeerOk();
+      Esg06::broadcastStateHint(apMode);
+      return;
     }
   }
   startPattern(pattern, dur);
@@ -993,6 +983,7 @@ void handlePulse() {
   Serial.print("[BUZZ] Pulse — pattern "); Serial.print(pattern);
   Serial.print(" for "); Serial.print(dur); Serial.println("ms");
   esgPeerOk();
+  Esg06::broadcastStateHint(apMode);
   int idx = lastTriggerSensorIdx;
   String from = (idx >= 0) ? sensors[idx].name + " (" + sensors[idx].id + ")" : "an unnamed sensor";
   if (buzzWasRealTrigger) sendTelegramMessage(String(strcmp(esgAlarmEventKind, "panic") == 0 ? "Manual panic requested" : "Buzzer output requested") + "\n\nSource: " + from);
@@ -1006,6 +997,7 @@ void handleStop() {
   buzzWasRealTrigger = false;
   Serial.println("[BUZZ] Stopped");
   esgPeerOk();
+  Esg06::broadcastStateHint(apMode);
 }
 
 void handleAnnounce() {
@@ -1022,6 +1014,7 @@ void handleAnnounce() {
   if (server.hasArg("thresholdSec")) sensors[idx].thresholdSec = server.arg("thresholdSec").toInt();
   sensors[idx].lastAnnounceMillis = millis();
   esgPeerOk();
+  Esg06::broadcastStateHint(apMode);
 }
 
 // --- Pause / Resume ---
@@ -1063,8 +1056,9 @@ void handlePause() {
   buzzActive = false;
   buzzWasRealTrigger = false;
   Esg12Buzzer::stop();
-  if (!saveConfig()) { esgControlReply(503, "Paused in RAM only; may resume after reboot; storage recovery required"); return; }
+  if (!saveConfig()) { esgControlReply(503, "Paused in RAM only; may resume after reboot; storage recovery required"); Esg06::broadcastStateHint(apMode); return; }
   esgControlReply(200, "OK");
+  Esg06::broadcastStateHint(apMode);
   if (!esgSilentControl()) {
     sendTelegramMessage("🔕 Buzzer Paused\n\nThis device will not sound until resumed.");
   }
@@ -1075,6 +1069,7 @@ void handleResume() {
   cfg.buzzerPaused = false;
   if (!saveConfig()) { cfg.buzzerPaused=prior; esgControlReply(503, "Persistence failed; pause state unchanged; recovery required"); return; }
   esgControlReply(200, "OK");
+  Esg06::broadcastStateHint(apMode);
   if (!esgSilentControl()) {
     sendTelegramMessage("🔔 Buzzer Resumed");
   }
@@ -1091,6 +1086,7 @@ void handleEstopToggle() {
   }
   Esg12Buzzer::mute(cfg.buzzerPaused || buzzerEStopActive);
   server.send(200, "text/plain", "OK");
+  Esg06::broadcastStateHint(apMode);
 }
 
 // --- OLED on/off (also settable from dashboard, not just the button) ---
@@ -1155,13 +1151,17 @@ void handleRemoveSensor() {
   if (!checkAuth()) return;
   if (!server.hasArg("ip")) { server.send(400, "text/plain", "Missing ip"); return; }
   String ip = server.arg("ip");
+  Esg17::LiveConfigGuard<BuzzerConfig> configGuard(cfg);
+  if (!configGuard.ready()) { server.send(503,"text/plain","Insufficient memory; configuration unchanged"); return; }
   for (int i = 0; i < MAX_MANUAL_SENSORS; i++) {
     if (ip.equals(String(cfg.manualSensors[i].ip))) {
       memset(&cfg.manualSensors[i], 0, sizeof(ManualSensorEntry));
     }
   }
-  if (!saveConfig()) { server.send(503, "text/plain", "Persistence failed; RAM state may have changed"); return; }
+  if (!saveConfig()) { server.send(503, "text/plain", "Persistence failed; live configuration restored; recovery required"); return; }
+  configGuard.commit();
   server.send(200, "text/plain", "OK");
+  Esg06::broadcastStateHint(apMode);
 }
 
 // ---------------------------------------------------------------------
@@ -1866,6 +1866,8 @@ void handleInfo() {
   json += "\"peerAuthMode\":\"unprovisioned-blocked\",";
 #endif
   json += "\"freeHeapBytes\":" + String(ESP.getFreeHeap()) + ",";
+  json += "\"rssi\":" + String(WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0) + ",";
+  json += "\"resetReason\":\"" + esgJsonEscape(ESP.getResetReason()) + "\",";
   json += "\"uptimeSeconds\":" + String(millis() / 1000UL) + ",";
   json += "\"testMode\":" + String(buzzerTestModeActive ? "true" : "false") + ",";
   json += "\"currentMode\":\"" + esgJsonEscape(String(cfg.currentMode)) + "\",";
@@ -1988,6 +1990,7 @@ void handleSetInfo() {
   configGuard.commit();
   Serial.println("[CONFIG] Identity updated via dashboard.");
   server.send(200, "text/plain", "OK");
+  Esg06::broadcastStateHint(apMode);
 }
 
 // --- Telegram config endpoints (added BZ06) — same request shape as
@@ -2049,6 +2052,7 @@ void handleMuteTelegram() {
   if (!saveConfig()) { server.send(503,"text/plain","Persistence failed; live configuration restored; recovery required"); return; }
   configGuard.commit();
   server.send(200, "text/plain", "OK");
+  Esg06::broadcastStateHint(apMode);
 }
 void handleUnmuteTelegram() {
   if (!checkAuth()) return;
@@ -2058,16 +2062,19 @@ void handleUnmuteTelegram() {
   if (!saveConfig()) { server.send(503,"text/plain","Persistence failed; live configuration restored; recovery required"); return; }
   configGuard.commit();
   server.send(200, "text/plain", "OK");
+  Esg06::broadcastStateHint(apMode);
 }
 void handleTestModeOn() {
   if (!checkAuth()) return;
   buzzerTestModeActive = true;
   server.send(200, "text/plain", "OK");
+  Esg06::broadcastStateHint(apMode);
 }
 void handleTestModeOff() {
   if (!checkAuth()) return;
   buzzerTestModeActive = false;
   server.send(200, "text/plain", "OK");
+  Esg06::broadcastStateHint(apMode);
 }
 void handleIdentify() { if (!checkAuth()) return; server.send(410,"text/plain","Display hardware removed"); }
 // Manages the 2 EXTRA Telegram recipients (the primary one is
@@ -2114,6 +2121,7 @@ void handleApplyMode() {
   if (paused) { Esg12Buzzer::stop(); buzzActive = false; buzzWasRealTrigger = false; }
   buzzerTestModeActive = value == "test";
   server.send(200,"text/plain","OK");
+  Esg06::broadcastStateHint(apMode);
   if (changed) sendTelegramMessage("Mode Activated: " + value);
 }
 void handleSetMode() { handleApplyMode(); }
@@ -2142,6 +2150,7 @@ void handleSetWifi() {
   password.toCharArray(cfg.wifiPassword, sizeof(cfg.wifiPassword));
   if (!saveConfig()) { server.send(503,"text/plain","Persistence failed; live configuration restored; recovery required"); return; }
   configGuard.commit();
+  recordShutdownTimestamp();
   server.send(200, "text/plain", "OK - restarting");
   delay(400);
   ESP.restart();
@@ -2259,6 +2268,7 @@ static void attemptConnect(bool waitAtBoot = false) {
 
   if (WiFi.status() == WL_CONNECTED) {
     apMode = false;
+    apModeForcedByButton = false;
     wifiConnectingMode = false;
     Serial.print("[WIFI] Connected. IP: ");
     Serial.println(WiFi.localIP());
@@ -2279,6 +2289,7 @@ void forceApMode() {
   if(Esg13Direct::enabled()){Serial.println(F("[DIRECT BENCH] Setup AP disabled; restore normal firmware for setup"));return;}
   Serial.println("[WIFI] Manual override — starting setup (Access Point) mode.");
   apMode = true;
+  apModeForcedByButton = true;
   wifiConnectingMode = false;
   WiFi.persistent(false);
   WiFi.mode(WIFI_AP);
@@ -2462,7 +2473,7 @@ void setup() {
   server.on("/pair/enroll", HTTP_POST, []() { if(!esg14AdminAllowed())return;
     if (!(apMode)) { server.send(403, "text/plain", "Setup AP required"); return; }
     // The one-time code is checked only inside the private HTTPS server.
-    if (cfg.wifiSSID[0] != 0 || server.args() != 1 || server.arg("code") != "auto" || server.client().localIP() != WiFi.softAPIP() || !Esg06::mutationAllowed(server,WiFi.softAPIP().toString()) || !EsgSetupCode::claim(server.client().remoteIP())) {
+    if ((cfg.wifiSSID[0] != 0 && !apModeForcedByButton) || server.args() != 1 || server.arg("code") != "auto" || server.client().localIP() != WiFi.softAPIP() || !Esg06::mutationAllowed(server,WiFi.softAPIP().toString()) || !EsgSetupCode::claim(server.client().remoteIP())) {
       server.send(403, "text/plain", "Setup claim rejected or expired"); return;
     }
     const char hexDigits[] = "0123456789abcdef";
@@ -2490,7 +2501,7 @@ void setup() {
   });
   server.on("/pair/setup", HTTP_POST, []() { if(!esg14AdminAllowed())return;
     static bool committed = false;
-    if (committed || !(apMode) || cfg.wifiSSID[0] != 0 || server.client().localIP() != WiFi.softAPIP() || !Esg06::mutationAllowed(server,WiFi.softAPIP().toString()) || !EsgSetupCode::claimActive(server.client().remoteIP())) { server.send(403, "text/plain", "Setup AP required"); return; }
+    if (committed || !(apMode) || (cfg.wifiSSID[0] != 0 && !apModeForcedByButton) || server.client().localIP() != WiFi.softAPIP() || !Esg06::mutationAllowed(server,WiFi.softAPIP().toString()) || !EsgSetupCode::claimActive(server.client().remoteIP())) { server.send(403, "text/plain", "Setup AP required"); return; }
     if (server.args() != 7 || !server.hasArg("ssid") || !server.hasArg("wifiPassword") ||
         !server.hasArg("username") || !server.hasArg("loginPassword") || !server.hasArg("name") ||
         !server.hasArg("epoch") || !server.hasArg("mac")) { server.send(400, "text/plain", "Invalid setup fields"); return; }
@@ -2683,7 +2694,7 @@ void setup() {
 #else
   Serial.println("[WEB] HTTP development server started on port 80.");
 #endif
-  Serial.println("[MAIN] Commands: RESETLOGIN");
+  Serial.println("[MAIN] Diagnostic commands: STATUS | OTAIDENTITY");
 
 }
 
@@ -2736,23 +2747,6 @@ static void answerPeerDiscovery() {
     discovery.write(reinterpret_cast<const uint8_t*>(response.c_str()),response.length());
     discovery.endPacket();
   }
-}
-#endif
-
-#if 1 && 1
-static void announcePeerAddress() {
-  static WiFiUDP discovery;
-  static unsigned long lastSent = 0;
-  if (apMode || WiFi.status() != WL_CONNECTED || millis()-lastSent < 3000UL) return;
-  lastSent = millis();
-  const String address = WiFi.localIP().toString();
-  const String payload = "esg-peer-address-v1:" + address;
-  const String packet = payload + "|" + EsgPeer::mac(payload);
-  if (discovery.beginPacket(IPAddress(255,255,255,255), 42173)) {
-    discovery.write(reinterpret_cast<const uint8_t*>(packet.c_str()), packet.length());
-    discovery.endPacket();
-  }
-  discovery.stop();
 }
 #endif
 

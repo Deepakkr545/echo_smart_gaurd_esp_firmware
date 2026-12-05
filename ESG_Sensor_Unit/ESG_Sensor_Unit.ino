@@ -24,6 +24,7 @@
 #include "esg_part14_auto.h"
 #include "stats.h"
 #include "esg_part06_serial.h"
+#include "esg_part06_web_policy.h"
 #include <time.h>
 #include <EEPROM.h>
 #if 1 && 1
@@ -34,6 +35,7 @@ Settings settings; // Global — loaded once in setup(), used/updated across loo
 bool armed = true;             // Initialized from settings.armed in setup(); persisted on change
 bool armedByNightMode = false; // true ONLY if Night Mode itself set armed=true — lets us tell
 bool nightModeFailsafeGuess = false; // true when armedByNightMode was set by the boot-time failsafe below, not a genuine night-arm — see its self-correction further down
+bool nightDisarmSuppressed = false; // true after manual /disarm during night window until dawn or explicit arm/nightmode change
                                 // apart "user manually armed" from "Night Mode auto-armed", so
                                 // Night Mode only ever undoes its OWN action, never a manual one.
 int consecutiveInZone = 0; // Requires INTRUSION_CONFIRM_READINGS in a row before firing (false-positive fix)
@@ -180,7 +182,7 @@ void setup() {
   }
 
 
-  Serial.println(F("[MAIN] Commands: CALIBRATE | SETWIFI:ssid,password | ARM | DISARM | TEST | STOP | RESETLOGIN | APMODE"));
+  Serial.println(F("[MAIN] Diagnostic commands: STATUS | OTAIDENTITY"));
 
   // --- Calibration on first boot: intentionally NOT automatic ---
   // Earlier versions ran a blocking 10s countdown + auto-calibration here
@@ -228,6 +230,7 @@ void checkSerialCommands() {
 static void fireIntrusion(float distanceCm) {
   Alarm::trigger(settings);
   Stats::recordIntrusion();
+  Esg06::broadcastStateHint(WiFiManager::getMode() == WiFiManager::MODE_ACCESS_POINT);
   if (settings.alarmEnabled) Notify::sendIntruderAlert(distanceCm, Alarm::getTriggerCount());
 }
 static void serviceGrace() {
@@ -316,6 +319,7 @@ void loop() {
     unsigned long elapsedSec = (millis() - emergencyStopStartMillis) / 1000UL;
     if (elapsedSec >= (unsigned long)EMERGENCY_STOP_DURATION_MIN * 60UL) {
       emergencyStopActive = false;
+      Esg06::broadcastStateHint(WiFiManager::getMode() == WiFiManager::MODE_ACCESS_POINT);
       Notify::sendTextMessage("✅ Emergency Stop Expired\n\nMonitoring auto-resumed at " + Notify::currentTimeString());
       Serial.println(F("[MAIN] Emergency Stop auto-expired."));
     }
@@ -334,9 +338,11 @@ void loop() {
           (settings.nightStartHour < settings.nightEndHour
             ? (hr >= settings.nightStartHour && hr < settings.nightEndHour)
             : (hr >= settings.nightStartHour || hr < settings.nightEndHour));
-      if (isNight && !armed) {
+      if (!isNight) nightDisarmSuppressed = false;
+      if (isNight && !armed && !nightDisarmSuppressed) {
         armed = true;
         armedByNightMode = true;
+        Esg06::broadcastStateHint(false);
         Serial.println(F("[MAIN] Night Mode: auto-arming."));
         Notify::sendTextMessage("🌙 Night Mode Started\n\nThe system has armed itself for the night.");
       } else if (isNight && armedByNightMode && nightModeFailsafeGuess) {
@@ -347,6 +353,7 @@ void loop() {
       } else if (!isNight && armedByNightMode) {
         armed = false;
         armedByNightMode = false;
+        Esg06::broadcastStateHint(false);
         if (nightModeFailsafeGuess) {
           // This wasn't a genuine night-to-day transition — it's the
           // boot-time failsafe guess (see setup()) correcting itself
@@ -389,8 +396,9 @@ void loop() {
   }
 
   // Interrupt-captured echo; each poll starts or consumes a sample without waiting.
+  // Yield the shared Sensor::pollDistanceCM state machine while Calibration::tick() runs.
   float distanceCm = -1.0f;
-  if (!Sensor::pollDistanceCM(distanceCm)) { delay(1); return; }
+  if (Calibration::isRunning() || !Sensor::pollDistanceCM(distanceCm)) { delay(1); return; }
   lastDistanceCm = distanceCm; // Shared with the dashboard's /status endpoint
 
   // Routine raw serial output is bounded, but transitions are still logged immediately.
@@ -475,12 +483,12 @@ void loop() {
   }
   Notify::expirePending();
   // Optional network tasks never precede local detection or queued alarm delivery.
-  if (WiFiManager::isConnected() && !Alarm::deliveryPending() && !Alarm::isActive() &&
+  if (WiFiManager::isConnected() && !Alarm::deliveryPending() &&
       entryGraceUntilMillis==0 && exitGraceUntilMillis==0 && (!armed || consecutiveInZone==0 || consecutiveInZone>=5)) {
     static uint8_t esgNetworkTurn=0;
     if (++esgNetworkTurn==3) esgNetworkTurn=0;
-    if (esgNetworkTurn==0) Alarm::checkHeartbeat(settings);
+    if (esgNetworkTurn==0 && !Alarm::isActive()) Alarm::checkHeartbeat(settings);
     else if (!Esg13Direct::enabled() && !Esg14::active() && esgNetworkTurn==1) Notify::servicePending();
-    else if (!Esg13Direct::enabled() && !Esg14::active()) Notify::checkIncomingCommands();
+    else if (!Esg13Direct::enabled() && !Esg14::active() && !Alarm::isActive()) Notify::checkIncomingCommands();
   }
 }
