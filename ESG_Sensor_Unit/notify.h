@@ -31,11 +31,8 @@ namespace Notify {
 
   bool isConfigured();
   uint32_t getTotalSent();
-  uint32_t getFailedCount();
   unsigned long getLastAlertMillis();     // 0 if none this session
   uint32_t getLastAlertEpoch();           // real NTP timestamp, 0 if unknown
-  unsigned long getLastSuccessMillis();   // 0 if none this session
-  unsigned long getLastResponseMs();      // duration of last HTTP call
 
   // Wipes this module's RAM-only send counters. Called by Factory Reset.
   void resetStats();

@@ -34,7 +34,6 @@ namespace Calibration {
   // without needing OLED-specific code duplicated here).
   //
   // Returns true if calibration succeeded and settings were updated.
-  bool run(Settings &settings, void (*progressCallback)(int percent) = nullptr);
   bool start(Settings &settings, void (*progressCallback)(int percent) = nullptr, void (*finishCallback)(bool ok) = nullptr);
   bool isRunning();
   int percent();

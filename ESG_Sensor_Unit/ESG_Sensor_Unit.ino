@@ -6,30 +6,53 @@
 
 */
 
-#if !1 || !1 || !1 || !1
-#error "ESG production Sensor requires local TLS, identity and peer material; no HTTP fallback"
-#endif
 #include "config.h"
 #include "esg_identity_store.h"
-#include "esg_alarm_policy.h"
+#include "alarm_policy.h"
 #include "sensor.h"
 #include "storage.h"
-#include "esg_atomic_record.h"
+#include "storage_atomic.h"
 #include "wifi.h"
 #include "calibration.h"
 #include "alarm.h"
 #include "webserver.h"
 #include "notify.h"
-#include "esg_part13_direct.h"
-#include "esg_part14_auto.h"
+#include "network_recovery.h"
 #include "stats.h"
-#include "esg_part06_serial.h"
-#include "esg_part06_web_policy.h"
+#include "web_security.h"
 #include <time.h>
 #include <EEPROM.h>
-#if 1 && 1
 #include "esg_identity_protocol.h"
-#endif
+
+namespace Esg06 {
+inline bool readSerialLine(String &out) {
+  static String buffer;
+  static bool discard = false;
+  static uint32_t lastByte = 0;
+  if (buffer.length() && uint32_t(millis() - lastByte) > 2000UL) { buffer = ""; discard = true; }
+  for (uint8_t budget = 0; budget < 64 && Serial.available(); ++budget) {
+    const int c = Serial.read(); if (c < 0) break; lastByte = millis();
+    if (c == '\n') {
+      if (discard) { buffer = ""; discard = false; return false; }
+      out = buffer; buffer = ""; out.trim(); return out.length() != 0;
+    }
+    if (discard) continue;
+    if (buffer.length() >= 2048 || !buffer.concat(char(c))) { buffer = ""; discard = true; }
+  }
+  return false;
+}
+inline bool migrationCommand(const String &command, uint8_t &version, String &tag) {
+  const String prefix = "RECOVERY_MIGRATE_V";
+  if (!command.startsWith(prefix)) return false;
+  const int sep = command.indexOf(':', prefix.length());
+  if (sep < 0 || sep > int(prefix.length() + 2) || sep == int(prefix.length())) return false;
+  const String number = command.substring(prefix.length(), sep);
+  for (unsigned i = 0; i < number.length(); ++i) if (number[i] < '0' || number[i] > '9') return false;
+  if (number[0] == '0') return false;
+  version = static_cast<uint8_t>(number.toInt()); tag = command.substring(sep + 1);
+  return tag.length() == 4;
+}
+}
 
 Settings settings; // Global — loaded once in setup(), used/updated across loop()
 bool armed = true;             // Initialized from settings.armed in setup(); persisted on change
@@ -87,18 +110,10 @@ static BearSSL::SigningVerifier esgOtaVerifier(&esgOtaKey);
 
 static bool esgBootStreakCleared = false;
 static bool esgCheckBootStreak() {
-  uint8_t streak = 0;
-  if (LittleFS.exists("/esg-boot-streak")) {
-    File f = LittleFS.open("/esg-boot-streak", "r");
-    if (f) { streak = (uint8_t)f.read(); f.close(); }
-  }
-  if (streak >= 2) {
-    LittleFS.remove("/esg-boot-streak");
+  if (Esg18::checkBootStreak("/esg-boot-streak")) {
     esgBootStreakCleared = true;
     return true;
   }
-  File f = LittleFS.open("/esg-boot-streak", "w");
-  if (f) { f.write((uint8_t)(streak + 1)); f.close(); }
   return false;
 }
 
@@ -162,12 +177,16 @@ void setup() {
   }
 
   // --- Diagnostics: record the PREVIOUS session's on/off history ---
-  // (this boot's own start time gets recorded later, once NTP syncs)
   if (settings.sessionStartEpoch > 0 && settings.lastAliveEpoch >= settings.sessionStartEpoch) {
     int idx = settings.historyCount % 5;
     settings.historyStart[idx] = settings.sessionStartEpoch;
     settings.historyEnd[idx] = settings.lastAliveEpoch;
-    settings.historyCount++;
+    if (settings.historyCount < 250) {
+      settings.historyCount++;
+    } else {
+      // Preserve modulo-5 phase across uint8 cap without wrapping to <5.
+      settings.historyCount = 5 + (settings.historyCount + 1) % 5;
+    }
     Serial.println(F("[MAIN] Recorded previous session into diagnostics history."));
   }
   settings.sessionStartEpoch = 0; // Will be set once NTP syncs this session
@@ -183,16 +202,12 @@ void setup() {
   WiFiManager::begin(settings);
   if (esgCheckBootStreak()) {
     Serial.println(F("[RECOVERY] Rapid power-cycle detected — forcing AP setup mode"));
-    WiFiManager::forceAccessPoint();
+    WiFiManager::forceAccessPoint(true);
   }
 
   if (!Esg13Direct::enabled()) DashboardServer::begin(&settings, &armed, &armedByNightMode, &lastDistanceCm,
                           &emergencyStopActive, &emergencyStopStartMillis, &muteStartMillis);
-#if 1
   String dashboardUrl = "https://" + WiFiManager::getIPAddress();
-#else
-  String dashboardUrl = "http://" + WiFiManager::getIPAddress();
-#endif
   if(Esg13Direct::enabled())Serial.println(F("[DIRECT BENCH] Dashboard and Internet unavailable; peer alarm transport only"));
   else {
     Serial.print(F("[MAIN] Dashboard transport starting; current address: "));
@@ -312,7 +327,7 @@ void loop() {
   // "sometimes fast, sometimes slow" button response.
   if (!esgBootStreakCleared && millis() >= 12000UL) {
     esgBootStreakCleared = true;
-    LittleFS.remove("/esg-boot-streak");
+    Esg18::flagClear("/esg-boot-streak");
   }
   if (!Esg13Direct::enabled()) DashboardServer::handleClient();
   // --- Diagnostics: mark this session's start once NTP time is known,

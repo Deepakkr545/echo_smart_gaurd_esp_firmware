@@ -5,14 +5,10 @@
 */
 
 #include "storage.h"
-#include "esg_part06_journal.h"
-#include "esg_atomic_record.h"
-#include "esg_storage_policy.h"
+#include "storage_atomic.h"
 #include "config.h"
 #include <EEPROM.h>
-#if 1 && 1
 #include "esg_identity_protocol.h"
-#endif
 
 // Generates a short, genuinely-unique-per-device ID (4 letters + 4
 // digits, e.g. "QXNK4821") from the ESP8266's own hardware chip ID —

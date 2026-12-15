@@ -41,7 +41,6 @@
 // Informational only — no automatic restart (an earlier version did
 // that and caused false-positive restart loops on static objects).
 #define SENSOR_FROZEN_THRESHOLD_SEC 30
-#define TAMPER_DISTANCE_CM 4.0f      // closer than this suggests something is physically covering/blocking the sensor
 #define TAMPER_SUSTAINED_SEC 12      // how long that close reading must hold before it's flagged (avoids false alarms from someone briefly walking right up to it)
 
 // ---------------------------------------------------------------------
@@ -59,13 +58,7 @@
 #define PIN_SENSOR_TRIG D5  // GPIO14
 #define PIN_SENSOR_ECHO D7  // GPIO13  (via 1K/2K resistor divider — see wiring doc)
 
-// Buzzer now lives on a SEPARATE ESP8266 device, controlled over WiFi —
-// see BUZZER_DEVICE_IP below. GPIO2 (D4) on THIS board is unused now.
-
-// Onboard LED (NodeMCU) — used in Step 1 only, to prove the board is alive
-#ifndef LED_BUILTIN
-#define LED_BUILTIN 2        // GPIO2
-#endif
+// Buzzer now lives on a SEPARATE ESP8266 device, controlled over WiFi.
 
 // ---------------------------------------------------------------------
 // REMOTE BUZZER DEVICE (second ESP8266)
@@ -87,11 +80,7 @@
 // storage.cpp, which derives a unique 4-letter+4-digit ID per chip
 // instead of every fresh device sharing the same literal string.
 
-// Dashboard login — CHANGE THESE from the dashboard's Danger Zone after
-// first boot. These are only the factory-default fallback values.
-// User-changeable login (editable from dashboard) — this is what
-// normally logs you in day-to-day.
-#define DEFAULT_DASHBOARD_USERNAME "admin"
+// Dashboard fallback password check constant.
 #define DEFAULT_DASHBOARD_PASSWORD "admin"
 
 // Recovery is physical; no universal master login.
@@ -169,15 +158,5 @@
 // This is the buffer that absorbs normal sensor jitter near the wall
 // itself, so the wall never falsely triggers the alarm.
 #define CALIBRATION_SAFETY_MARGIN_CM 15.0f
-
-// ---------------------------------------------------------------------
-// TELEGRAM ALERT CONFIGURATION
-// ---------------------------------------------------------------------
-// Fill these in with YOUR bot token and chat ID (see chat instructions
-// for how to get them from BotFather). Kept as compile-time constants
-// here (not in Settings/EEPROM) specifically so this feature can't ever
-// trigger a struct-layout change that would wipe your saved calibration.
-#define TELEGRAM_BOT_TOKEN  "" // provision per device at runtime
-#define TELEGRAM_CHAT_ID    "" // provision per device at runtime
 
 #endif // CONFIG_H

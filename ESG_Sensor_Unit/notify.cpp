@@ -4,9 +4,7 @@
 #include "wifi.h"
 #include "stats.h"
 #include <WiFiClientSecure.h>
-#include "telegram_trust_anchor.h"
-#include "esg_part01_notify.h"
-#include "esg_part06_telegram.h"
+#include "telegram_transport.h"
 #include <time.h>
 
 namespace Notify {
@@ -211,9 +209,8 @@ void checkIncomingCommands() {
   if (now - lastPollMillis < TELEGRAM_POLL_INTERVAL_MS) return;
   lastPollMillis = now;
 
-  BearSSL::X509List telegramTrust(ESG_TELEGRAM_ROOT_CA);
   WiFiClientSecure client;
-  client.setTrustAnchors(&telegramTrust);
+  client.setTrustAnchors(&EsgP01Notify::trustAnchors());
   client.setBufferSizes(512, 512); // Default BearSSL buffers (~16KB) can OOM-crash the ESP8266 right after boot when other modules already hold most of the heap. 512B is plenty for Telegram's small JSON responses.
   if (!client.setSSLVersion(BR_TLS12,BR_TLS12)) return;
   client.setTimeout(3000);
@@ -252,11 +249,8 @@ void checkIncomingCommands() {
 }
 
 uint32_t getTotalSent() { return totalSent; }
-uint32_t getFailedCount() { return failedCount; }
 unsigned long getLastAlertMillis() { return lastAlertMillis; }
 uint32_t getLastAlertEpoch() { return lastAlertEpoch; }
-unsigned long getLastSuccessMillis() { return lastSuccessMillis; }
-unsigned long getLastResponseMs() { return lastResponseMs; }
 
 void resetStats() {
   esgNotifyQueue.clear();

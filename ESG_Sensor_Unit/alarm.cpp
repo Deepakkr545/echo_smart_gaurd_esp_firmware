@@ -5,27 +5,19 @@
 */
 
 #include "alarm.h"
-#include "esg_alarm_policy.h"
-#include "esg_part13_direct.h"
-#include "esg_part14_auto.h"
+#include "alarm_policy.h"
+#include "network_recovery.h"
 #include "config.h"
 #include "notify.h"
 #include "wifi.h"
-#include "esg_connectivity.h"
-#include "esg_part06_web_policy.h"
+#include "web_security.h"
 #include <ESP8266WiFi.h>
 #include <ESP8266HTTPClient.h>
-#if 1 && 1
 #include <WiFiUdp.h>
-#endif
-#if 1
 #include <WiFiClientSecureBearSSL.h>
 #include "esg_identity_store.h"
-#endif
 #include <time.h>
-#if 1 || 0
 #include "esg_peer_protocol.h"
-#endif
 
 namespace Alarm {
 

@@ -1,25 +1,18 @@
-#include "esg_connectivity.h"
-/*
-  =====================================================================
-  wifi.cpp — WiFi Module (implementation)
-  =====================================================================
-  See wifi.h for the behavior change rationale (no more auto-fallback
-  to Access Point on a failed connection — keeps retrying forever).
-  =====================================================================
-*/
-
+#include "network_recovery.h"
 #include "wifi.h"
-#include "esg_setup_code.h"
+#include "setup_code.h"
+#include "storage_atomic.h"
 #include "config.h"
 #include <ESP8266WiFi.h>
-#include "esg_part13_direct.h"
-#include "esg_part14_auto.h"
 #include "esg_peer_protocol.h"
 
 namespace WiFiManager {
 
 static Mode currentMode = MODE_CONNECTING;
-static uint32_t directAttemptAt=0, directLinkAt=0;
+static bool recoveryAp = false;
+static bool pendingWifiVerify = false;
+static uint32_t pendingWifiStart = 0;
+static uint32_t directAttemptAt = 0, directLinkAt = 0;
 static Esg14Policy::Loss routerLoss;
 static uint32_t autoDirectAt=0, routerProbeAt=0;
 static bool probeFromLinked=false;
@@ -119,17 +112,19 @@ static void attemptConnect(const Settings &settings, bool waitAtBoot = false) {
 
 void begin(const Settings &settings) {
   if(Esg13Direct::enabled()){directStation();return;}
+  recoveryAp = false;
   bool hasSavedCreds = (strlen(settings.wifiSSID) > 0);
 
   if (!hasSavedCreds) {
-    // Truly nothing to retry with — this is the legitimate "brand new
-    // device" case, so Access Point mode here is correct and expected.
     Serial.println(F("[WIFI] No saved SSID — going straight to Access Point mode."));
-    forceAccessPoint();
+    forceAccessPoint(true);
     return;
   }
 
-  attemptConnect(settings, false); // Do not delay local sensing while waiting for the router.
+  pendingWifiVerify = Esg18::flagExists("/esg-wifi-pending");
+  if (pendingWifiVerify) pendingWifiStart = millis();
+
+  attemptConnect(settings, false);
 }
 
 void retry(const Settings &settings, bool safeRouterProbe, bool deliveryPending) {
@@ -189,9 +184,21 @@ void retry(const Settings &settings, bool safeRouterProbe, bool deliveryPending)
 
   if (EsgConnectivity::hasLease()) {
     currentMode = MODE_STATION;
+    if (pendingWifiVerify) {
+      pendingWifiVerify = false;
+      Esg18::flagClear("/esg-wifi-pending");
+      Serial.println(F("[WIFI] New Wi-Fi credentials confirmed."));
+    }
     return;
   }
-  if (currentMode == MODE_STATION) return; // still connected, nothing to do
+  if (pendingWifiVerify && uint32_t(millis() - pendingWifiStart) >= 45000UL) {
+    pendingWifiVerify = false;
+    Esg18::flagClear("/esg-wifi-pending");
+    Serial.println(F("[WIFI] Newly configured Wi-Fi failed — auto-returning to setup AP."));
+    forceAccessPoint(true);
+    return;
+  }
+  if (currentMode == MODE_STATION) return;
 
   if (strlen(settings.wifiSSID) == 0) return; // nothing to retry with
 
@@ -201,10 +208,17 @@ void retry(const Settings &settings, bool safeRouterProbe, bool deliveryPending)
   attemptConnect(settings);
 }
 
-void forceAccessPoint() {
+void markWifiPending() { Esg18::flagSet("/esg-wifi-pending"); }
+
+bool isRecoveryMode() { return currentMode == MODE_ACCESS_POINT && recoveryAp; }
+
+void forceAccessPoint(bool recovery) {
   Esg14::active()=false;Esg14::probing()=false;routerLoss=Esg14Policy::Loss();
   if(Esg13Direct::enabled()){Serial.println(F("[DIRECT BENCH] Setup AP disabled; restore normal firmware for setup"));return;}
-  Serial.println(F("[WIFI] Manual override — starting Access Point mode."));
+  Serial.println(F("[WIFI] Starting setup Access Point mode."));
+  recoveryAp = recovery;
+  pendingWifiVerify = false;
+  Esg18::flagClear("/esg-wifi-pending");
   WiFi.persistent(false);
   WiFi.mode(WIFI_AP);
   const String setupSsid = String(WIFI_AP_SSID) + "-" + String(ESP.getChipId(), HEX);

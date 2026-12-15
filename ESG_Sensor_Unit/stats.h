@@ -46,9 +46,6 @@ namespace Stats {
   uint64_t getEstopTimeMs();
   uint64_t getLongestArmedMs();
 
-  unsigned long getWifiConnectedSinceMillis(); // 0 if never
-  unsigned long getLastReconnectMillis();      // 0 if never
-
   // Wipes every counter back to its just-booted state. Called by Factory
   // Reset so stats are visibly zeroed right away, not just implicitly
   // after the restart that follows.

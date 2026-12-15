@@ -21,16 +21,32 @@
 #include "sensor.h"
 #include "config.h"
 #include <esp8266_peri.h>
-#include "esg_part12_echo.h"
 
 namespace Sensor {
 
-// -----------------------------------------------------------------------
-// Takes ONE raw ping and converts it to centimeters.
-// Returns -1.0 if the pulse timed out (no echo received in time) or the
-// reading fell outside the sensor's valid range (blind zone / out of spec).
-// -----------------------------------------------------------------------
-static Esg12::EchoCapture echoCapture;
+// ISR-facing echo pulse capture: no heap, no I/O, no blocking.
+struct EchoCapture {
+  volatile uint8_t phase = 0;
+  volatile uint32_t started = 0, rise = 0, ended = 0, width = 0;
+  inline void reset() { phase = 0; width = 0; }
+  inline void begin(uint32_t now) { started = now; width = 0; phase = 1; }
+  __attribute__((always_inline)) inline void edge(uint32_t now, bool high, uint32_t timeout) {
+    if (phase == 1 && high && uint32_t(now - started) < timeout) { rise = now; phase = 2; }
+    else if (phase == 2 && !high) {
+      width = uint32_t(now - rise); ended = now;
+      if (uint32_t(now - started) >= timeout || width == 0) width = 0;
+      phase = 3;
+    }
+  }
+  inline bool take(uint32_t now, uint32_t timeout, uint32_t stale, uint32_t &out) {
+    if (phase == 0) return false;
+    if (phase == 3) { out = uint32_t(now - ended) > stale ? 0 : width; reset(); return true; }
+    if (uint32_t(now - started) >= timeout) { out = 0; reset(); return true; }
+    return false;
+  }
+};
+
+static EchoCapture echoCapture;
 static void IRAM_ATTR echoEdge() {
   echoCapture.edge(micros(),(GPI & (1UL<<PIN_SENSOR_ECHO))!=0,SENSOR_TIMEOUT_US);
 }
@@ -136,15 +152,6 @@ bool pollDistanceCM(float &distanceCm) {
   if(pendingCount && elapsed>500UL)pendingCount=0;
   if(hasPing && elapsed<SENSOR_SAMPLE_GAP_MS)return false;
   startPing();return false;
-}
-float readDistanceCM() {
-  discardPartial();float value=-1.0f;
-  const uint32_t started=millis();
-  while(!pollDistanceCM(value)) {
-    if(millis()-started>1500UL) { discardPartial();latestKind=ReadingKind::Timeout;return -1.0f; }
-    delay(1);
-  }
-  return value;
 }
 
 } // namespace Sensor

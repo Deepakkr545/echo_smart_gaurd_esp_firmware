@@ -5,7 +5,7 @@
 */
 
 #include "calibration.h"
-#include "esg_alarm_policy.h"
+#include "alarm_policy.h"
 #include "config.h"
 #include "sensor.h"
 #include <time.h>
@@ -56,21 +56,6 @@ static bool finishCalibration(Settings &settings, const float *samples, int vali
   const bool saved = Storage::save(settings);
   Serial.printf("[CALIBRATION] SUCCESS. Wall=%.1f cm, Trigger=%.1f cm.\n", wallDistance, triggerDistance);
   return saved;
-}
-
-bool run(Settings &settings, void (*progressCallback)(int percent)) {
-  Serial.println(F("[CALIBRATION] Starting. Ensure no-movement."));
-  float samples[CALIBRATION_SAMPLE_COUNT];
-  int validCount = 0;
-
-  for (int i = 0; i < CALIBRATION_SAMPLE_COUNT; i++) {
-    const float reading = Sensor::readDistanceCM();
-    if (reading > 0) samples[validCount++] = reading;
-    const int pct = ((i + 1) * 100) / CALIBRATION_SAMPLE_COUNT;
-    Serial.printf("[CALIBRATION] Progress: %d%%\n", pct);
-    if (progressCallback != nullptr) progressCallback(pct);
-  }
-  return finishCalibration(settings, samples, validCount);
 }
 
 static struct {

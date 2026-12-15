@@ -59,7 +59,9 @@ namespace WiFiManager {
   // trigger (Serial command / long button press). Once in this mode,
   // retry() will NOT automatically leave it — only a reboot (with the
   // saved credentials) returns to normal station-mode retrying.
-  void forceAccessPoint();
+  void forceAccessPoint(bool recovery = false);
+  bool isRecoveryMode();
+  void markWifiPending();
 
   // True if currently connected to a router in Station Mode.
   bool isConnected();

@@ -1,5 +1,5 @@
 #include "stats.h"
-#include "esg_alarm_policy.h"
+#include "alarm_policy.h"
 #include "config.h"
 #include <time.h>
 #include <limits.h>
@@ -125,8 +125,6 @@ uint64_t getDetectionEligibleTimeMs() { return eligibleMs; }
 uint64_t getPauseTimeMs() { return pauseMs; }
 uint64_t getEstopTimeMs() { return estopMs; }
 uint64_t getLongestArmedMs() { return longestArmedMs; }
-unsigned long getWifiConnectedSinceMillis() { return wifiConnectedSince; }
-unsigned long getLastReconnectMillis() { return lastReconnect; }
 
 void resetAll() {
   minDist = -1; maxDist = -1; avgAccum = 0; avgCount = 0;
