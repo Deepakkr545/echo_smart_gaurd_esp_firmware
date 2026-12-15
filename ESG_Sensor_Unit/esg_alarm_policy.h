@@ -12,14 +12,16 @@ inline uint32_t deadline(uint32_t now, uint32_t delayMs) {
 }
 struct Detection {
   uint8_t count = 0;
+  uint8_t invalidStreak = 0;
   bool latched = false, sustained = false, tracking = false;
   uint32_t since = 0;
-  void reset() { count=0; latched=false; sustained=false; tracking=false; since=0; }
-  // Invalid echoes are not confirmations or proof of departure. Retain
-  // the episode latch until a valid out-of-zone reading or mode reset.
+  void reset() { count=0; invalidStreak=0; latched=false; sustained=false; tracking=false; since=0; }
+  // Tolerate 1 transient missed echo without clearing streak; reset on 2+
+  // consecutive invalid readings or any valid out-of-zone reading.
   bool sample(bool enabled, bool valid, bool inside, uint8_t required) {
     if (!enabled) { reset(); return false; }
-    if (!valid) { count=0; tracking=false; return false; }
+    if (!valid) { if (++invalidStreak >= 2) { count=0; tracking=false; } return false; }
+    invalidStreak = 0;
     if (!inside) { reset(); return false; }
     if (count < required) ++count;
     if (latched || count < required) return false;

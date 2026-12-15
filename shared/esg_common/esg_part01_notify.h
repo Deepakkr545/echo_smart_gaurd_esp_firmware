@@ -8,7 +8,7 @@
 #include <new>
 namespace EsgP01Notify {
 inline String encode(const String &raw) {
-  String out; const char hex[] = "0123456789ABCDEF";
+  String out; out.reserve(raw.length() * 2); const char hex[] = "0123456789ABCDEF";
   for (unsigned i=0; i<raw.length(); ++i) {
     const uint8_t c=static_cast<uint8_t>(raw[i]);
     if ((c>='a'&&c<='z')||(c>='A'&&c<='Z')||(c>='0'&&c<='9')||c=='-'||c=='_'||c=='.'||c=='~') out+=char(c);
@@ -31,7 +31,7 @@ inline EsgDelivery::Outcome sendOne(const String &token,const String &chat,const
   const String path=String("/bot")+token+"/sendMessage?chat_id="+encode(chat)+"&text="+encode(text);
   // Allocate and validate the bounded response buffer before sending any bytes.
   // A complete Content-Length/chunked response is required; do not replay ambiguous sends.
-  constexpr size_t cap=4096;
+  constexpr size_t cap=1536;
   if(ESP.getFreeHeap()<cap+1800) { client.stop(); return Outcome::NotSent; }
   std::unique_ptr<char[]> buffer(new(std::nothrow) char[cap]);
   std::unique_ptr<EsgDelivery::Response> response(buffer ? new(std::nothrow) EsgDelivery::Response(buffer.get(),cap) : nullptr);

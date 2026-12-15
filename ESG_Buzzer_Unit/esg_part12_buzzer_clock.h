@@ -29,6 +29,7 @@ static void extend(uint32_t remaining) {
   noInterrupts();clock.extend(micros(),remaining);interrupts();
 }
 static void mute(bool value) {
+  if (clock.muted == value) return;
   noInterrupts();clock.muted=value;service();interrupts();
 }
 static bool running() {

@@ -1136,7 +1136,7 @@ void begin() {
 void loadInto(Settings &s) {
   memset(&s,0,sizeof(s));
   const auto state=configRecord.read(s);
-  if(state==Esg18::ReadResult::Valid && memcmp(s.magic,STORAGE_MAGIC,4)==0 && s.version==STORAGE_VERSION && s.checksum==checksumOf(s))return;
+  if(state==Esg18::ReadResult::Valid && memcmp(s.magic,STORAGE_MAGIC,4)==0 && s.version==STORAGE_VERSION && s.checksum==checksumOf(s)){EEPROM.end();return;}
   if(state!=Esg18::ReadResult::Missing){
     recoveryRequired=true;Serial.println(F("[STORAGE] Authoritative record inaccessible/invalid; no stale EEPROM fallback"));defaultsInto(s);return;
   }
@@ -1144,10 +1144,12 @@ void loadInto(Settings &s) {
   // First upgrade only: prefer valid EEPROM over the former pre-commit backup.
   if(memcmp(s.magic,STORAGE_MAGIC,4)==0 && s.version==STORAGE_VERSION && s.checksum==checksumOf(s)){
     if(!configRecord.commit(s)){writesBlocked=true;Serial.println(F("[STORAGE] Migration failed; persistence blocked"));}
+    EEPROM.end();
     return;
   }
   if(journal.recover(s) && memcmp(s.magic,STORAGE_MAGIC,4)==0 && s.version==STORAGE_VERSION && s.checksum==checksumOf(s)){
     if(!configRecord.commit(s)){writesBlocked=true;Serial.println(F("[STORAGE] Legacy backup migration failed; persistence blocked"));}
+    EEPROM.end();
     return;
   }
   bool blank=true;
@@ -1155,6 +1157,7 @@ void loadInto(Settings &s) {
   if(!blank){recoveryRequired=true;Serial.println(F("[STORAGE] Unknown legacy record; physical recovery required"));defaultsInto(s);return;}
   defaultsInto(s);
   if(!save(s)){recoveryRequired=true;Serial.println(F("[STORAGE] Defaults not persisted"));}
+  if(!recoveryRequired)EEPROM.end();
 }
 
 Settings load() {

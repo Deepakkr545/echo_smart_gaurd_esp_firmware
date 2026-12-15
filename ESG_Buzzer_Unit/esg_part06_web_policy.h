@@ -60,7 +60,7 @@ template<class Server> bool streamGzipHtml(Server &s, const uint8_t *gz, size_t 
   s.send(200, F("text/html; charset=utf-8"), F(""));
   auto client = s.client();
   client.setNoDelay(true);
-  uint8_t buf[1024];
+  uint8_t buf[512];
   size_t offset = 0;
   const uint32_t started = millis();
   while (offset < total) {

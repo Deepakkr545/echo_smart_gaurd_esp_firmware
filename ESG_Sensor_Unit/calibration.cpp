@@ -20,24 +20,21 @@ static bool finishCalibration(Settings &settings, const float *samples, int vali
     return false;
   }
 
-  float sum = 0;
-  for (int i = 0; i < validCount; i++) sum += samples[i];
-  const float mean = sum / validCount;
-
-  float varianceSum = 0;
-  for (int i = 0; i < validCount; i++) {
-    const float diff = samples[i] - mean;
-    varianceSum += diff * diff;
+  float sorted[CALIBRATION_SAMPLE_COUNT];
+  const int n = validCount <= CALIBRATION_SAMPLE_COUNT ? validCount : CALIBRATION_SAMPLE_COUNT;
+  for (int i = 0; i < n; i++) sorted[i] = samples[i];
+  for (int i = 1; i < n; i++) {
+    const float key = sorted[i];
+    int j = i - 1;
+    while (j >= 0 && sorted[j] > key) { sorted[j + 1] = sorted[j]; j--; }
+    sorted[j + 1] = key;
   }
-  const float stdDev = sqrt(varianceSum / validCount);
-
+  const int trim = n >= 10 ? (n / 10) : 0;
   float filteredSum = 0;
   int filteredCount = 0;
-  for (int i = 0; i < validCount; i++) {
-    if (fabs(samples[i] - mean) <= (2.0f * stdDev) || stdDev < 0.001f) {
-      filteredSum += samples[i];
-      filteredCount++;
-    }
+  for (int i = trim; i < n - trim; i++) {
+    filteredSum += sorted[i];
+    filteredCount++;
   }
   if (filteredCount == 0) {
     Serial.println(F("[CALIBRATION] FAILED — no stable readings after outlier rejection."));

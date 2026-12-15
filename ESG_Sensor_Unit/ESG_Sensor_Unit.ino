@@ -80,13 +80,31 @@ unsigned long lastAliveSaveMillis = 0;  // Throttles periodic diagnostics EEPROM
 #include "esg_ota_public_key.h"
 #include <Updater.h>
 #include <WiFiClientSecureBearSSL.h>
-static BearSSL::PublicKey esgOtaKey(ESG_OTA_PUBLIC_KEY);
+static BearSSL::PublicKey esgOtaKey;
 static BearSSL::HashSHA256 esgOtaHash;
 static BearSSL::SigningVerifier esgOtaVerifier(&esgOtaKey);
 #endif
 
+static bool esgBootStreakCleared = false;
+static bool esgCheckBootStreak() {
+  uint8_t streak = 0;
+  if (LittleFS.exists("/esg-boot-streak")) {
+    File f = LittleFS.open("/esg-boot-streak", "r");
+    if (f) { streak = (uint8_t)f.read(); f.close(); }
+  }
+  if (streak >= 2) {
+    LittleFS.remove("/esg-boot-streak");
+    esgBootStreakCleared = true;
+    return true;
+  }
+  File f = LittleFS.open("/esg-boot-streak", "w");
+  if (f) { f.write((uint8_t)(streak + 1)); f.close(); }
+  return false;
+}
+
 void setup() {
 #if __has_include("esg_ota_public_key.h")
+  { String pem(FPSTR(ESG_OTA_PUBLIC_KEY)); esgOtaKey.parse(pem.c_str()); }
   Update.installSignature(&esgOtaHash, &esgOtaVerifier);
 #endif
   Serial.begin(SERIAL_BAUD_RATE);
@@ -163,6 +181,10 @@ void setup() {
   Serial.println(armed ? "[MAIN] System armed" : "[MAIN] System disarmed");
 
   WiFiManager::begin(settings);
+  if (esgCheckBootStreak()) {
+    Serial.println(F("[RECOVERY] Rapid power-cycle detected — forcing AP setup mode"));
+    WiFiManager::forceAccessPoint();
+  }
 
   if (!Esg13Direct::enabled()) DashboardServer::begin(&settings, &armed, &armedByNightMode, &lastDistanceCm,
                           &emergencyStopActive, &emergencyStopStartMillis, &muteStartMillis);
@@ -288,6 +310,10 @@ void loop() {
   // click landing during one of those checks would sit queued for
   // seconds before being handled — this is what caused the inconsistent
   // "sometimes fast, sometimes slow" button response.
+  if (!esgBootStreakCleared && millis() >= 12000UL) {
+    esgBootStreakCleared = true;
+    LittleFS.remove("/esg-boot-streak");
+  }
   if (!Esg13Direct::enabled()) DashboardServer::handleClient();
   // --- Diagnostics: mark this session's start once NTP time is known,
   // and periodically save "last alive" so next boot can show an
