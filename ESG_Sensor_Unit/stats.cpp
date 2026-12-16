@@ -26,8 +26,6 @@ static uint64_t armedDurationMs = 0, longestArmedMs = 0, eligibleMs=0;
 static bool wasEligible=false;
 static bool wasArmed = false;
 
-static unsigned long wifiConnectedSince = 0, lastReconnect = 0;
-
 static void checkDayRollover() {
   time_t t = time(nullptr);
   if (t < 100000) return; // not synced yet
@@ -97,12 +95,6 @@ void recordState(bool armed, bool muted, bool estopActive, bool detectionEligibl
 void recordIntrusion() { checkDayRollover(); todayIntrusions++; }
 void recordAlertSent() { checkDayRollover(); todayAlerts++; }
 
-void recordWifiConnected() {
-  unsigned long now = millis();
-  if (wifiConnectedSince == 0) wifiConnectedSince = now;
-  lastReconnect = now;
-}
-
 float getMinDistanceToday() { return minDist; }
 float getMaxDistanceToday() { return maxDist; }
 float getAvgDistanceToday() { return avgCount > 0 ? avgAccum / avgCount : -1; }
@@ -125,19 +117,5 @@ uint64_t getDetectionEligibleTimeMs() { return eligibleMs; }
 uint64_t getPauseTimeMs() { return pauseMs; }
 uint64_t getEstopTimeMs() { return estopMs; }
 uint64_t getLongestArmedMs() { return longestArmedMs; }
-
-void resetAll() {
-  minDist = -1; maxDist = -1; avgAccum = 0; avgCount = 0;
-  lastDay = -1;
-  todayIntrusions = 0; todayAlerts = 0;
-  invalidStreak = 0; validStreak = 0;
-  lastReadingMillis = 0; seenReading=false; readingRateHz = 0;
-  lastDistinctValue = -1; sameValueStreakStart = 0; frozenFlag = false;
-  lastTickMillis = millis();
-  protectionMs = 0; pauseMs = 0; estopMs = 0; eligibleMs=0; wasEligible=false;
-  armedDurationMs = 0; longestArmedMs = 0; wasArmed = false;
-  wifiConnectedSince = 0; lastReconnect = 0;
-  Serial.println(F("[STATS] All counters cleared (factory reset)."));
-}
 
 }

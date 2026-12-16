@@ -1,229 +1,80 @@
-#include "network_recovery.h"
-#include "live_config_guard.h"
 #include "wifi.h"
+#include "config.h"
+#include "esg_peer_protocol.h"
+#include "live_config_guard.h"
+#include "network_recovery.h"
 #include "setup_code.h"
 #include "storage_atomic.h"
-#include "config.h"
 #include <ESP8266WiFi.h>
-#include "esg_peer_protocol.h"
 
 namespace WiFiManager {
 
 static Mode currentMode = MODE_CONNECTING;
-static bool recoveryAp = false;
-static bool pendingWifiVerify = false;
-static uint32_t pendingWifiStart = 0;
-static uint32_t directAttemptAt = 0, directLinkAt = 0;
+static bool recovery = false;
+static bool verifyingNewWifi = false;
+static uint32_t verifyStartedAt = 0;
 static Esg14Policy::Loss routerLoss;
-static uint32_t autoDirectAt=0, routerProbeAt=0;
-static bool probeFromLinked=false;
-static const uint8_t *selectedDirectKey=nullptr;
-static const uint8_t *directKey() {
-#if 1
-  if(Esg13Direct::enabled())return EsgRuntime::peerCount()==1?EsgRuntime::peer(0)->key:nullptr;
-  return selectedDirectKey;
-#else
-  return nullptr;
-#endif
-}
-static const uint8_t *keyForDirectLabel(const String &label){
-#if 1 && 1
-  return EsgPeer::keyFor(label);
-#else
-  (void)label;return nullptr;
-#endif
-}
-static const uint8_t *firstConfiguredKey(const Settings &settings){
-  const uint8_t *first=nullptr;
-  for(int i=0;i<MAX_BUZZER_UNITS;++i){
-    if(!settings.buzzerIps[i][0])continue;
-    const uint8_t *key=keyForDirectLabel(settings.buzzerIps[i]);
-    if(!key)return nullptr;
-    for(int j=0;j<i;++j)if(settings.buzzerIps[j][0] && memcmp(key,keyForDirectLabel(settings.buzzerIps[j]),32)==0)return nullptr;
-    if(!first)first=key;
-  }
-  return first;
-}
-bool selectDirectPeer(const String &label){
-  if(!Esg14::active() || Esg14::probing())return false;
-  const uint8_t *key=keyForDirectLabel(label);
-  if(!key || !Esg14::eligible(key))return false;
-  if(selectedDirectKey!=key){
-    selectedDirectKey=key;autoDirectAt=millis();currentMode=MODE_CONNECTING;
-    Esg14::directStation(key);return false;
-  }
-  return Esg13Direct::linked(key);
-}
-static void directStation() {
-  directAttemptAt=millis(); currentMode=MODE_CONNECTING;
-  if(Esg13Direct::station(directKey())) Serial.println(F("[DIRECT BENCH] Connecting to provisioned peer; Internet unavailable"));
-  else Serial.println(F("[DIRECT BENCH] Provisioning or DHCP configuration rejected"));
-}
-// Retry timing is owned by EsgConnectivity.
+static uint32_t directAttemptAt = 0, routerProbeAt = 0;
+static bool probeFromLinked = false;
+static const uint8_t *directKey = nullptr;
 
-// How often to retry the saved network while disconnected. Deliberately
-// not too aggressive — this device may sit disconnected for hours during
-// a real power cut (running on an inverter while the router itself is
-// down), so there's no benefit to hammering WiFi.begin() every few
-// seconds; it just wastes power and floods the log.
-// Bounded station retry with association/DHCP grace.
+bool inSetupMode() { return currentMode == MODE_ACCESS_POINT; }
+bool recoveryOpen() { return recovery; }
+bool isSetupRequest(const IPAddress &local) {
+  return (inSetupMode() || recovery) && local == WiFi.softAPIP() && EsgSetup::withinWindow();
+}
 
-static void attemptConnect(const Settings &settings, bool waitAtBoot = false) {
-  Serial.print(F("[WIFI] Attempting to connect to saved network: "));
-  Serial.println(settings.wifiSSID);
-
+static void attemptConnect(const Settings &settings) {
+  Serial.print(F("[WIFI] Connecting to ")); Serial.println(settings.extra.wifiSSID);
   WiFi.persistent(false);
-  WiFi.mode(WIFI_STA);
-  const bool esgDhcpEnabled = WiFi.config(IPAddress(0,0,0,0), IPAddress(0,0,0,0), IPAddress(0,0,0,0));
-  Serial.printf("[ESG-NET] DHCP configuration: %s\n", esgDhcpEnabled ? "OK" : "FAILED");
-  // Disables the ESP8266's WiFi modem-sleep power-saving mode. With it
-  // left at its default, the radio periodically powers its receiver down
-  // between a router's DTIM beacons to save power — on some routers
-  // (heavy traffic shaping, 2.4/5GHz band-steering, or just a busy
-  // network), the ESP can miss enough beacons that it briefly believes
-  // the router disconnected, even though nothing is actually wrong. This
-  // is the most common real cause of a device flapping "unreachable" for
-  // under a minute and then recovering on its own. WIFI_NONE_SLEEP trades
-  // a small amount of extra power draw for a meaningfully more stable
-  // connection — worth it for a security device that's mains-powered
-  // anyway.
-  WiFi.setSleepMode(WIFI_NONE_SLEEP);
-  EsgConnectivity::prepare(settings.wifiSSID);
+  WiFi.mode(recovery ? WIFI_AP_STA : WIFI_STA);
+  WiFi.config(IPAddress(0, 0, 0, 0), IPAddress(0, 0, 0, 0), IPAddress(0, 0, 0, 0)); // DHCP
+  WiFi.setSleepMode(WIFI_NONE_SLEEP); // modem sleep causes short false disconnects
+  EsgConnectivity::prepare(settings.extra.wifiSSID);
   WiFi.setAutoReconnect(true);
-  WiFi.begin(settings.wifiSSID, settings.wifiPassword);
-
-  unsigned long startAttempt = millis();
-  while (waitAtBoot && !EsgConnectivity::hasLease() &&
-         (millis() - startAttempt) < WIFI_CONNECT_TIMEOUT_MS) {
-    delay(300);
-    Serial.print(F("."));
-  }
-  Serial.println();
-
-  if (EsgConnectivity::hasLease()) {
-    currentMode = MODE_STATION;
-    Serial.print(F("[WIFI] Connected. IP address: "));
-    Serial.println(WiFi.localIP());
-  } else {
-    currentMode = MODE_CONNECTING;
-    Serial.println(F("[WIFI] Not connected yet — will keep retrying in the background (no auto-AP-mode)."));
-  }
-
+  WiFi.begin(settings.extra.wifiSSID, settings.wifiPassword);
+  currentMode = MODE_CONNECTING;
 }
 
-void begin(const Settings &settings) {
-  if(Esg13Direct::enabled()){directStation();return;}
-  recoveryAp = false;
-  bool hasSavedCreds = (strlen(settings.wifiSSID) > 0);
-
-  if (!hasSavedCreds) {
-    Serial.println(F("[WIFI] No saved SSID — going straight to Access Point mode."));
-    forceAccessPoint(true);
-    return;
+static bool startHotspot(WiFiMode_t mode) {
+  WiFi.persistent(false);
+  WiFi.mode(mode);
+  const String name = String(F(WIFI_AP_SSID "-")) + String(ESP.getChipId(), HEX);
+  if (WiFi.softAP(name.c_str(), WIFI_AP_PASSWORD)) {
+    Serial.print(F("[WIFI] Setup hotspot: ")); Serial.println(name);
+    return true;
   }
-
-  pendingWifiVerify = Esg18::flagExists("/esg-wifi-pending");
-  if (pendingWifiVerify) pendingWifiStart = millis();
-
-  attemptConnect(settings, false);
+  Serial.println(F("[WIFI] Setup hotspot could not start"));
+  return false;
 }
 
-void retry(Settings &settings, bool safeRouterProbe, bool deliveryPending) {
-  if (!pendingWifiVerify && !Esg13Direct::enabled() && currentMode!=MODE_ACCESS_POINT && settings.wifiSSID[0]) {
-    const uint8_t *first=firstConfiguredKey(settings);
-    if(!Esg14::active())selectedDirectKey=first;
-    const uint32_t now=millis();
-    if(first && Esg14::eligible(directKey()) && EsgRuntime::peerCount()==1) {
-      if(Esg14::active()) {
-        if(Esg14::probing()) {
-          if(EsgConnectivity::hasLease() && WiFi.SSID()==settings.wifiSSID) {
-            Esg14::active()=false;Esg14::probing()=false;routerLoss=Esg14Policy::Loss();currentMode=MODE_STATION;
-            Serial.println(F("[HANDOVER] Router DHCP restored"));return;
-          }
-          if(deliveryPending || (probeFromLinked && !safeRouterProbe) || Esg14Policy::elapsed(now,routerProbeAt,Esg14Policy::probeWindowMs)) {
-            Esg14::probing()=false;autoDirectAt=now;currentMode=MODE_CONNECTING;Esg14::directStation(directKey());
-          }
-          return;
-        }
-        const bool linked=Esg13Direct::linked(directKey());
-        currentMode=linked?MODE_STATION:MODE_CONNECTING;
-        if(!deliveryPending && Esg14Policy::probeAllowed(linked,safeRouterProbe,now,routerProbeAt)) {
-          routerProbeAt=now;probeFromLinked=linked;Esg14::probing()=true;attemptConnect(settings,false);return;
-        }
-        if(!linked && Esg14Policy::elapsed(now,autoDirectAt,Esg14Policy::directRetryMs)) {
-          autoDirectAt=now;Esg14::directStation(directKey());
-        }
-        return;
-      }
-      const bool routerLease=EsgConnectivity::hasLease() && WiFi.SSID()==settings.wifiSSID;
-      if(routerLoss.due(now,routerLease) && !EsgConnectivity::state().scanning) {
-        Esg14::active()=true;Esg14::probing()=false;autoDirectAt=routerProbeAt=now;currentMode=MODE_CONNECTING;
-        Esg14::directStation(directKey());Serial.println(F("[HANDOVER] Router unavailable; private peer connection requested"));return;
-      }
-    } else if(Esg14::active()) {
-      Esg14::active()=false;Esg14::probing()=false;attemptConnect(settings,false);return;
-    }
-  }
-  if(Esg13Direct::enabled()) {
-    if(EsgConnectivity::hasLease()) {
-      if(currentMode==MODE_STATION && millis()-directLinkAt<250UL)return;
-      directLinkAt=millis();
-      if(Esg13Direct::linked(directKey())){currentMode=MODE_STATION;return;}
-    }
-    currentMode=MODE_CONNECTING;
-    if(millis()-directAttemptAt>=15000UL)directStation();
-    return;
-  }
-  if (currentMode == MODE_ACCESS_POINT) return; // manual override — never auto-leave this
+static void enterSetupMode(bool claimed) {
+  EsgDirect::active() = EsgDirect::probing() = false;
+  recovery = verifyingNewWifi = false;
+  currentMode = startHotspot(WIFI_AP) ? MODE_ACCESS_POINT : MODE_CONNECTING;
+  // A claimed unit accepts only its owner, so it does not need a time limit.
+  EsgSetup::begin(claimed ? 0x7fffffffUL : EsgSetup::FreshWindowMs);
+}
 
-  if (currentMode == MODE_STATION && !EsgConnectivity::hasLease()) {
-    // Was connected, just dropped — fall through to retry logic below
-    // rather than waiting a full retry interval to notice.
-    currentMode = MODE_CONNECTING;
-    Serial.println(F("[WIFI] Connection dropped — will retry."));
-  }
+void openRecovery() {
+  if (inSetupMode() || recovery) return;
+  if (EsgDirect::active()) WiFi.disconnect(false);
+  if (!startHotspot(WIFI_AP_STA)) { WiFi.mode(WIFI_STA); return; }
+  recovery = true;
+  EsgSetup::begin(EsgSetup::RecoveryWindowMs);
+}
+static void serviceRecovery() {
+  if (!recovery || EsgSetup::withinWindow()) return;
+  recovery = false;
+  WiFi.softAPdisconnect(true);
+  WiFi.mode(WIFI_STA);
+  Serial.println(F("[WIFI] Setup hotspot closed"));
+}
 
-  if (EsgConnectivity::hasLease()) {
-    currentMode = MODE_STATION;
-    if (pendingWifiVerify) {
-      pendingWifiVerify = false;
-      Esg18::flagClear("/esg-wifi-pending");
-      Esg18::clearWifiBackup();
-      Serial.println(F("[WIFI] New Wi-Fi credentials confirmed."));
-    }
-    return;
-  }
-  if (pendingWifiVerify && uint32_t(millis() - pendingWifiStart) >= 45000UL) {
-    if (!safeRouterProbe || deliveryPending) return;
-    Esg18::WifiBackup backup{};
-    if (Esg18::readWifiBackup(backup)) {
-      Esg17::LiveConfigGuard<Settings> guard(settings);
-      if (guard.ready()) {
-        memcpy(settings.wifiSSID, backup.ssid, sizeof(backup.ssid));
-        memcpy(settings.wifiPassword, backup.password, sizeof(backup.password));
-        if (Storage::save(settings)) {
-          guard.commit();
-          if (Esg18::clearWifiBackup()) {
-            pendingWifiStart = millis();
-            attemptConnect(settings, false);
-            return;
-          }
-        }
-      }
-    }
-    pendingWifiVerify = false;
-    Esg18::flagClear("/esg-wifi-pending");
-    Serial.println(F("[WIFI] Newly configured Wi-Fi failed — auto-returning to setup AP."));
-    forceAccessPoint(true);
-    return;
-  }
-  if (currentMode == MODE_STATION) return;
-
-  if (strlen(settings.wifiSSID) == 0) return; // nothing to retry with
-
-  if (!EsgConnectivity::shouldRetryStation()) return;
-
-  Serial.println(F("[WIFI] Retrying connection..."));
+void begin(Settings &settings) {
+  if (!settings.extra.wifiSSID[0]) { enterSetupMode(settings.extra.claimed || Storage::needsRecovery()); return; }
+  verifyingNewWifi = Esg18::flagExists("/esg-wifi-pending");
+  verifyStartedAt = millis();
   attemptConnect(settings);
 }
 
@@ -231,67 +82,135 @@ bool markWifiPending(const char *previousSsid, const char *previousPassword) {
   return Esg18::stageWifi(previousSsid, previousPassword);
 }
 
-bool isRecoveryMode() { return currentMode == MODE_ACCESS_POINT && recoveryAp; }
+// ---- Private link to a Buzzer while the router is down ----------------------
+static const uint8_t *keyForLabel(const char *label) {
+  const auto *p = EsgRuntime::peerByLabel(String(label));
+  return p ? p->key : nullptr;
+}
+static const uint8_t *firstTarget(const Settings &settings) {
+  for (const auto &label : settings.buzzerIps) {
+    const uint8_t *key = label[0] ? keyForLabel(label) : nullptr;
+    if (key && EsgDirect::eligible(key)) return key;
+  }
+  return nullptr;
+}
+static void joinPeer() {
+  directAttemptAt = millis();
+  currentMode = MODE_CONNECTING;
+  EsgDirect::station(directKey, recovery);
+}
+bool selectDirectPeer(const String &label) {
+  if (!EsgDirect::active() || EsgDirect::probing()) return false;
+  const uint8_t *key = keyForLabel(label.c_str());
+  if (!key || !EsgDirect::eligible(key)) return false;
+  if (directKey != key) { directKey = key; joinPeer(); return false; }
+  return EsgDirect::linked(key);
+}
+// Returns true when the private link is in charge of the radio.
+static bool serviceDirectLink(const Settings &settings, bool idle, bool deliveryPending) {
+  const uint32_t now = millis();
+  const uint8_t *first = firstTarget(settings);
+  if (!first || verifyingNewWifi) {
+    if (!EsgDirect::active()) return false;
+    EsgDirect::active() = EsgDirect::probing() = false;
+    attemptConnect(settings);
+    return true;
+  }
+  if (!EsgDirect::active()) {
+    directKey = first;
+    const bool lease = EsgConnectivity::hasLease() && WiFi.SSID() == settings.extra.wifiSSID;
+    if (!routerLoss.due(now, lease) || EsgConnectivity::state().scanning) return false;
+    EsgDirect::active() = true; EsgDirect::probing() = false;
+    routerProbeAt = now;
+    joinPeer();
+    Serial.println(F("[HANDOVER] Router unavailable; joining the linked Buzzer"));
+    return true;
+  }
+  if (EsgDirect::probing()) {
+    if (EsgConnectivity::hasLease() && WiFi.SSID() == settings.extra.wifiSSID) {
+      EsgDirect::active() = EsgDirect::probing() = false;
+      routerLoss = Esg14Policy::Loss();
+      currentMode = MODE_STATION;
+      Serial.println(F("[HANDOVER] Router is back"));
+    } else if (deliveryPending || (probeFromLinked && !idle) || Esg14Policy::elapsed(now, routerProbeAt, Esg14Policy::probeWindowMs)) {
+      EsgDirect::probing() = false;
+      joinPeer();
+    }
+    return true;
+  }
+  const bool linked = EsgDirect::linked(directKey);
+  currentMode = linked ? MODE_STATION : MODE_CONNECTING;
+  if (!deliveryPending && Esg14Policy::probeAllowed(linked, idle, now, routerProbeAt)) {
+    routerProbeAt = now; probeFromLinked = linked;
+    EsgDirect::probing() = true;
+    attemptConnect(settings);
+  } else if (!linked && Esg14Policy::elapsed(now, directAttemptAt, Esg14Policy::directRetryMs)) {
+    joinPeer();
+  }
+  return true;
+}
 
-void forceAccessPoint(bool recovery) {
-  Esg14::active()=false;Esg14::probing()=false;routerLoss=Esg14Policy::Loss();
-  if(Esg13Direct::enabled()){Serial.println(F("[DIRECT BENCH] Setup AP disabled; restore normal firmware for setup"));return;}
-  Serial.println(F("[WIFI] Starting setup Access Point mode."));
-  recoveryAp = recovery;
-  pendingWifiVerify = false;
+// ---- New Wi-Fi details are kept only after they have worked ------------------
+static void rollbackNewWifi(Settings &settings) {
+  verifyingNewWifi = false;
+  Esg18::WifiBackup previous{};
+  const bool havePrevious = Esg18::readWifiBackup(previous);
+  if (!havePrevious) previous = Esg18::WifiBackup{};
+  Esg17::LiveConfigGuard<Settings> guard(settings);
+  if (!guard.ready()) { verifyingNewWifi = true; return; }
+  memcpy(settings.extra.wifiSSID, previous.ssid, sizeof(previous.ssid));
+  memcpy(settings.wifiPassword, previous.password, sizeof(previous.password));
+  if (!Storage::save(settings)) { verifyingNewWifi = true; verifyStartedAt = millis(); return; }
+  guard.commit();
+  Esg18::clearWifiBackup();
   Esg18::flagClear("/esg-wifi-pending");
-  WiFi.persistent(false);
-  WiFi.mode(WIFI_AP);
-  const String setupSsid = String(WIFI_AP_SSID) + "-" + String(ESP.getChipId(), HEX);
-  bool apOk = WiFi.softAP(setupSsid.c_str(), WIFI_AP_PASSWORD);
-  if (apOk) EsgSetupCode::begin();
-
-  currentMode = apOk ? MODE_ACCESS_POINT : MODE_CONNECTING;
-
-  if (apOk) {
-#if 1 && 1
-    Serial.println(F("[SETUP] App claim available for 10 minutes on unconfigured device"));
-#else
-    Serial.println(F("[SETUP] Public build: private sketch required for pairing"));
-#endif
-    Serial.print(F("[WIFI] Access Point started. SSID: "));
-    Serial.print(setupSsid);
-    Serial.println();
-    Serial.print(F("[WIFI] Connect to it, then browse to: "));
-    Serial.println(WiFi.softAPIP());
+  if (havePrevious) {
+    Serial.println(F("[WIFI] New Wi-Fi did not work; using the previous one"));
+    attemptConnect(settings);
   } else {
-    Serial.println(F("[WIFI] ERROR: Failed to start Access Point. Device is unreachable over WiFi."));
+    Serial.println(F("[WIFI] New Wi-Fi did not work; returning to setup"));
+    enterSetupMode(settings.extra.claimed);
   }
 }
 
+void retry(Settings &settings, bool idle, bool deliveryPending) {
+  serviceRecovery();
+  if (inSetupMode() || !settings.extra.wifiSSID[0]) return;
+  // Searching for a network would drop the phone from the hotspot.
+  if (recovery && !EsgConnectivity::hasLease() && WiFi.softAPgetStationNum() > 0 && !deliveryPending) return;
+  if (serviceDirectLink(settings, idle, deliveryPending)) return;
+
+  if (EsgConnectivity::hasLease()) {
+    currentMode = MODE_STATION;
+    if (verifyingNewWifi) {
+      verifyingNewWifi = false;
+      Esg18::flagClear("/esg-wifi-pending");
+      Esg18::clearWifiBackup();
+      Serial.println(F("[WIFI] New Wi-Fi confirmed"));
+    }
+    return;
+  }
+  if (currentMode == MODE_STATION) {
+    currentMode = MODE_CONNECTING;
+    Serial.println(F("[WIFI] Connection lost; retrying"));
+  }
+  if (verifyingNewWifi && uint32_t(millis() - verifyStartedAt) >= 45000UL) {
+    if (idle && !deliveryPending) rollbackNewWifi(settings);
+    return;
+  }
+  if (EsgConnectivity::shouldRetryStation()) attemptConnect(settings);
+}
+
+// ---- Status -----------------------------------------------------------------
 bool isConnected() {
-  if(Esg14::active())return !Esg14::probing() && Esg13Direct::linked(directKey());
-  if(Esg13Direct::enabled())return currentMode==MODE_STATION && EsgConnectivity::hasLease();
-  return (currentMode == MODE_STATION) && (EsgConnectivity::hasLease());
+  if (EsgDirect::active()) return !EsgDirect::probing() && EsgDirect::linked(directKey);
+  return currentMode == MODE_STATION && EsgConnectivity::hasLease();
 }
-
-Mode getMode() {
-  return currentMode;
-}
-
+Mode getMode() { return currentMode; }
 String getIPAddress() {
-  if(Esg14::active())return String(); // no app/dashboard address on private direct link
-  if (currentMode == MODE_STATION) {
-    return WiFi.localIP().toString();
-  } else if (currentMode == MODE_ACCESS_POINT) {
-    return WiFi.softAPIP().toString();
-  }
-  return ""; // MODE_CONNECTING — nothing to show yet
+  if (currentMode == MODE_STATION) return WiFi.localIP().toString();
+  return inSetupMode() ? WiFi.softAPIP().toString() : String();
 }
-
-int getRSSI() {
-  if (currentMode == MODE_STATION) {
-    return WiFi.RSSI();
-  }
-  return 0;
-}
-
-String getMacAddress() { return WiFi.macAddress(); }
-int getChannel() { return WiFi.channel(); }
+int getRSSI() { return currentMode == MODE_STATION ? WiFi.RSSI() : 0; }
 
 } // namespace WiFiManager

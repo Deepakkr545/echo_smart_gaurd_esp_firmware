@@ -1,14 +1,10 @@
 #ifndef NOTIFY_H
 #define NOTIFY_H
 #include <Arduino.h>
-#include "storage.h"
+#include "state.h"
 
 namespace Notify {
-  // Pointers mirror DashboardServer::begin() — lets the /status Telegram
-  // command build a full report without duplicating main.ino's state.
-  void begin(Settings *settingsPtr, bool *armedPtr, float *lastDistanceCmPtr,
-             bool *emergencyStopActivePtr, unsigned long *emergencyStopStartMillisPtr,
-             unsigned long *muteStartMillisPtr);
+  void begin(Settings *settings, DeviceState *device);
 
   // Call every loop() — internally rate-limited (polls Telegram every
   // few seconds). Responds to the /status command with a full report.
@@ -20,7 +16,7 @@ namespace Notify {
   String currentTimeString();
   String timeStringPlusSeconds(long secs);
   void sendTextMessage(const String &text, bool ignorePause = false, bool isSecurityAlert = false);
-  void sendIntruderAlert(float distanceCm, uint32_t triggerCount);
+  void sendIntruderAlert(uint32_t triggerCount);
 
   // Test Mode — when active, every outgoing message is prefixed so a
   // walk-test intrusion looks nothing like a real one, without muting
@@ -33,8 +29,5 @@ namespace Notify {
   uint32_t getTotalSent();
   unsigned long getLastAlertMillis();     // 0 if none this session
   uint32_t getLastAlertEpoch();           // real NTP timestamp, 0 if unknown
-
-  // Wipes this module's RAM-only send counters. Called by Factory Reset.
-  void resetStats();
 }
 #endif

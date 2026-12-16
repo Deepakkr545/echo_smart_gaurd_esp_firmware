@@ -1,157 +1,113 @@
-/*
-  =====================================================================
-  sensor.cpp — Ultrasonic Sensor Module (implementation)
-  =====================================================================
-  REVERTED: median-of-5 -> median-of-3. Median-of-5 gave slightly better
-  single-spike rejection, but each reading took ~300-350ms (4 gaps of
-  60ms + ping/echo time), and 3 CONSECUTIVE confirmed readings are
-  required before an alarm fires (see INTRUSION_CONFIRM_READINGS in
-  config.h) — meaning an intruder had to stay in the zone for ~1 full
-  second before detection could ever fire. A person moving quickly
-  through a narrow zone could cross it faster than that and never get
-  detected at all — a real miss, not just a delay. Median-of-3 halves
-  the per-reading time (~150-200ms), bringing total confirm time down
-  to ~450-600ms, while still rejecting a single-frame noise spike (it
-  just needs 2-of-3 samples to agree, same idea as before, less margin
-  against a rare double-spike but a worthwhile trade for a security
-  system where missing a fast-moving intruder is the bigger risk).
-  =====================================================================
-*/
-
 #include "sensor.h"
 #include "config.h"
 #include <esp8266_peri.h>
 
 namespace Sensor {
+// ---- Interrupt side: no heap, no I/O, no waiting. Everything is in IRAM. ----
+static constexpr uint8_t TicksPerPing = SENSOR_PING_MS / 10;
+static constexpr uint8_t StoreSize = 128; // about 9 seconds of pings
+static constexpr uint32_t TrigMask = 1UL << PIN_SENSOR_TRIG, EchoMask = 1UL << PIN_SENSOR_ECHO;
+static_assert(PIN_SENSOR_ECHO < 16 && PIN_SENSOR_TRIG < 16, "Sensor pins must be GPIO0..15");
+static_assert(SENSOR_TIMEOUT_US < SENSOR_PING_MS * 1000UL, "An echo must end before the next ping");
+static_assert(SENSOR_TIMEOUT_US < 65536UL, "Echo width is stored in 16 bits");
 
-// ISR-facing echo pulse capture: no heap, no I/O, no blocking.
-struct EchoCapture {
-  volatile uint8_t phase = 0;
-  volatile uint32_t started = 0, rise = 0, ended = 0, width = 0;
-  inline void reset() { phase = 0; width = 0; }
-  inline void begin(uint32_t now) { started = now; width = 0; phase = 1; }
-  __attribute__((always_inline)) inline void edge(uint32_t now, bool high, uint32_t timeout) {
-    if (phase == 1 && high && uint32_t(now - started) < timeout) { rise = now; phase = 2; }
-    else if (phase == 2 && !high) {
-      width = uint32_t(now - rise); ended = now;
-      if (uint32_t(now - started) >= timeout || width == 0) width = 0;
-      phase = 3;
-    }
-  }
-  inline bool take(uint32_t now, uint32_t timeout, uint32_t stale, uint32_t &out) {
-    if (phase == 0) return false;
-    if (phase == 3) { out = uint32_t(now - ended) > stale ? 0 : width; reset(); return true; }
-    if (uint32_t(now - started) >= timeout) { out = 0; reset(); return true; }
-    return false;
-  }
-};
+enum Phase : uint8_t { Idle, WaitRise, WaitFall, LineStuck };
+static volatile uint8_t phase = Idle, ticks = 0, head = 0, tail = 0;
+static volatile uint16_t store[StoreSize];
+static volatile uint32_t pingAt = 0, riseAt = 0, dropped = 0;
 
-static EchoCapture echoCapture;
-static void IRAM_ATTR echoEdge() {
-  echoCapture.edge(micros(),(GPI & (1UL<<PIN_SENSOR_ECHO))!=0,SENSOR_TIMEOUT_US);
+static inline __attribute__((always_inline)) void push(uint32_t width) {
+  const uint8_t next = (head + 1) % StoreSize;
+  if (next == tail) { tail = (tail + 1) % StoreSize; ++dropped; } // keep the newest
+  store[head] = uint16_t(width);
+  head = next;
+}
+static void IRAM_ATTR onEcho() {
+  const uint32_t now = micros();
+  const bool high = (GPI & EchoMask) != 0;
+  if (phase == WaitRise && high) { riseAt = now; phase = WaitFall; }
+  else if (phase == WaitFall && !high) {
+    const uint32_t width = now - riseAt;
+    push(now - pingAt < SENSOR_TIMEOUT_US ? width : 0);
+    phase = Idle;
+  }
+}
+static void IRAM_ATTR onTimer() {
+  if (++ticks < TicksPerPing) return;
+  ticks = 0;
+  if (phase != Idle) push(0); // no complete echo for the previous ping
+  pingAt = micros();
+  if (GPI & EchoMask) { phase = LineStuck; return; } // never time a line that is already high
+  phase = WaitRise;
+  GPOS = TrigMask;
+  while (micros() - pingAt < 12U) { }
+  GPOC = TrigMask;
 }
 
-// -----------------------------------------------------------------------
-// Sorts exactly 3 floats ascending (tiny fixed-size sort — no need for a
-// general sorting algorithm for 3 elements).
-// -----------------------------------------------------------------------
-static void sort3(float &a, float &b, float &c) {
-  if (a > b) { float t = a; a = b; b = t; }
-  if (b > c) { float t = b; b = c; c = t; }
-  if (a > b) { float t = a; a = b; b = t; }
-}
+// ---- Main loop side --------------------------------------------------------
+static ReadingKind latestKind = ReadingKind::Unknown;
+static float samples[3];
+static uint8_t sampleCount = 0;
 
 void begin() {
   pinMode(PIN_SENSOR_TRIG, OUTPUT);
-  pinMode(PIN_SENSOR_ECHO, INPUT);
   digitalWrite(PIN_SENSOR_TRIG, LOW);
-  static_assert(PIN_SENSOR_ECHO<16,"Echo pin must support GPIO interrupt");
-  attachInterrupt(digitalPinToInterrupt(PIN_SENSOR_ECHO),echoEdge,CHANGE);
-  Serial.println(F("[SENSOR] Interrupt echo capture initialized."));
+  pinMode(PIN_SENSOR_ECHO, INPUT);
+  attachInterrupt(digitalPinToInterrupt(PIN_SENSOR_ECHO), onEcho, CHANGE);
+  timer1_attachInterrupt(onTimer);
+  timer1_enable(TIM_DIV16, TIM_EDGE, TIM_LOOP);
+  timer1_write(50000U); // 10 ms at 80 MHz / 16
+  Serial.println(F("[SENSOR] Timer-driven sensing started"));
 }
 
-static ReadingKind latestKind = ReadingKind::Unknown;
 ReadingKind lastReadingKind() { return latestKind; }
-static float filteredMedian(float s1, float s2, float s3) {
-  const uint8_t blind=(s1==-2.0f)+(s2==-2.0f)+(s3==-2.0f);
-  const uint8_t far=(s1==-3.0f)+(s2==-3.0f)+(s3==-3.0f);
-  const uint8_t timeout=(s1==-1.0f)+(s2==-1.0f)+(s3==-1.0f);
-  latestKind=blind>=2?ReadingKind::BlindZone:far>=2?ReadingKind::OutOfRange:
-      timeout>=2?ReadingKind::Timeout:ReadingKind::Unknown;
-  // Count how many samples were valid. We need at least 2 valid samples
-  // to trust a median — if only 0 or 1 samples are valid, the sensor is
-  // either genuinely seeing nothing in range or something's wrong, and
-  // we should say so honestly rather than guess.
-  int validCount = 0;
-  if (s1 > 0) validCount++;
-  if (s2 > 0) validCount++;
-  if (s3 > 0) validCount++;
 
-  if (validCount < 2) {
-    return -1.0;
-  }
+uint32_t droppedSamples() { noInterrupts(); const uint32_t n = dropped; interrupts(); return n; }
 
-  latestKind=ReadingKind::Valid;
-  // The median of exactly two valid observations is their midpoint.
-  // Previously duplicating the first valid observation made the result
-  // depend on the order of the invalid echo. Keep the three-valid median.
-  if (validCount == 2) {
-    return ((s1 > 0 ? s1 : 0.0f) + (s2 > 0 ? s2 : 0.0f) +
-            (s3 > 0 ? s3 : 0.0f)) * 0.5f;
-  }
-
-  sort3(s1, s2, s3);
-  return s2; // median
-}
-
-// Normal sensing is edge-captured; calibration waits cooperatively on the same
-// engine. No pulseIn() and no inter-ping sleep in the operational loop.
-static float pendingSamples[3];
-static uint8_t pendingCount = 0;
-static uint32_t lastPingFinished = 0;
-static bool hasPing = false;
-static bool inFlight = false;
 void discardPartial() {
-  noInterrupts(); echoCapture.reset(); interrupts();
-  if(inFlight) { lastPingFinished=millis();hasPing=true; }
-  inFlight=false;pendingCount=0;latestKind=ReadingKind::Unknown;
-}
-static void startPing() {
-  // Do not accept a line already stuck HIGH as the start of a valid echo.
-  noInterrupts();echoCapture.begin(micros());
-  if(GPI & (1UL<<PIN_SENSOR_ECHO)) echoCapture.phase=4; // stale HIGH: ignore edges until timeout
-  const bool low=echoCapture.phase==1;
-  interrupts();
-  inFlight=true;
-  if(!low) return;
-  digitalWrite(PIN_SENSOR_TRIG,LOW);delayMicroseconds(4);
-  digitalWrite(PIN_SENSOR_TRIG,HIGH);delayMicroseconds(10);
-  digitalWrite(PIN_SENSOR_TRIG,LOW);
-}
-static float distanceFromPulse(uint32_t width) {
-  if(width==0 || width>=SENSOR_TIMEOUT_US) return -1.0f;
-  const float cm=float(width)/float(SENSOR_US_PER_CM);
-  if(cm<SENSOR_MIN_RANGE_CM) return -2.0f;
-  if(cm>SENSOR_MAX_RANGE_CM) return -3.0f;
-  return cm;
-}
-bool pollDistanceCM(float &distanceCm) {
-  if(inFlight) {
-    uint32_t width=0;
-    noInterrupts();const bool ready=echoCapture.take(micros(),SENSOR_TIMEOUT_US,250000UL,width);interrupts();
-    if(!ready)return false;
-    inFlight=false;
-    if(pendingCount && millis()-lastPingFinished>500UL)pendingCount=0;
-    lastPingFinished=millis();hasPing=true;
-    pendingSamples[pendingCount++]=distanceFromPulse(width);
-    if(pendingCount<3)return false;
-    distanceCm=filteredMedian(pendingSamples[0],pendingSamples[1],pendingSamples[2]);
-    pendingCount=0;return true;
-  }
-  const uint32_t elapsed=millis()-lastPingFinished;
-  if(pendingCount && elapsed>500UL)pendingCount=0;
-  if(hasPing && elapsed<SENSOR_SAMPLE_GAP_MS)return false;
-  startPing();return false;
+  noInterrupts(); tail = head; interrupts();
+  sampleCount = 0;
+  latestKind = ReadingKind::Unknown;
 }
 
+// Negative values name the reason: -1 no echo, -2 too close, -3 too far.
+static float distanceFromPulse(uint16_t width) {
+  if (width == 0) return -1.0f;
+  const float cm = float(width) / float(SENSOR_US_PER_CM);
+  return cm < SENSOR_MIN_RANGE_CM ? -2.0f : cm > SENSOR_MAX_RANGE_CM ? -3.0f : cm;
+}
+
+// Median of three pings. Two usable pings give their midpoint; fewer give no reading.
+static float filtered(const float (&s)[3]) {
+  uint8_t usable = 0, blind = 0, far = 0, timeout = 0;
+  float sum = 0, low = 1e9f, high = 0;
+  for (const float v : s) {
+    if (v > 0) { ++usable; sum += v; if (v < low) low = v; if (v > high) high = v; }
+    else if (v == -2.0f) ++blind;
+    else if (v == -3.0f) ++far;
+    else ++timeout;
+  }
+  if (usable < 2) {
+    latestKind = blind >= 2 ? ReadingKind::BlindZone : far >= 2 ? ReadingKind::OutOfRange :
+        timeout >= 2 ? ReadingKind::Timeout : ReadingKind::Unknown;
+    return -1.0f;
+  }
+  latestKind = ReadingKind::Valid;
+  return usable == 2 ? sum * 0.5f : sum - low - high;
+}
+
+bool pollDistanceCM(float &distanceCm) {
+  for (;;) {
+    noInterrupts();
+    if (tail == head) { interrupts(); return false; }
+    const uint16_t width = store[tail];
+    tail = (tail + 1) % StoreSize;
+    interrupts();
+    samples[sampleCount++] = distanceFromPulse(width);
+    if (sampleCount < 3) continue;
+    sampleCount = 0;
+    distanceCm = filtered(samples);
+    return true;
+  }
+}
 } // namespace Sensor

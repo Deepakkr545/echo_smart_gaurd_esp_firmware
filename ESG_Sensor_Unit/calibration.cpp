@@ -1,128 +1,85 @@
-/*
-  =====================================================================
-  calibration.cpp — Calibration Module (implementation)
-  =====================================================================
-*/
-
 #include "calibration.h"
 #include "alarm_policy.h"
 #include "config.h"
 #include "sensor.h"
+#include <algorithm>
 #include <time.h>
 
 namespace Calibration {
+static Settings *target = nullptr;
+static void (*onFinished)(bool) = nullptr;
+static float samples[CALIBRATION_SAMPLE_COUNT];
+static int taken = 0, usable = 0;
+static uint32_t lastSampleAt = 0, runs = 0;
+static Result result = Result::None;
 
-static bool finishCalibration(Settings &settings, const float *samples, int validCount) {
-  const float minValidNeeded = CALIBRATION_SAMPLE_COUNT * CALIBRATION_MIN_VALID_RATIO;
-  if (validCount < minValidNeeded) {
-    Serial.printf("[CALIBRATION] FAILED — only %d/%d readings were valid. Check sensor wiring/placement.\n",
-                  validCount, CALIBRATION_SAMPLE_COUNT);
-    return false;
+bool isRunning() { return target != nullptr; }
+int percent() { return taken * 100 / CALIBRATION_SAMPLE_COUNT; }
+uint32_t sequence() { return runs; }
+Result lastResult() { return result; }
+const __FlashStringHelper *resultCode() {
+  switch (result) {
+    case Result::Ok: return F("ok");
+    case Result::TooFewReadings: return F("few");
+    case Result::Unsteady: return F("unsteady");
+    case Result::OutOfRange: return F("range");
+    case Result::SaveFailed: return F("storage");
+    default: return F("none");
   }
-
-  float sorted[CALIBRATION_SAMPLE_COUNT];
-  const int n = validCount <= CALIBRATION_SAMPLE_COUNT ? validCount : CALIBRATION_SAMPLE_COUNT;
-  for (int i = 0; i < n; i++) sorted[i] = samples[i];
-  for (int i = 1; i < n; i++) {
-    const float key = sorted[i];
-    int j = i - 1;
-    while (j >= 0 && sorted[j] > key) { sorted[j + 1] = sorted[j]; j--; }
-    sorted[j + 1] = key;
+}
+const __FlashStringHelper *resultText() {
+  switch (result) {
+    case Result::Ok: return F("Calibration complete.");
+    case Result::TooFewReadings: return F("Too few usable echoes. Check the wiring and point the Sensor at a flat surface.");
+    case Result::Unsteady: return F("The readings were not steady. Keep the area empty and the Sensor still.");
+    case Result::OutOfRange: return F("The wall must be about 0.4 to 4.5 m away.");
+    case Result::SaveFailed: return F("The result could not be saved. Try again.");
+    default: return F("Not calibrated yet.");
   }
-  const int trim = n >= 10 ? (n / 10) : 0;
-  float filteredSum = 0;
-  int filteredCount = 0;
-  for (int i = trim; i < n - trim; i++) {
-    filteredSum += sorted[i];
-    filteredCount++;
-  }
-  if (filteredCount == 0) {
-    Serial.println(F("[CALIBRATION] FAILED — no stable readings after outlier rejection."));
-    return false;
-  }
-
-  const float wallDistance = filteredSum / filteredCount;
-  const float triggerDistance = wallDistance - CALIBRATION_SAFETY_MARGIN_CM;
-  if (!Esg15::usableTrigger(triggerDistance)) {
-    Serial.println(F("[CALIBRATION] FAILED: usable trigger range unavailable; previous calibration retained."));
-    return false;
-  }
-
-  const float oldWall = settings.wallDistanceCm;
-  const float oldTrigger = settings.triggerDistanceCm;
-  const uint32_t oldEpoch = settings.lastCalibrationEpoch;
-
-  settings.wallDistanceCm = wallDistance;
-  settings.triggerDistanceCm = triggerDistance;
-  const time_t nowEpoch = time(nullptr);
-  settings.lastCalibrationEpoch = (nowEpoch > 100000) ? (uint32_t)nowEpoch : 0;
-
-  const bool saved = Storage::save(settings);
-  if (!saved) {
-    settings.wallDistanceCm = oldWall;
-    settings.triggerDistanceCm = oldTrigger;
-    settings.lastCalibrationEpoch = oldEpoch;
-    Serial.println(F("[CALIBRATION] FAILED: storage save error; previous calibration restored."));
-    return false;
-  }
-  Serial.printf("[CALIBRATION] SUCCESS. Wall=%.1f cm, Trigger=%.1f cm.\n", wallDistance, triggerDistance);
-  return true;
 }
 
-static struct {
-  bool running = false;
-  Settings *settings = nullptr;
-  void (*progressCb)(int) = nullptr;
-  void (*finishCb)(bool) = nullptr;
-  float samples[CALIBRATION_SAMPLE_COUNT];
-  int sampleIdx = 0;
-  int validCount = 0;
-  int lastPercent = 0;
-  uint32_t sampleStartedAt = 0;
-} asyncCal;
+static Result evaluate(Settings &s) {
+  if (usable < CALIBRATION_SAMPLE_COUNT * CALIBRATION_MIN_VALID_RATIO) return Result::TooFewReadings;
+  std::sort(samples, samples + usable);
+  const int trim = usable / 10;
+  const float low = samples[trim], high = samples[usable - 1 - trim];
+  float sum = 0;
+  for (int i = trim; i < usable - trim; ++i) sum += samples[i];
+  const float wall = sum / float(usable - 2 * trim);
+  if (high - low > std::max(4.0f, wall * 0.02f)) return Result::Unsteady;
+  const float trigger = wall - Esg15::safetyMargin(wall);
+  if (!Esg15::usableTrigger(trigger)) return Result::OutOfRange;
 
-bool isRunning() { return asyncCal.running; }
-int percent() { return asyncCal.lastPercent; }
+  const float oldWall = s.wallDistanceCm, oldTrigger = s.triggerDistanceCm;
+  const uint32_t oldEpoch = s.lastCalibrationEpoch;
+  const time_t now = time(nullptr);
+  s.wallDistanceCm = wall; s.triggerDistanceCm = trigger;
+  s.lastCalibrationEpoch = now > 100000 ? uint32_t(now) : 0;
+  if (Storage::save(s)) return Result::Ok;
+  s.wallDistanceCm = oldWall; s.triggerDistanceCm = oldTrigger; s.lastCalibrationEpoch = oldEpoch;
+  return Result::SaveFailed;
+}
 
-bool start(Settings &settings, void (*progressCallback)(int percent), void (*finishCallback)(bool ok)) {
-  if (asyncCal.running) return false;
-  asyncCal.running = true;
-  asyncCal.settings = &settings;
-  asyncCal.progressCb = progressCallback;
-  asyncCal.finishCb = finishCallback;
-  asyncCal.sampleIdx = 0;
-  asyncCal.validCount = 0;
-  asyncCal.lastPercent = 0;
-  asyncCal.sampleStartedAt = millis();
+bool start(Settings &settings, void (*finished)(bool ok)) {
+  if (isRunning()) return false;
+  target = &settings; onFinished = finished;
+  taken = usable = 0;
+  lastSampleAt = millis();
   Sensor::discardPartial();
-  Serial.println(F("[CALIBRATION] Async calibration started."));
   return true;
 }
 
 void tick() {
-  if (!asyncCal.running || asyncCal.settings == nullptr) return;
+  if (!isRunning()) return;
   float reading = -1.0f;
-  if (!Sensor::pollDistanceCM(reading)) {
-    if (uint32_t(millis() - asyncCal.sampleStartedAt) < 1500UL) return;
-    reading = -1.0f;
-    Sensor::discardPartial();
-  }
-  if (reading > 0 && asyncCal.validCount < CALIBRATION_SAMPLE_COUNT) {
-    asyncCal.samples[asyncCal.validCount++] = reading;
-  }
-  asyncCal.sampleIdx++;
-  asyncCal.sampleStartedAt = millis();
-  asyncCal.lastPercent = (asyncCal.sampleIdx * 100) / CALIBRATION_SAMPLE_COUNT;
-  if (asyncCal.progressCb != nullptr) asyncCal.progressCb(asyncCal.lastPercent);
-
-  if (asyncCal.sampleIdx >= CALIBRATION_SAMPLE_COUNT) {
-    const bool ok = finishCalibration(*asyncCal.settings, asyncCal.samples, asyncCal.validCount);
-    void (*doneCb)(bool) = asyncCal.finishCb;
-    asyncCal.running = false;
-    asyncCal.settings = nullptr;
-    asyncCal.finishCb = nullptr;
-    if (doneCb != nullptr) doneCb(ok);
-  }
+  if (!Sensor::pollDistanceCM(reading) && uint32_t(millis() - lastSampleAt) < 1500UL) return;
+  lastSampleAt = millis();
+  if (reading > 0) samples[usable++] = reading;
+  if (++taken < CALIBRATION_SAMPLE_COUNT) return;
+  result = evaluate(*target);
+  ++runs;
+  target = nullptr;
+  Serial.print(F("[CALIBRATION] ")); Serial.println(resultText());
+  if (onFinished) onFinished(result == Result::Ok);
 }
-
 } // namespace Calibration

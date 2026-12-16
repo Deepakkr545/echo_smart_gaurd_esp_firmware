@@ -7,6 +7,19 @@ on:
     branches: [ main, master ]
 
 jobs:
+  logic:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Logic tests on the PC
+        run: sh tests/run.sh
+      - name: Static analysis
+        run: |
+          sudo apt-get update && sudo apt-get install -y cppcheck
+          cppcheck --language=c++ --std=c++17 --enable=warning,performance,portability --inline-suppr \
+            --suppress=missingInclude --suppress=missingIncludeSystem --suppress=syntaxError --suppress=unknownMacro \
+            --error-exitcode=1 -I shared/EsgShared/src shared ESG_Sensor_Unit
+
   build:
     runs-on: ubuntu-latest
     strategy:
@@ -15,30 +28,22 @@ jobs:
         unit: [ ESG_Sensor_Unit, ESG_Buzzer_Unit ]
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-
       - uses: actions/cache@v4
         with:
           path: |
             ~/.cache/pip
-            ~/.platformio/.cache
-          key: ${{ runner.os }}-pio-${{ matrix.unit }}-${{ hashFiles(format('{0}/platformio.ini', matrix.unit)) }}
-
+            ~/.platformio
+          key: ${{ runner.os }}-pio-${{ hashFiles('*/platformio.ini') }}
       - name: Install PlatformIO
         run: pip install platformio==6.1.18
-
-      - name: Build ${{ matrix.unit }} (provisional mmu=4816)
-        working-directory: ${{ matrix.unit }}
-        run: pio run -e nodemcuv2
-
-      - name: Build ${{ matrix.unit }} (fallback mmu=3232)
-        working-directory: ${{ matrix.unit }}
-        run: pio run -e nodemcuv2_3232
-
-      - name: Archive firmware evidence
+      - name: Build
+        run: pio run -d ${{ matrix.unit }} -e nodemcuv2
+      - name: Check memory use
+        run: python tools/check_size.py ${{ matrix.unit }}/.pio/build/nodemcuv2/firmware.elf "$(find ~/.platformio/packages -name xtensa-lx106-elf-size -type f | head -1)"
+      - name: Keep the build result
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.unit }}-${{ github.sha }}

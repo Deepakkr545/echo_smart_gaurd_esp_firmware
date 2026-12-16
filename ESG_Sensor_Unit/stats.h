@@ -22,8 +22,6 @@ namespace Stats {
   // Call once when a Telegram alert actually gets sent.
   void recordAlertSent();
 
-  // Call once when WiFi (re)connects in Station mode.
-  void recordWifiConnected();
 
   float getMinDistanceToday();
   float getMaxDistanceToday();
@@ -46,9 +44,6 @@ namespace Stats {
   uint64_t getEstopTimeMs();
   uint64_t getLongestArmedMs();
 
-  // Wipes every counter back to its just-booted state. Called by Factory
-  // Reset so stats are visibly zeroed right away, not just implicitly
-  // after the restart that follows.
-  void resetAll();
 }
+
 #endif

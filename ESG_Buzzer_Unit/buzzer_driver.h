@@ -1,4 +1,3 @@
-#define ESG12_BENCH_ACTIVE_TELEGRAM 0
 #pragma once
 #include <Arduino.h>
 #include <esp8266_peri.h>
@@ -40,33 +39,45 @@ struct PatternClock {
 };
 } // namespace Esg12
 
+// The siren output and the button are handled by a 5 ms hardware timer, so a
+// slow network call can never delay silence or keep the siren on too long.
+//
+// Button:  short press          silence the siren now
+//          hold 5 s, release    open setup for the owner
+//          hold 15 s            erase the Buzzer for a new owner
 namespace Esg12Buzzer {
+enum class Button : uint8_t { None, Silence, Setup, Erase };
+static constexpr uint16_t DebounceTicks = 6, ShortTicks = 400, SetupTicks = 1000, EraseTicks = 3000;
+
 static Esg12::PatternClock clock;
 static bool installed = false;
-static uint32_t mask = 0, setupButtonMask = 0;
-static uint16_t setupButtonTicks = 0;
-static volatile bool setupRequested = false;
+static uint32_t mask = 0, buttonMask = 0;
+static volatile uint16_t held = 0;
+static volatile Button pressed = Button::None;
+
 static void IRAM_ATTR service() {
-  if (setupButtonMask && !(GPI & setupButtonMask)) {
-    if (setupButtonTicks < 1000 && ++setupButtonTicks == 1000) setupRequested = true;
-  } else {
-    setupButtonTicks = 0;
+  if (buttonMask && !(GPI & buttonMask)) {
+    if (held < EraseTicks && ++held == EraseTicks) pressed = Button::Erase;
+    if (held == DebounceTicks) { clock.active = false; clock.high = false; } // silence on the press itself
+  } else if (held) {
+    if (held >= SetupTicks && held < EraseTicks) pressed = Button::Setup;
+    else if (held >= DebounceTicks && held < ShortTicks) pressed = Button::Silence;
+    held = 0;
   }
-  if (setupRequested) { clock.active = false; clock.high = false; }
   if (clock.tick(micros())) GPOS = mask; else GPOC = mask;
 }
-static void begin(uint8_t pin, uint8_t setupButtonPin) {
-  if (installed || pin >= 16 || setupButtonPin >= 16) return;
-  setupButtonMask = 1UL << setupButtonPin;
+static void begin(uint8_t pin, uint8_t buttonPin) {
+  if (installed || pin >= 16 || buttonPin >= 16) return;
+  buttonMask = 1UL << buttonPin;
   mask = 1UL << pin; GPOC = mask;
   timer1_attachInterrupt(service);
   timer1_enable(TIM_DIV16, TIM_EDGE, TIM_LOOP);
-  timer1_write(25000U); // 5 ms at 80 MHz peripheral clock / 16
+  timer1_write(25000U); // 5 ms at 80 MHz / 16
   installed = true;
 }
 static void start(uint8_t pattern, uint32_t duration, bool muted) {
   noInterrupts();
-  if (!setupRequested) clock.start(micros(), pattern, duration, muted);
+  clock.start(micros(), pattern, duration, muted);
   if (clock.high) GPOS = mask; else GPOC = mask;
   interrupts();
 }
@@ -78,9 +89,8 @@ static void mute(bool value) {
   if (clock.tick(micros())) GPOS = mask; else GPOC = mask;
   interrupts();
 }
-static bool takeSetupRequest() {
-  noInterrupts(); const bool requested = setupRequested; setupRequested = false; interrupts();
-  return requested;
-}
-static bool running() { noInterrupts(); const bool active = clock.active; interrupts(); return active; }
+static Button takeButton() { noInterrupts(); const Button b = pressed; pressed = Button::None; interrupts(); return b; }
+// The LED shows that the button has been held long enough for setup.
+static bool setupHold() { return held >= SetupTicks; }
+static bool running() { noInterrupts(); const bool on = clock.active; interrupts(); return on; }
 } // namespace Esg12Buzzer

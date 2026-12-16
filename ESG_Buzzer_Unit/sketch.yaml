@@ -1,1 +1,1 @@
-default_fqbn: esp8266:esp8266:nodemcuv2:mmu=4816
+default_fqbn: esp8266:esp8266:nodemcuv2:xtal=160,mmu=3232,eesz=4M2M

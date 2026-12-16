@@ -1,527 +1,291 @@
-/*
-  =====================================================================
-  ESG_Sensor_Unit.ino
-  =====================================================================
-  Web Dashboard (Core Controls + Live Status)
-
-*/
+// Echo Smart Guard - Sensor Unit
+//
+// Measures the distance across a doorway or passage and tells the linked
+// Buzzers to sound when something enters the zone.
+//
+// The order in loop() matters: measure and decide first, deliver an alarm next,
+// then serve the app, and only then do optional internet work.
 
 #include "config.h"
-#include "esg_identity_store.h"
-#include "alarm_policy.h"
-#include "sensor.h"
-#include "storage.h"
-#include "storage_atomic.h"
-#include "wifi.h"
-#include "calibration.h"
+#include "state.h"
 #include "alarm.h"
-#include "webserver.h"
-#include "notify.h"
-#include "network_recovery.h"
-#include "stats.h"
-#include "web_security.h"
-#include <time.h>
-#include <EEPROM.h>
-#include "esg_identity_protocol.h"
-
-namespace Esg06 {
-inline bool readSerialLine(String &out) {
-  static String buffer;
-  static bool discard = false;
-  static uint32_t lastByte = 0;
-  if (buffer.length() && uint32_t(millis() - lastByte) > 2000UL) { buffer = ""; discard = true; }
-  for (uint8_t budget = 0; budget < 64 && Serial.available(); ++budget) {
-    const int c = Serial.read(); if (c < 0) break; lastByte = millis();
-    if (c == '\n') {
-      if (discard) { buffer = ""; discard = false; return false; }
-      out = buffer; buffer = ""; out.trim(); return out.length() != 0;
-    }
-    if (discard) continue;
-    if (buffer.length() >= 2048 || !buffer.concat(char(c))) { buffer = ""; discard = true; }
-  }
-  return false;
-}
-inline bool migrationCommand(const String &command, uint8_t &version, String &tag) {
-  const String prefix = "RECOVERY_MIGRATE_V";
-  if (!command.startsWith(prefix)) return false;
-  const int sep = command.indexOf(':', prefix.length());
-  if (sep < 0 || sep > int(prefix.length() + 2) || sep == int(prefix.length())) return false;
-  const String number = command.substring(prefix.length(), sep);
-  for (unsigned i = 0; i < number.length(); ++i) if (number[i] < '0' || number[i] > '9') return false;
-  if (number[0] == '0') return false;
-  version = static_cast<uint8_t>(number.toInt()); tag = command.substring(sep + 1);
-  return tag.length() == 4;
-}
-}
-
-Settings settings; // Global — loaded once in setup(), used/updated across loop()
-bool armed = true;             // Initialized from settings.armed in setup(); persisted on change
-bool armedByNightMode = false; // true ONLY if Night Mode itself set armed=true — lets us tell
-bool nightModeFailsafeGuess = false; // true when armedByNightMode was set by the boot-time failsafe below, not a genuine night-arm — see its self-correction further down
-bool nightDisarmSuppressed = false; // true after manual /disarm during night window until dawn or explicit arm/nightmode change
-                                // apart "user manually armed" from "Night Mode auto-armed", so
-                                // Night Mode only ever undoes its OWN action, never a manual one.
-int consecutiveInZone = 0; // Requires INTRUSION_CONFIRM_READINGS in a row before firing (false-positive fix)
-unsigned long entryGraceUntilMillis = 0; // 0 = no pending entry-delay countdown; disarming while this is set cancels the pending alarm
-unsigned long exitGraceUntilMillis = 0; // 0 = not in an exit-delay window; armed=true already but intrusion checks are held off until this passes
-bool exitGraceConfirmPending = false; // true = still owe the "System Armed" confirmation once the exit window actually closes
-static Esg06::Detection detection;
-static Esg06::FaultStreak echoFault;
-static bool frozenAlertSent = false;
-float lastDistanceCm = -1.0;   // Most recent sensor reading, shared with the dashboard via a pointer
-bool emergencyStopActive = false;
-unsigned long emergencyStopStartMillis = 0;
-unsigned long muteStartMillis = 0;
-bool sessionMarked = false;             // True once this session's start time is recorded (needs NTP)
-unsigned long lastAliveSaveMillis = 0;  // Throttles periodic diagnostics EEPROM saves
-
-// ---------------------------------------------------------------------
-// Rapid power-cycle detection — lets you manually force Access Point
-// (WiFi setup) mode with NO button and NO USB: unplug/replug power 3
-// times quickly. This does NOT use RTC memory (RTC memory on ESP8266
-// is powered by the same 3.3V rail as everything else, so it does NOT
-// survive a genuine power loss — only resets/deep-sleep while VCC stays
-// up). A dedicated flash address (well past the main Settings struct,
-// so it can never collide with Storage::'s own region) is used instead,
-// since flash is the only thing that survives a real unplug.
-//
-// Logic: every boot increments a counter here. If the device stays
-// powered continuously for BOOTCYCLE_STABLE_MS (10s) without another
-// reboot, the counter resets to 0 — a normal boot (or even an occasional
-// power blip) will always clear it long before it could reach the
-// trigger count. Only a deliberate rapid unplug-replug sequence racks
-// the counter up to 3 before any single boot gets the chance to run
-// long enough to reset it.
-// ---------------------------------------------------------------------
-
-
-
-
-
-// Optional locally provisioned public key. No private key belongs in firmware.
-#if __has_include("esg_ota_public_key.h")
+#include "alarm_policy.h"
+#include "calibration.h"
+#include "device_health.h"
+#include "esg_identity_store.h"
 #include "esg_ota_public_key.h"
+#include "event_log.h"
+#include "network_recovery.h"
+#include "notify.h"
+#include "sensor.h"
+#include "setup_code.h"
+#include "stats.h"
+#include "storage.h"
+#include "web_security.h"
+#include "webserver.h"
+#include "wifi.h"
 #include <Updater.h>
 #include <WiFiClientSecureBearSSL.h>
-static BearSSL::PublicKey esgOtaKey;
-static BearSSL::HashSHA256 esgOtaHash;
-static BearSSL::SigningVerifier esgOtaVerifier(&esgOtaKey);
-#endif
+#include <time.h>
 
-static bool esgBootStreakCleared = false;
-static bool esgCheckBootStreak() {
-  if (Esg18::checkBootStreak("/esg-boot-streak")) {
-    esgBootStreakCleared = true;
-    return true;
+Settings settings;
+DeviceState device;
+
+static Esg06::Detection detection;
+static Esg06::FaultStreak echoFault;
+
+static BearSSL::PublicKey otaKey;
+static BearSSL::HashSHA256 otaHash;
+static BearSSL::SigningVerifier otaVerifier(&otaKey);
+
+// ---- State -------------------------------------------------------------------
+bool DeviceState::calibrated() const { return Esg15::usableTrigger(settings.triggerDistanceCm); }
+bool DeviceState::watching() const {
+  return !EsgHealth::safeMode() && !Storage::needsRecovery() && armed && !estopActive && !exitUntil && calibrated() && !Calibration::isRunning();
+}
+uint32_t DeviceState::estopRemainingSec() const {
+  const uint32_t elapsed = millis() - estopSince;
+  return estopActive && elapsed < ESG_ESTOP_DURATION_MS ? (ESG_ESTOP_DURATION_MS - elapsed) / 1000UL : 0;
+}
+
+Control::ArmResult Control::arm(bool quiet) {
+  if (Calibration::isRunning()) return ArmResult::Calibrating;
+  if (!device.calibrated()) return ArmResult::NotCalibrated;
+  const bool saved = settings.armed;
+  settings.armed = true;
+  if (!Storage::save(settings)) { settings.armed = saved; return ArmResult::SaveFailed; }
+  const bool wasArmed = device.armed;
+  device.armed = true;
+  device.armedByNightMode = device.nightGuess = device.nightDisarmed = false;
+  if (wasArmed) return ArmResult::Ok;
+  if (settings.exitDelaySec) {
+    device.exitUntil = Esg06::deadline(millis(), uint32_t(settings.exitDelaySec) * 1000UL);
+    device.announceExitEnd = !quiet;
+    if (!quiet) Notify::sendTextMessage(String(F("🚪 Arming in ")) + String(settings.exitDelaySec) + F(" seconds\n\nLeave now if you are going out."));
+  } else if (!quiet) Notify::sendTextMessage(F("🛡️ Armed"));
+  return ArmResult::Ok;
+}
+bool Control::disarm(bool quiet) {
+  const bool wasArmed = device.armed;
+  device.armed = device.armedByNightMode = device.nightGuess = false;
+  device.nightDisarmed = true;
+  device.exitUntil = device.entryUntil = 0;
+  device.announceExitEnd = false;
+  settings.armed = false;
+  const bool saved = Storage::save(settings);
+  if (wasArmed && !quiet) Notify::sendTextMessage(F("🔓 Disarmed"));
+  return saved;
+}
+void Control::setEmergencyStop(bool on) {
+  if (on) {
+    device.estopSince = millis();
+    Alarm::stop(settings);
+    if (!device.estopActive) Notify::sendTextMessage(String(F("⛔ Emergency Stop is on\n\nThe Sensor watches again at ")) +
+        Notify::timeStringPlusSeconds(ESG_ESTOP_DURATION_MS / 1000UL) + '.');
+  } else if (device.estopActive) Notify::sendTextMessage(F("✅ Emergency Stop has ended\n\nThe Sensor is working normally again."));
+  device.estopActive = on;
+}
+
+// ---- Start -------------------------------------------------------------------
+static void recordPreviousSession() {
+  if (settings.sessionStartEpoch && settings.lastAliveEpoch >= settings.sessionStartEpoch) {
+    const int slot = settings.historyCount % 5;
+    settings.historyStart[slot] = settings.sessionStartEpoch;
+    settings.historyEnd[slot] = settings.lastAliveEpoch;
+    settings.historyCount = settings.historyCount < 250 ? settings.historyCount + 1 : 5 + (settings.historyCount + 1) % 5;
   }
-  return false;
+  settings.sessionStartEpoch = 0; // set again when the time is known
+  if (settings.bootCount != UINT32_MAX) ++settings.bootCount;
 }
 
 void setup() {
-#if __has_include("esg_ota_public_key.h")
-  { String pem(FPSTR(ESG_OTA_PUBLIC_KEY)); esgOtaKey.parse(pem.c_str()); }
-  Update.installSignature(&esgOtaHash, &esgOtaVerifier);
-#endif
+  { String pem(FPSTR(ESG_OTA_PUBLIC_KEY)); otaKey.parse(pem.c_str()); }
+  Update.installSignature(&otaHash, &otaVerifier);
   Serial.begin(SERIAL_BAUD_RATE);
-  delay(200); // Give the serial monitor time to attach after upload
-  if(!EsgRuntime::begin()){
-    Serial.println(F("[RECOVERY] Identity unavailable"));return;
-  }
+  delay(200);
+  Serial.printf("\n[BOOT] %s Sensor %s at %u MHz, %s\n", FIRMWARE_NAME, FIRMWARE_VERSION, ESP.getCpuFreqMHz(), ESP.getResetReason().c_str());
 
+  const EsgBoot::Action request = EsgBoot::begin();
+  if (request == EsgBoot::Action::Erase) EsgErase::request();
+  if (!EsgErase::runIfRequested()) Serial.println(F("[BOOT] Erase not finished; it continues at the next start"));
+  EsgHealth::begin();
+  if (!EsgRuntime::begin(EsgRuntime::RoleSensor)) return;
 
-  Serial.println();
-  Serial.println(F("====================================="));
-  Serial.print(FIRMWARE_NAME);
-  Serial.print(F(" — v"));
-  Serial.println(FIRMWARE_VERSION);
-  Serial.printf("[ESG-BUILD] %s sensor CPU=%u MHz\n", ESG_BUILD_ID, ESP.getCpuFreqMHz());
-  Serial.println(F("Dashboard"));
-  Serial.println(F("====================================="));
-
-  // Storage loads FIRST now — the boot screen needs settings.deviceName/
-  // deviceId to show real device identity (not just generic firmware info).
-  Storage::begin();
   Storage::loadInto(settings);
-  Serial.println(F("[BOOT] Configuration loaded in place"));
-  if (Storage::needsRecovery()) {
-
-    Serial.println(F("[RECOVERY] Sensor not protecting; backup/restore via physical USB; RECOVERY_STATUS or RECOVERY_REBOOT"));
-    return;
-  }
-
-  Serial.print(F("[MAIN] Boot count: "));
-  Serial.println(settings.bootCount);
-  if (settings.bootCount != UINT32_MAX) ++settings.bootCount;
-
-  armed = settings.armed; // Restore across power loss
-  Serial.print(F("[MAIN] Restored ARMED state: "));
-  Serial.println(armed ? "ARMED" : "DISARMED");
-
-  // --- Night Mode fail-safe (frequent power-cut protection) ---
-  // At this exact point we don't know the real time yet (NTP hasn't
-  // synced — that needs WiFi, which isn't connected yet). If the last
-  // saved (manual) state was disarmed and Night Mode is enabled, we
-  // temporarily arm as a safe default — a security system should fail
-  // TOWARD protection, not away from it. This does NOT touch
-  // settings.armed in EEPROM, so the real manual preference (disarmed)
-  // is preserved. Marking armedByNightMode=true means the existing
-  // Night Mode logic in loop() will automatically self-correct this
-  // guess once real time is known: stays armed if it's genuinely still
-  // night, or auto-disarms within a minute or two if it turns out to
-  // already be daytime.
-  if (settings.nightMode && !armed) {
-    armed = true;
-    armedByNightMode = true;
-    nightModeFailsafeGuess = true;
-    Serial.println(F("[MAIN] Night Mode fail-safe: temporarily armed until time syncs (was disarmed before restart)."));
-  }
-
-  // --- Diagnostics: record the PREVIOUS session's on/off history ---
-  if (settings.sessionStartEpoch > 0 && settings.lastAliveEpoch >= settings.sessionStartEpoch) {
-    int idx = settings.historyCount % 5;
-    settings.historyStart[idx] = settings.sessionStartEpoch;
-    settings.historyEnd[idx] = settings.lastAliveEpoch;
-    if (settings.historyCount < 250) {
-      settings.historyCount++;
-    } else {
-      // Preserve modulo-5 phase across uint8 cap without wrapping to <5.
-      settings.historyCount = 5 + (settings.historyCount + 1) % 5;
+  EventLog::begin();
+  if (!EsgHealth::safeMode() && !Storage::needsRecovery()) {
+    recordPreviousSession();
+    Storage::save(settings);
+    device.armed = settings.armed;
+    if (settings.nightMode && !device.armed) {
+      // The time is not known yet. Protect until it is; Night Mode corrects this.
+      device.armed = device.armedByNightMode = device.nightGuess = true;
     }
-    Serial.println(F("[MAIN] Recorded previous session into diagnostics history."));
+    Sensor::begin();
   }
-  settings.sessionStartEpoch = 0; // Will be set once NTP syncs this session
-  if (!Storage::save(settings)) Serial.println(F("[STORAGE] Boot history save failed"));
-
-  Sensor::begin();
-  Alarm::begin();
-  Notify::begin(&settings, &armed, &lastDistanceCm,
-                &emergencyStopActive, &emergencyStopStartMillis, &muteStartMillis);
+  Notify::begin(&settings, &device);
   Stats::begin();
-  Serial.println(armed ? "[MAIN] System armed" : "[MAIN] System disarmed");
-
   WiFiManager::begin(settings);
-  if (esgCheckBootStreak()) {
-    Serial.println(F("[RECOVERY] Rapid power-cycle detected — forcing AP setup mode"));
-    WiFiManager::forceAccessPoint(true);
-  }
-
-  if (!Esg13Direct::enabled()) DashboardServer::begin(&settings, &armed, &armedByNightMode, &lastDistanceCm,
-                          &emergencyStopActive, &emergencyStopStartMillis, &muteStartMillis);
-  String dashboardUrl = "https://" + WiFiManager::getIPAddress();
-  if(Esg13Direct::enabled())Serial.println(F("[DIRECT BENCH] Dashboard and Internet unavailable; peer alarm transport only"));
-  else {
-    Serial.print(F("[MAIN] Dashboard transport starting; current address: "));
-    Serial.println(dashboardUrl);
-  }
-
-  if (!Esg13Direct::enabled() && (WiFiManager::getMode() != WiFiManager::MODE_ACCESS_POINT || settings.wifiSSID[0] != 0)) {
-    configTime(NTP_GMT_OFFSET_SEC, 0, "pool.ntp.org", "time.nist.gov");
-  }
-
-
-  Serial.println(F("[MAIN] Diagnostic commands: STATUS | OTAIDENTITY"));
-
-  // --- Calibration on first boot: intentionally NOT automatic ---
-  // Earlier versions ran a blocking 10s countdown + auto-calibration here
-  // the very first time no wall distance was on file. That's been removed
-  // on purpose — calibration is now always a deliberate action taken from
-  // the dashboard (Settings > Security > Calibrate now), so it only runs
-  // when the person is actually ready and the area is actually clear,
-  // instead of racing a fixed countdown right after a fresh flash/reset.
-  if (settings.wallDistanceCm <= 0) {
-    Serial.println(F("[MAIN] Not calibrated yet. Open the dashboard and use Settings > Security > Calibrate now when ready."));
-  } else {
-    Serial.print(F("[MAIN] Existing calibration found. Wall distance: "));
-    Serial.print(settings.wallDistanceCm, 1);
-    Serial.println(F(" cm."));
-  }
+  if (request == EsgBoot::Action::Recovery) WiFiManager::openRecovery();
+  DashboardServer::begin();
+  configTime(ESG_GMT_OFFSET_SEC, 0, "pool.ntp.org", "time.nist.gov");
+  Serial.println(device.calibrated() ? F("[BOOT] Calibrated") : F("[BOOT] Not calibrated; use the app"));
 }
 
-// Called by Calibration::run() after each sample, so calibration itself
-// doesn't need to know anything about the OLED.
-
-
-// -------------------------------------------------------------------
-// TEMPORARY TEST TOOL (Step 5/6 only) — parses Serial commands. Both
-// SETWIFI and CALIBRATE are replaced by real dashboard controls once
-// the web server exists; they exist only so we can test each module
-// in isolation before that.
-// -------------------------------------------------------------------
-void checkSerialCommands() {
-  if (!Serial.available()) return;
-  String line;
-  if (!Esg06::readSerialLine(line)) return;
-  if (line == "OTAIDENTITY") { DashboardServer::maintenanceCommand(line); return; }
-  if (line == "STATUS") { EsgRuntime::printStatus(); return; }
-  Serial.println(F("Diagnostic only: STATUS or OTAIDENTITY"));
-}
-
-static void fireIntrusion(float distanceCm) {
+// ---- Detection -----------------------------------------------------------------
+static void raiseIntrusion() {
   Alarm::trigger(settings);
   Stats::recordIntrusion();
-  Esg06::broadcastStateHint(WiFiManager::getMode() == WiFiManager::MODE_ACCESS_POINT);
-  if (settings.alarmEnabled) Notify::sendIntruderAlert(distanceCm, Alarm::getTriggerCount());
+  Esg06::broadcastStateHint();
+  if (settings.alarmEnabled) Notify::sendIntruderAlert(Alarm::getTriggerCount());
 }
-static void serviceGrace() {
-  if (!armed || emergencyStopActive) {
-    entryGraceUntilMillis=0; exitGraceUntilMillis=0; exitGraceConfirmPending=false;
-    detection.reset(); consecutiveInZone=0;
+static void serviceDelays() {
+  if (!device.armed || device.estopActive) {
+    device.entryUntil = device.exitUntil = 0;
+    device.announceExitEnd = false;
+    detection.reset();
     return;
   }
-  const uint32_t now=millis();
-  if (Esg06::due(now, exitGraceUntilMillis)) {
-    exitGraceUntilMillis=0; detection.reset(); Sensor::discardPartial(); consecutiveInZone=0;
-    if (exitGraceConfirmPending) {
-      exitGraceConfirmPending=false;
-      Notify::sendTextMessage("Exit delay ended. Check sensor health and calibration for protection status.");
-    }
+  const uint32_t now = millis();
+  if (Esg06::due(now, device.exitUntil)) {
+    device.exitUntil = 0;
+    detection.reset();
+    Sensor::discardPartial();
+    Esg06::broadcastStateHint();
+    if (device.announceExitEnd) { device.announceExitEnd = false; Notify::sendTextMessage(F("🛡️ The exit delay has ended and the Sensor is watching")); }
   }
-  if (Esg06::due(now, entryGraceUntilMillis)) {
-    entryGraceUntilMillis=0;
-    if (exitGraceUntilMillis==0) fireIntrusion(lastDistanceCm);
+  if (Esg06::due(now, device.entryUntil)) { device.entryUntil = 0; if (!device.exitUntil) raiseIntrusion(); }
+}
+static void handleReading(float cm, bool watching) {
+  device.lastDistanceCm = cm;
+  const auto zone = device.calibrated()
+      ? Esg06::zoneFor(cm, settings.triggerDistanceCm, Esg15::releaseDistance(settings.triggerDistanceCm, settings.wallDistanceCm))
+      : cm > 0 ? Esg06::Zone::Clear : Esg06::Zone::Invalid;
+  const uint8_t required = settings.sensitivityProfile == 0 ? 5 : settings.sensitivityProfile == 2 ? 1 : INTRUSION_CONFIRM_READINGS;
+  if (detection.sample(watching, zone, required) && !device.entryUntil) {
+    if (settings.entryDelaySec) {
+      device.entryUntil = Esg06::deadline(millis(), uint32_t(settings.entryDelaySec) * 1000UL);
+      Esg06::broadcastStateHint();
+    } else raiseIntrusion();
+  }
+  if (detection.sustainedTick(watching, zone, device.entryUntil != 0, millis(), uint32_t(settings.sustainedThresholdSec) * 1000UL)) {
+    Alarm::triggerSustained(settings);
+    if (settings.alarmEnabled) Notify::sendTextMessage(F("🚨 Someone is still in the protected zone"), false, true);
+  }
+  Stats::recordSensorReading(cm, cm > 0);
+
+  const auto kind = Sensor::lastReadingKind();
+  if (echoFault.sample(static_cast<uint8_t>(kind), watching, millis(), uint32_t(TAMPER_SUSTAINED_SEC) * 1000UL)) {
+    Notify::sendTextMessage(String(F("⚠️ The Sensor cannot measure properly\n\n")) +
+        (kind == Sensor::ReadingKind::BlindZone ? F("Something may be covering it.") : F("No usable echo returns. Check the wiring and what it points at.")), false, true);
   }
 }
+static void watchForFrozenSensor() {
+  static bool reported = false;
+  const bool frozen = Stats::isSensorFrozen();
+  if (frozen && !reported) Notify::sendTextMessage(F("⚠️ The Sensor reading has not changed at all for a while\n\nCheck the wiring if this continues."), false, true);
+  reported = frozen;
+}
+static void serviceDetection() {
+  static bool wasWatching = false, wasTest = false;
+  const bool watching = device.watching(), test = Notify::isTestMode();
+  if (watching != wasWatching || test != wasTest) { detection.reset(); Sensor::discardPartial(); wasWatching = watching; wasTest = test; }
+  Stats::recordState(device.armed, !settings.alarmEnabled, device.estopActive, watching);
+  if (Calibration::isRunning()) { Calibration::tick(); return; }
+  // After a long network call several readings wait; handle every one of them.
+  float cm = -1.0f;
+  for (uint8_t n = 0; n < 48 && Sensor::pollDistanceCM(cm); ++n) handleReading(cm, watching);
+  watchForFrozenSensor();
+}
+
+// ---- Time based work -------------------------------------------------------------
+static void serviceNightMode() {
+  if (!settings.nightMode) return;
+  const time_t now = time(nullptr);
+  if (now <= 100000) return;
+  const int hour = localtime(&now)->tm_hour, start = settings.nightStartHour, end = settings.nightEndHour;
+  const bool night = start == end || (start < end ? hour >= start && hour < end : hour >= start || hour < end);
+  if (!night) device.nightDisarmed = false;
+  if (night && device.armedByNightMode) device.nightGuess = false;
+  if (night && !device.armed && !device.nightDisarmed) {
+    device.armed = device.armedByNightMode = true;
+    Esg06::broadcastStateHint();
+    Notify::sendTextMessage(device.calibrated() ? F("🌙 Night Mode armed the Sensor") : F("⚠️ Night Mode is on, but the Sensor is not calibrated and cannot protect"), false, !device.calibrated());
+  } else if (!night && device.armedByNightMode) {
+    const bool guess = device.nightGuess;
+    device.armed = device.armedByNightMode = device.nightGuess = false;
+    Esg06::broadcastStateHint();
+    if (!guess) Notify::sendTextMessage(F("🌙 Night Mode has ended and the Sensor is disarmed"));
+  }
+}
+static void serviceEmergencyStop() {
+  if (!device.estopActive || device.estopRemainingSec() > 0) return;
+  Control::setEmergencyStop(false);
+  Esg06::broadcastStateHint();
+}
+static void serviceSessionLog() {
+  static bool marked = false;
+  static uint32_t savedAt = 0;
+  const time_t now = time(nullptr);
+  if (now <= 100000 || (marked && uint32_t(millis() - savedAt) < ALIVE_SAVE_INTERVAL_MS)) return;
+  if (!marked) settings.sessionStartEpoch = uint32_t(now);
+  settings.lastAliveEpoch = uint32_t(now);
+  marked = true; savedAt = millis();
+  Storage::save(settings);
+}
+static void serviceSerial() {
+  static String line;
+  while (Serial.available()) {
+    const char c = char(Serial.read());
+    if (c != '\n') { if (line.length() < 32) line += c; continue; }
+    line.trim();
+    if (line == F("STATUS")) { EsgRuntime::printStatus(); Serial.printf("[STATUS] heap %lu, lowest %lu\n", static_cast<unsigned long>(ESP.getFreeHeap()), static_cast<unsigned long>(EsgHealth::state().minHeap)); }
+    else if (line == F("OTAIDENTITY")) DashboardServer::printImageIdentity();
+    // Printed only before the first setup, while the unit is being prepared.
+    else if (line == F("SETUPCODE") && !settings.extra.claimed) Serial.println("[SETUPCODE] " + EsgSetupCode::createOrRead());
+    else Serial.println(F("Commands: STATUS, OTAIDENTITY, SETUPCODE"));
+    line = "";
+  }
+}
+static void serviceInternet() {
+  if (!WiFiManager::isConnected() || Alarm::deliveryPending() || device.entryUntil || device.exitUntil || detection.count) return;
+  static uint8_t turn = 0;
+  turn = (turn + 1) % 3;
+  if (turn == 0) { if (!Alarm::isActive()) Alarm::checkHeartbeat(settings); }
+  else if (EsgDirect::active()) return;
+  else if (turn == 1) Notify::servicePending(Alarm::isActive());
+  else if (!Alarm::isActive()) Notify::checkIncomingCommands();
+}
+
 void loop() {
-  if(!EsgRuntime::ready()){EsgRuntime::service();return;}
-  if (Storage::needsRecovery()) {
-    String command;
-    if (Esg06::readSerialLine(command)) {
-      if(command=="RECOVERY_STATUS") Serial.println(F("CONFIG_INVALID NOT_PROTECTING NO_WRITES"));
-      else if(command=="RECOVERY_REBOOT") ESP.restart();
-      else {
-        uint8_t version=0; String tag;
-        if(Esg06::migrationCommand(command,version,tag)) {
-          const bool ok=Storage::migratePhysical(version,tag.c_str());
-          Serial.println(ok?F("MIGRATION_COMMITTED_REBOOT_REQUIRED"):F("MIGRATION_REJECTED_NO_CONFIRMED_COMMIT"));
-        } else Serial.println(F("Physical recovery only: RECOVERY_MIGRATE_V<number>:<verified old tag>"));
-      }
-    }
-    delay(10); return;
+  EsgBoot::tick();
+  if (!EsgRuntime::ready()) { delay(10); return; } // the power-cycle erase still works
+  EsgHealth::tick();
+  const bool restricted = EsgHealth::safeMode() || Storage::needsRecovery();
+  if (!restricted) {
+    serviceDelays();
+    serviceDetection();
+    serviceDelays();
+    Alarm::update(settings, device.armed && !device.estopActive && !device.exitUntil);
   }
-  serviceGrace();
-  Calibration::tick();
-  WiFiManager::retry(settings,!Alarm::isActive() && !Alarm::deliveryPending(),Alarm::deliveryPending());
-  static bool wasPeerConnected=false, bootNoticeQueued=false;
-  const bool peerConnected=WiFiManager::isConnected();
-  if(peerConnected && !wasPeerConnected) { Stats::recordWifiConnected(); Alarm::announceNow(settings); }
-  wasPeerConnected=peerConnected;
-  if(!bootNoticeQueued && peerConnected && !Esg13Direct::enabled() && !Esg14::active() &&
-      WiFiManager::getMode()==WiFiManager::MODE_STATION) {
-    bootNoticeQueued=true;
-    Notify::sendTextMessage("✅ A Sensor device is back online\n\nDashboard: https://" + WiFiManager::getIPAddress());
-  }
+  const bool idle = !Alarm::isActive() && !Alarm::deliveryPending();
+  WiFiManager::retry(settings, idle, Alarm::deliveryPending());
+  DashboardServer::handleClient();
+  serviceSerial();
+  if (restricted) { delay(1); return; }
 
-  if (!esgBootStreakCleared && millis() >= 12000UL) {
-    esgBootStreakCleared = true;
-    Esg18::flagClear("/esg-boot-streak");
-  }
-  // --- Diagnostics: mark this session's start once NTP time is known,
-  // and periodically save "last alive" so next boot can show an
-  // approximate shutdown time + on/off history. ---
-  static unsigned long lastNtpWarnMillis = 0;
-  if (!sessionMarked) {
-    time_t t = time(nullptr);
-    if (t > 100000) { // NTP has synced
-      settings.sessionStartEpoch = t;
-      settings.lastAliveEpoch = t;
-      Storage::save(settings);
-      sessionMarked = true;
-      Serial.println(F("[MAIN] NTP time synced — diagnostics now active."));
-    } else if (millis() - lastNtpWarnMillis > 30000) {
-      lastNtpWarnMillis = millis();
-      Serial.println(F("[MAIN] NTP not synced yet — Diagnostics (session times) will stay blank until it syncs. Check internet/DNS if this persists."));
-    }
-  } else if (millis() - lastAliveSaveMillis > ALIVE_SAVE_INTERVAL_MS) {
-    lastAliveSaveMillis = millis();
-    time_t t = time(nullptr);
-    if (t > 100000) {
-      settings.lastAliveEpoch = t;
-      Storage::save(settings);
-    }
-  }
+  static bool wasConnected = false, announced = false;
+  const bool connected = WiFiManager::isConnected();
+  if (connected && !wasConnected) Alarm::announceNow();
+  wasConnected = connected;
+  if (connected && !announced && !EsgDirect::active()) { announced = true; Notify::sendTextMessage(F("✅ The Sensor is online")); }
 
-  // --- Emergency Stop auto-resume ---
-  if (emergencyStopActive) {
-    unsigned long elapsedSec = (millis() - emergencyStopStartMillis) / 1000UL;
-    if (elapsedSec >= (unsigned long)EMERGENCY_STOP_DURATION_MIN * 60UL) {
-      emergencyStopActive = false;
-      Esg06::broadcastStateHint(WiFiManager::getMode() == WiFiManager::MODE_ACCESS_POINT);
-      Notify::sendTextMessage("✅ Emergency Stop Expired\n\nMonitoring auto-resumed at " + Notify::currentTimeString());
-      Serial.println(F("[MAIN] Emergency Stop auto-expired."));
-    }
-  }
-
-  // --- Night Mode ---
-  // Auto-arms at night start ONLY if not already armed. Auto-disarms at
-  // night end ONLY if Night Mode itself did the arming — a manual arm
-  // (before or during the night window) is never touched by Night Mode,
-  // so the user's own decision always takes priority.
-  if (settings.nightMode) {
-    time_t now = time(nullptr);
-    if (now > 100000) { // time() only meaningful once NTP has synced
-      int hr = localtime(&now)->tm_hour;
-      bool isNight = settings.nightStartHour == settings.nightEndHour ||
-          (settings.nightStartHour < settings.nightEndHour
-            ? (hr >= settings.nightStartHour && hr < settings.nightEndHour)
-            : (hr >= settings.nightStartHour || hr < settings.nightEndHour));
-      if (!isNight) nightDisarmSuppressed = false;
-      if (isNight && !armed && !nightDisarmSuppressed) {
-        armed = true;
-        armedByNightMode = true;
-        Esg06::broadcastStateHint(false);
-        Serial.println(F("[MAIN] Night Mode: auto-arming."));
-        Notify::sendTextMessage("🌙 Night Mode Started\n\nThe system has armed itself for the night.");
-      } else if (isNight && armedByNightMode && nightModeFailsafeGuess) {
-        // The boot-time guess turned out to be correct — it really is
-        // night. From here on this is a confirmed, genuine night-arm,
-        // so the eventual dawn transition should notify normally.
-        nightModeFailsafeGuess = false;
-      } else if (!isNight && armedByNightMode) {
-        armed = false;
-        armedByNightMode = false;
-        Esg06::broadcastStateHint(false);
-        if (nightModeFailsafeGuess) {
-          // This wasn't a genuine night-to-day transition — it's the
-          // boot-time failsafe guess (see setup()) correcting itself
-          // now that real time is known and it turns out to already be
-          // daytime. Nothing to tell the user, the system was never
-          // actually night-armed this session.
-          nightModeFailsafeGuess = false;
-          Serial.println(F("[MAIN] Night Mode: failsafe guess corrected (already daytime), no notification."));
-        } else {
-          Serial.println(F("[MAIN] Night Mode: auto-disarming (was auto-armed by Night Mode)."));
-          Notify::sendTextMessage("🌙 Night Mode Ended\n\nThe system has disarmed itself for the day.");
-        }
-      }
-    }
-  }
-
-  // Temporary test tools — see checkSerialCommands() above.
-  checkSerialCommands();
-
-  static bool previousEnabled=false;
-  static bool previousTest=false;
-  const bool enabled=armed && !emergencyStopActive && exitGraceUntilMillis==0 && Esg15::usableTrigger(settings.triggerDistanceCm);
-  const bool testMode=Notify::isTestMode();
-  if (enabled!=previousEnabled || testMode!=previousTest) {
-    detection.reset(); consecutiveInZone=0; Sensor::discardPartial();
-    previousEnabled=enabled; previousTest=testMode;
-  }
-  serviceGrace();
-  Stats::recordState(armed, !settings.alarmEnabled, emergencyStopActive, enabled);
-  Alarm::update(settings, armed && !emergencyStopActive && exitGraceUntilMillis==0);
-
-  // Fresh uncalibrated setup only: no pulseIn delay or fake distance samples.
-  // Commissioned, armed, night-mode, pending or active alarms never take this branch.
-  if (WiFiManager::getMode() == WiFiManager::MODE_ACCESS_POINT &&
-      settings.wifiSSID[0] == 0 && settings.wallDistanceCm <= 0 &&
-      !armed && !settings.nightMode && !emergencyStopActive &&
-      !Alarm::isActive() && !Alarm::deliveryPending()) {
-    DashboardServer::handleClient();
-    delay(1);
-    return;
-  }
-
-  // Interrupt-captured echo; each poll starts or consumes a sample without waiting.
-  // Yield the shared Sensor::pollDistanceCM state machine while Calibration::tick() runs.
-  float distanceCm = -1.0f;
-  if (Calibration::isRunning()) {
-    if (!Esg13Direct::enabled()) DashboardServer::handleClient();
-    delay(1);
-    return;
-  }
-  if (!Sensor::pollDistanceCM(distanceCm)) { delay(1); return; }
-  lastDistanceCm = distanceCm; // Shared with the dashboard's /status endpoint
-
-  // Routine raw serial output is bounded, but transitions are still logged immediately.
-  static int8_t lastReadingState = -2;
-  static uint32_t lastReadingLog = 0;
-  if (distanceCm > 0) {
-    bool calibrated = Esg15::usableTrigger(settings.triggerDistanceCm);
-    bool inZone = calibrated && (distanceCm < settings.triggerDistanceCm);
-    const int8_t readingState = !calibrated ? 0 : (inZone ? 2 : 1);
-    if (readingState != lastReadingState || millis() - lastReadingLog >= 2000UL) {
-      lastReadingState = readingState;
-      lastReadingLog = millis();
-      Serial.print(F("[SENSOR] Distance: "));
-      Serial.print(distanceCm, 4);
-      Serial.print(F(" cm"));
-      if (calibrated) {
-        Serial.print(inZone ? F("  [WITHIN TRIGGER ZONE]") : F("  [beyond trigger zone / at wall]"));
-      } else {
-        Serial.print(F("  [not calibrated yet — type CALIBRATE]"));
-      }
-      Serial.println();
-    }
-
-    const uint8_t required=(settings.sensitivityProfile==0)?5:
-        (settings.sensitivityProfile==2)?1:INTRUSION_CONFIRM_READINGS;
-    if (detection.sample(enabled,true,inZone,required)) {
-      if (!entryGraceUntilMillis) {
-        if (settings.entryDelaySec>0) {
-          entryGraceUntilMillis=Esg06::deadline(millis(),uint32_t(settings.entryDelaySec)*1000UL);
-          Serial.println(F("[ALARM] Intrusion confirmed; entry grace started."));
-        } else fireIntrusion(distanceCm);
-      }
-    }
-    consecutiveInZone=detection.count;
-    if (detection.sustainedTick(enabled,true,inZone,entryGraceUntilMillis!=0,
-          millis(),uint32_t(settings.sustainedThresholdSec)*1000UL)) {
-      Alarm::triggerSustained(settings);
-      if (settings.alarmEnabled) Notify::sendTextMessage(
-          "Sustained presence detected in the protected zone. Please check the area.",false,true);
-    }
-
-    Stats::recordSensorReading(distanceCm, true);
-
-
-  } else {
-    if (lastReadingState != -1 || millis() - lastReadingLog >= 2000UL) {
-      lastReadingState = -1;
-      lastReadingLog = millis();
-      Serial.println(F("[SENSOR] INVALID / TIMEOUT — no reliable reading"));
-    }
-    detection.sample(enabled,false,false,1);
-    consecutiveInZone=detection.count;
-    Stats::recordSensorReading(0, false);
-
-  }
-
-  // Do not infer a physical cover from a timeout, or trust <20cm as distance.
-  const auto quality=Sensor::lastReadingKind();
-  if (echoFault.sample(static_cast<uint8_t>(quality), enabled, millis(),
-        uint32_t(TAMPER_SUSTAINED_SEC)*1000UL)) {
-    const char *reason=quality==Sensor::ReadingKind::BlindZone ?
-        "Repeated blind-zone echoes; possible obstruction" :
-        quality==Sensor::ReadingKind::Timeout ? "Repeated missing echoes" :
-        quality==Sensor::ReadingKind::OutOfRange ? "Repeated out-of-range echoes" : "Repeated unreliable echoes";
-    Serial.printf("[SENSOR] Protection degraded: %s\n", reason);
-    Notify::sendTextMessage(String("Sensor health warning: ")+reason+
-        ". This is not proof of tampering. Check sensor placement and wiring.",false,true);
-  }
-
-  // --- Sensor-frozen health check (runs always, independent of armed/zone) ---
-  // Catches a genuinely stuck sensor even at night when nothing should
-  // be near it — informational Telegram warning only, no auto-restart.
-  if (Stats::isSensorFrozen()) {
-    if (!frozenAlertSent) {
-      frozenAlertSent = true;
-      Notify::sendTextMessage("⚠️ Sensor Health Warning\n\nReading has not changed at all for over " +
-        String(SENSOR_FROZEN_THRESHOLD_SEC) + " seconds.\nA real object or environment almost always shows "
-        "tiny variation, this may indicate a stuck sensor. Please check the wiring and mounting if this persists.", false, true);
-    }
-  } else {
-    frozenAlertSent = false;
-  }
-  if (!Esg13Direct::enabled()) DashboardServer::handleClient();
+  serviceNightMode();
+  serviceEmergencyStop();
+  serviceSessionLog();
+  Storage::service(settings);
+  EventLog::service(idle);
   Notify::expirePending();
-  // Optional network tasks never precede local detection or queued alarm delivery.
-  if (WiFiManager::isConnected() && !Alarm::deliveryPending() &&
-      entryGraceUntilMillis==0 && exitGraceUntilMillis==0 && (!armed || consecutiveInZone==0 || consecutiveInZone>=5)) {
-    static uint8_t esgNetworkTurn=0;
-    if (++esgNetworkTurn==3) esgNetworkTurn=0;
-    if (esgNetworkTurn==0 && !Alarm::isActive()) Alarm::checkHeartbeat(settings);
-    else if (!Esg13Direct::enabled() && !Esg14::active() && esgNetworkTurn==1) Notify::servicePending(Alarm::isActive());
-    else if (!Esg13Direct::enabled() && !Esg14::active() && !Alarm::isActive()) Notify::checkIncomingCommands();
-  }
+  serviceInternet();
+  delay(1);
 }

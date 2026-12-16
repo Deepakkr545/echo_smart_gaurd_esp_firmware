@@ -1,112 +1,46 @@
-/*
-  =====================================================================
-  alarm.h — Alarm/Buzzer Module (public interface)
-  =====================================================================
-  DESIGN PRINCIPLE:
-  Same pattern as every other module — main.ino decides WHEN an intruder
-  event happened (by comparing sensor distance to the calibrated trigger
-  distance), but Alarm:: owns HOW the buzzer actually behaves (timing,
-  duration, silent mode, emergency stop). main.ino never calls
-  digitalWrite() on the buzzer pin directly.
-
-  SCOPE:
-  - trigger(): starts the buzzer for settings.alarmDurationSec seconds
-    (auto-stops even if the object is still in range — "Duration mode").
-    Respects settings.alarmEnabled (silent/disabled).
-  - update(): MUST be called every loop() iteration — non-blocking, just
-    checks whether the current alarm's duration has elapsed and turns
-    the buzzer off if so. This lets the rest of the firmware (sensor
-    polling, WiFi, Serial commands) keep running while an alarm sounds.
-  - testBuzzer(): short beep, for confirming wiring/volume.
-  - emergencyStop(): immediately silences the buzzer regardless of timer.
-
-  NOTE ON PERSISTENCE: triggerCount/lastTriggerMillis are RAM-only in
-  this step (reset on reboot).
-  =====================================================================
-*/
-
-#ifndef ALARM_H
-#define ALARM_H
-
+#pragma once
 #include <Arduino.h>
 #include "storage.h"
 
+// Delivers alarm commands to the linked Buzzers and keeps track of their
+// state. The Sensor has no siren of its own.
+//
+// One message is delivered at a time. STOP and panic go first, a real alarm
+// replaces a test, and an alarm raised while STOP is on its way follows it.
+// Every alarm has its own event ID, so repeating it after a lost reply is safe.
 namespace Alarm {
+  enum class BuzzerState : uint8_t { Unknown, Online, Paused, Stopped, Offline };
 
-  // Sets up the buzzer pin. Call once in setup().
-  void begin();
-  String peerLabelForAddress(const String &value);
-  String peerDisplayAddress(const String &value);
+  void update(const Settings &settings, bool automaticAllowed); // every loop()
 
-  // MUST be called every loop() iteration. Non-blocking — turns the
-  // buzzer off automatically once the current alarm's duration elapses.
-  void update(const Settings &settings, bool allowAutomaticDelivery);
-  bool deliveryPending();
-  const char *eventKind();
-  bool reportableActive();
-  uint32_t reportedAlarmCount();
-  void triggerManualPanic(const Settings &settings);
-
-  // Call when an intruder event is detected (edge-triggered — call this
-  // once per new entry into the trigger zone, not every loop iteration
-  // while the object remains there). Starts the buzzer if
-  // settings.alarmEnabled is true; always increments the trigger count
-  // regardless, so a "silenced" intrusion is still logged.
-  void trigger(const Settings &settings);
-
-  // Call once when continuous in-zone activity crosses the sustained
-  // threshold — sends a distinct PULSED buzzer pattern (not continuous)
-  // so it's audibly different from a normal short trigger.
-  void triggerSustained(const Settings &settings);
-
-  // Short test beep, independent of the settings/duration logic —
-  // for confirming the buzzer is wired correctly. Respects the buzzer
-  // hardware mute (buzzerMasterEnabled).
+  void trigger(const Settings &settings);          // confirmed intrusion
+  void triggerSustained(const Settings &settings); // the object stays in the zone
+  bool triggerManualPanic(const Settings &settings); // false if there is no Buzzer to reach
   void testBuzzer(const Settings &settings);
+  void stop(const Settings &settings);             // silence now
 
-  // Immediately silences the buzzer, canceling any in-progress alarm.
-  void emergencyStop(const Settings &settings);
-
-  // True if the buzzer is currently sounding.
-  bool isActive();
+  bool isActive();         // an alarm period is running
+  bool deliveryPending();  // a command still waits for a Buzzer
+  bool deliveryComplete(); // every Buzzer confirmed the last command
   int deliveryTargets();
   int deliveryAcknowledged();
-  bool deliveryComplete();
-
-  // Call periodically (e.g. every loop) — internally rate-limited to
-  // BUZZER_HEARTBEAT_INTERVAL_MS. Pings the remote buzzer unit; sends a
-  // Telegram alert on unreachable/restored transitions (edge-triggered,
-  // not spammy).
-  void checkHeartbeat(Settings &settings);
-
-  // Call once right after WiFi connects — pushes identity to buzzers
-  // immediately instead of waiting for the first periodic heartbeat.
-  void announceNow(const Settings &settings);
-
-  // Last known reachability of the remote buzzer unit(s) — true if AT
-  // LEAST ONE configured buzzer is reachable (updated by checkHeartbeat).
-  bool isBuzzerReachable();
-
-  // Reachability of one specific buzzer slot (0-4), for per-device display.
-  bool isBuzzerSlotReachable(int index);
-
-  // 0 if not currently connected (or time not synced when it connected).
-  uint32_t getBuzzerConnectedSince(int index);
-
-  // n=0 → most recent past connection session, n=1 → the one before.
-  // Sets both to 0 if that many sessions haven't happened yet.
-  void getBuzzerHistory(int index, int n, uint32_t &connectEpoch, uint32_t &disconnectEpoch);
-
-  // RAM-only counters (see NOTE ON PERSISTENCE above).
+  const char *eventKind();
+  bool reportableActive();      // a real alarm, not a test
+  uint32_t reportedAlarmCount();
   uint32_t getTriggerCount();
-  unsigned long getLastTriggerMillis(); // 0 if no trigger yet this session
+  unsigned long getLastTriggerMillis();
 
-  // Wipes every RAM-only counter/history this module owns (trigger count,
-  // last-trigger time, per-slot reachability + connect/disconnect history).
-  // Called by Factory Reset so a reset takes effect immediately rather
-  // than only appearing correct after the follow-up restart completes.
-  void resetAll();
+  // Regular check of one Buzzer at a time.
+  void checkHeartbeat(const Settings &settings);
+  void announceNow();
+  BuzzerState buzzerState(int slot);
+  const __FlashStringHelper *buzzerStateName(int slot);
+  bool isBuzzerReachable();
+  bool isBuzzerSlotReachable(int slot);
+  uint32_t getBuzzerConnectedSince(int slot);
+  void getBuzzerHistory(int slot, int n, uint32_t &connectEpoch, uint32_t &disconnectEpoch);
 
+  // Linked Buzzers are stored by label; the app works with their LAN address.
+  String peerLabelForAddress(const String &value);
+  String peerDisplayAddress(const String &value);
 }
-
-#endif // ALARM_H
