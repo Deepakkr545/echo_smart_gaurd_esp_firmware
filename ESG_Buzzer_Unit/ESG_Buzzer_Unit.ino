@@ -205,42 +205,14 @@ void pruneStaleSensors() {
 // ---------------------------------------------------------------------
 // OLED / display state
 // ---------------------------------------------------------------------
-bool lastButtonState = HIGH;
-unsigned long lastButtonChangeMillis = 0;
-const unsigned long DEBOUNCE_MS = 250;
-
-bool buttonLongPressTriggered = false;
-unsigned long buttonPressStartMillis = 0;
-#define LONG_PRESS_MS 5000UL
-
+// The existing five-second setup hold is timed by Timer1 so TLS cannot
+// delay silencing the output. Wi-Fi reconfiguration stays in the main loop.
 void checkButton() {
-  bool state = digitalRead(PIN_BUTTON);
-
-  // Just pressed (HIGH->LOW edge, debounced)
-  if (state != lastButtonState && (millis() - lastButtonChangeMillis) > DEBOUNCE_MS) {
-    lastButtonChangeMillis = millis();
-    lastButtonState = state;
-
-    if (state == LOW) {
-      buttonPressStartMillis = millis();
-      buttonLongPressTriggered = false;
-    }
-  }
-
-  // While still held down, watch for the long-press threshold.
-  if (state == LOW && !buttonLongPressTriggered &&
-      (millis() - buttonPressStartMillis) >= LONG_PRESS_MS) {
-    buttonLongPressTriggered = true;
-    Serial.println("[MAIN] Button held 5s — switching to setup (Access Point) mode.");
-    forceApMode();
-  }
+  if (!Esg12Buzzer::takeSetupRequest()) return;
+  Serial.println("[MAIN] Setup button held; switching to Access Point mode.");
+  forceApMode();
 }
 
-// ---------------------------------------------------------------------
-// Buzzer state machine — call every loop(). Pause/E-Stop silence the
-// PHYSICAL pin only; pattern/timer bookkeeping continues so behavior
-// resumes correctly once un-paused.
-// ---------------------------------------------------------------------
 void updateBuzzer() {
   if (!buzzActive) { Esg12Buzzer::stop(); return; }
   // A hardware timer owns the actual GPIO and absolute deadline, even while
@@ -283,7 +255,7 @@ bool checkAuth() {
     server.send(403, "text/plain", "Configure the device in the ESG app");
     return false;
   }
-  if (!(apMode) && !Esg13Direct::enabled() && !Esg14::active() && EsgFamily::allowed(server.uri()) && EsgFamily::homeLan(server) && server.authenticate("esg-family", EsgFamily::token())) return true;
+  if (!(apMode) && !Esg13Direct::enabled() && !Esg14::active() && EsgFamily::allowed(server.uri()) && EsgFamily::homeLan(server) && EsgFamily::authenticated(server)) return true;
   if (server.authenticate(cfg.dashUsername, cfg.dashPassword)) return true;
   server.requestAuthentication();
   return false;
@@ -721,7 +693,7 @@ void handleInfo() {
   // Unauthenticated discovery reveals type only, never live status, identities,
   // network topology, history or heap. Authenticated dashboard retains its API.
   if (!strlen(cfg.dashUsername) || !strlen(cfg.dashPassword) ||
-      !(server.authenticate(cfg.dashUsername, cfg.dashPassword) || (!apMode && !Esg13Direct::enabled() && !Esg14::active() && EsgFamily::homeLan(server) && server.authenticate("esg-family", EsgFamily::token())))) {
+      !(server.authenticate(cfg.dashUsername, cfg.dashPassword) || (!apMode && !Esg13Direct::enabled() && !Esg14::active() && EsgFamily::homeLan(server) && EsgFamily::authenticated(server)))) {
     if (server.hasHeader("Authorization")) {
       server.send(401, "text/plain", "Unauthorized");
     } else {
@@ -749,6 +721,7 @@ void handleInfo() {
   json += "\"rssi\":" + String(WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0) + ",";
   json += "\"resetReason\":\"" + esgJsonEscape(ESP.getResetReason()) + "\",";
   json += "\"uptimeSeconds\":" + String(millis() / 1000UL) + ",";
+  json += "\"bootEpoch\":\"" + EsgIdentity::bootEpoch() + "\",";
   json += "\"testMode\":" + String(buzzerTestModeActive ? "true" : "false") + ",";
   json += "\"currentMode\":\"" + esgJsonEscape(String(cfg.currentMode)) + "\",";
   json += "\"alarmEventKind\":\"" + String(esgAlarmEventKind) + "\",";
@@ -999,6 +972,10 @@ void handleSetMode() { handleApplyMode(); }
 
 void handleSetWifi() {
   if (!checkAuth()) return;
+  if (buzzActive) {
+    server.send(409, "text/plain", "Wait until the alarm is clear before changing Wi-Fi");
+    return;
+  }
 for(unsigned i=0;i<server.args();++i) {
     const String arg=server.argName(i);
     if (arg!="ssid" && arg!="password") { server.send(400,"text/plain","Unexpected configuration argument"); return; }
@@ -1012,11 +989,14 @@ for(unsigned i=0;i<server.args();++i) {
   }
   Esg17::LiveConfigGuard<BuzzerConfig> configGuard(cfg);
   if (!configGuard.ready()) { server.send(503,"text/plain","Insufficient memory; configuration unchanged"); return; }
+  if (!Esg18::stageWifi(cfg.wifiSSID, cfg.wifiPassword)) {
+    server.send(503, "text/plain", "Wi-Fi recovery marker unavailable");
+    return;
+  }
   ssid.toCharArray(cfg.wifiSSID, sizeof(cfg.wifiSSID));
   password.toCharArray(cfg.wifiPassword, sizeof(cfg.wifiPassword));
   if (!saveConfig()) { server.send(503,"text/plain","Persistence failed; live configuration restored; recovery required"); return; }
   configGuard.commit();
-  Esg18::flagSet("/esg-wifi-pending");
   recordShutdownTimestamp();
   server.send(200, "text/plain", "OK - restarting");
   delay(400);
@@ -1033,7 +1013,7 @@ for(unsigned i=0;i<server.args();++i) {
   }
   String user = server.hasArg("username") ? server.arg("username") : "";
   String pass = server.hasArg("password") ? server.arg("password") : "";
-  if (!Esg17::cleanText(user) || !Esg17::cleanText(pass) || user.length() == 0) {
+  if (!Esg17::cleanText(user) || !Esg17::cleanText(pass) || user.length() == 0 || user == "esg-family" || user.indexOf(':') >= 0) {
     server.send(400, "text/plain", "Invalid credentials"); return;
   }
   if (pass.length() < 12) {
@@ -1075,6 +1055,7 @@ if (!recordShutdownTimestamp()) {
 void handleFactoryReset() {
   if (!checkAuth()) return;
 if (!cfg.buzzerPaused || buzzActive) { server.send(409, "text/plain", "Pause and stop Buzzer before reset"); return; }
+  if (!EsgFamily::clearGrants()) { server.send(503,"text/plain","Family grant reset failed"); return; }
   Esg17::LiveConfigGuard<BuzzerConfig> resetGuard(cfg);
   if(!resetGuard.ready()){server.send(503,"text/plain","Insufficient memory; reset not attempted");return;}
   setFactoryConfig();
@@ -1251,6 +1232,7 @@ void retryWifiIfNeeded() {
     if (pendingWifiVerify) {
       pendingWifiVerify = false;
       Esg18::flagClear("/esg-wifi-pending");
+      Esg18::clearWifiBackup();
       Serial.println(F("[WIFI] New Wi-Fi credentials confirmed."));
     }
     if (wifiConnectingMode) {
@@ -1260,6 +1242,23 @@ void retryWifiIfNeeded() {
     return;
   }
   if (pendingWifiVerify && uint32_t(millis() - pendingWifiStart) >= 45000UL) {
+    if (buzzActive) return;
+    Esg18::WifiBackup backup{};
+    if (Esg18::readWifiBackup(backup)) {
+      Esg17::LiveConfigGuard<BuzzerConfig> guard(cfg);
+      if (guard.ready()) {
+        memcpy(cfg.wifiSSID, backup.ssid, sizeof(backup.ssid));
+        memcpy(cfg.wifiPassword, backup.password, sizeof(backup.password));
+        if (saveConfig()) {
+          guard.commit();
+          if (Esg18::clearWifiBackup()) {
+            pendingWifiStart = millis();
+            attemptConnect(false);
+            return;
+          }
+        }
+      }
+    }
     pendingWifiVerify = false;
     Esg18::flagClear("/esg-wifi-pending");
     Serial.println(F("[WIFI] Newly configured Wi-Fi failed — auto-returning to setup AP."));
@@ -1306,8 +1305,8 @@ void setup() {
   digitalWrite(PIN_BUZZER, LOW);
   pinMode(PIN_BUZZER, OUTPUT);
   static_assert(PIN_BUZZER<16,"Buzzer output must be GPIO0..15");
-  Esg12Buzzer::begin(PIN_BUZZER);
   pinMode(PIN_BUTTON, INPUT_PULLUP);
+  Esg12Buzzer::begin(PIN_BUZZER, PIN_BUTTON);
   Serial.begin(115200);
   delay(200);
   if(!EsgRuntime::begin()){
@@ -1363,15 +1362,15 @@ void setup() {
 #if 1
 #if 1
   // Fresh or physically requested AP provisioning. No factory login and no HTTP fallback.
-  server.on("/pair/family", HTTP_POST, []() { if(!esg14AdminAllowed())return;
-    if ((apMode) || Esg13Direct::enabled() || Esg14::active() || !cfg.wifiSSID[0] || !cfg.dashUsername[0] || !cfg.dashPassword[0] ||
-        !EsgFamily::homeLan(server) || server.args()!=1 || server.arg("mode")!="local" ||
-        !Esg06::mutationAllowed(server,WiFi.localIP().toString())) {
-      server.send(403,"text/plain","Home LAN required"); return;
+  auto manageFamily = []() {
+    if (!checkAuth()) return;
+    if (apMode || Esg13Direct::enabled() || Esg14::active() || !EsgFamily::homeLan(server)) {
+      server.send(403, "text/plain", "Home LAN required"); return;
     }
-    server.sendHeader("Cache-Control","no-store");
-    server.send(200,"text/plain",String("buzzer:esg-family:")+EsgFamily::token());
-  });
+    EsgFamily::manage(server);
+  };
+  server.on("/pair/family/issue", HTTP_POST, manageFamily);
+  server.on("/pair/family/revoke", HTTP_POST, manageFamily);
   server.on("/pair/enroll", HTTP_POST, []() { if(!esg14AdminAllowed())return;
     if (!(apMode)) { server.send(403, "text/plain", "Setup AP required"); return; }
     // The one-time code is checked only inside the private HTTPS server.
@@ -1430,6 +1429,10 @@ void setup() {
     if (!EsgIdentity::equalMac(server.arg("mac"), EsgIdentity::sign(message))) { server.send(403, "text/plain", "Setup authentication failed"); return; }
     Esg17::LiveConfigGuard<BuzzerConfig> setupGuard(cfg);
     if (!setupGuard.ready()) { server.send(503,"text/plain","Setup memory unavailable"); return; }
+    if (!Esg18::stageWifi("", "")) {
+      server.send(503, "text/plain", "Wi-Fi recovery marker unavailable");
+      return;
+    }
     ssid.toCharArray(cfg.wifiSSID, sizeof(cfg.wifiSSID));
     wifiPass.toCharArray(cfg.wifiPassword, sizeof(cfg.wifiPassword));
     user.toCharArray(cfg.dashUsername, sizeof(cfg.dashUsername));
@@ -1437,7 +1440,6 @@ void setup() {
     name.toCharArray(cfg.name, sizeof(cfg.name));
     if (!saveConfig()) { server.send(503, "text/plain", "Setup persistence failed"); return; }
     setupGuard.commit();
-    Esg18::flagSet("/esg-wifi-pending");
     EsgSetupCode::close();
     committed = true;
     server.sendHeader("Cache-Control", "no-store");
@@ -1749,6 +1751,8 @@ void loop() {
 #endif
   const uint32_t esgServeStart = millis();
   server.handleClient();
+  updateBuzzer();
+  checkButton();
   const uint32_t esgServeElapsed = millis() - esgServeStart;
   static uint32_t esgLastSlowServeLog = 0;
   if (esgServeElapsed >= 1000UL &&

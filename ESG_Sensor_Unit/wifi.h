@@ -51,7 +51,7 @@ namespace WiFiManager {
   // manually forced into Access Point mode), retries the saved network
   // every WIFI_RETRY_INTERVAL_MS. Safe/cheap to call constantly — it
   // internally rate-limits itself.
-  void retry(const Settings &settings, bool safeRouterProbe=false, bool deliveryPending=false);
+  void retry(Settings &settings, bool safeRouterProbe=false, bool deliveryPending=false);
   bool selectDirectPeer(const String &label);
 
   // Manually switch to Access Point mode right now, regardless of
@@ -61,7 +61,7 @@ namespace WiFiManager {
   // saved credentials) returns to normal station-mode retrying.
   void forceAccessPoint(bool recovery = false);
   bool isRecoveryMode();
-  void markWifiPending();
+  bool markWifiPending(const char *previousSsid, const char *previousPassword);
 
   // True if currently connected to a router in Station Mode.
   bool isConnected();

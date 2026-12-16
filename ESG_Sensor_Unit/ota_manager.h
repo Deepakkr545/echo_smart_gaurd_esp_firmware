@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include "storage_atomic.h"
 
 namespace Esg09 {
 inline bool version(const char *s, uint32_t (&out)[3]) {
@@ -56,6 +57,9 @@ static bool armed = false, active = false, complete = false, failed = false, sta
 static br_sha256_context digest;
 static constexpr size_t tailSize = 4;
 static uint8_t imageTail[tailSize];
+struct VersionFloor { char text[24]; };
+static Esg18::AtomicRecord<VersionFloor, 0x45534656UL> versionFloor(
+    "/esg-ota-floor", "/esg-ota-floor-stage");
 
 static bool hex64(const String &s) {
   if (s.length() != 64) return false;
@@ -73,6 +77,20 @@ static bool authorize(const String &line, const char *version, bool safe) {
   for (unsigned i = 0; i < sizeText.length(); i++) if (sizeText[i] < '0' || sizeText[i] > '9') return false;
   unsigned long size = sizeText.toInt();
   if (size < 1024 || size > 2097152UL || size > ESP.getFreeSketchSpace()) return false;
+  VersionFloor floor{};
+  const auto status = versionFloor.read(floor);
+  if (status == Esg18::ReadResult::Valid) {
+    if (!memchr(floor.text, 0, sizeof(floor.text)) ||
+        !Esg09::newer(target.c_str(), floor.text)) return false;
+  } else if (status != Esg18::ReadResult::Missing) {
+    return false;
+  }
+  if (status == Esg18::ReadResult::Missing || Esg09::newer(version, floor.text)) {
+    if (strlen(version) >= sizeof(floor.text)) return false;
+    floor = VersionFloor{};
+    strcpy(floor.text, version);
+    if (!versionFloor.commit(floor)) return false;
+  }
   expectedHash = hash; expectedVersion = target; expectedSize = size; opened = millis(); armed = true; return true;
 }
 static void abortUpload() {
@@ -115,7 +133,16 @@ static void registerRoute(Server &server, Safe safe, Auth auth) {
     }
     active = false; complete = false;
     if (!Update.end(false)) { failed = true; server.send(422, "text/plain", "Signed image verification failed"); return; }
-    staged = true; server.send(200, "text/plain", "SIGNED_IMAGE_STAGED_REBOOT_REQUIRED");
+    staged = true;
+    VersionFloor accepted{};
+    if (expectedVersion.length() >= sizeof(accepted.text)) {
+      server.send(500, "text/plain", "Image staged; version record invalid"); return;
+    }
+    expectedVersion.toCharArray(accepted.text, sizeof(accepted.text));
+    if (!versionFloor.commit(accepted)) {
+      server.send(500, "text/plain", "Image staged; version record could not be persisted"); return;
+    }
+    server.send(200, "text/plain", "SIGNED_IMAGE_STAGED_REBOOT_REQUIRED");
   }, [&server, safe, auth]() {
     auto &upload = server.upload();
     if (upload.status == UPLOAD_FILE_START) {
@@ -149,6 +176,26 @@ static void registerRoute(Server &server, Safe safe, Auth auth) {
   });
 }
 static void tick(bool safe) {
+  static bool recorded = false;
+  static uint32_t floorAttemptedAt = 0;
+  const uint32_t now = millis();
+  if (safe && !recorded && now >= 12000UL &&
+      (!floorAttemptedAt || uint32_t(now - floorAttemptedAt) >= 60000UL)) {
+    floorAttemptedAt = now;
+    VersionFloor floor{};
+    const auto state = versionFloor.read(floor);
+    if (state == Esg18::ReadResult::Missing ||
+        (state == Esg18::ReadResult::Valid && memchr(floor.text, 0, sizeof(floor.text)))) {
+      if (state == Esg18::ReadResult::Valid && !Esg09::newer(FIRMWARE_VERSION, floor.text)) {
+        recorded = true;
+      } else if (strlen(FIRMWARE_VERSION) < sizeof(floor.text)) {
+        floor = VersionFloor{};
+        strcpy(floor.text, FIRMWARE_VERSION);
+        recorded = versionFloor.commit(floor);
+        if (!recorded) Serial.println(F("[OTA] Could not persist running version floor"));
+      }
+    }
+  }
   if (armed && (!safe || millis() - opened > 120000UL)) armed = false;
   if (active && (!safe || millis() - started > 180000UL)) abortUpload();
 }

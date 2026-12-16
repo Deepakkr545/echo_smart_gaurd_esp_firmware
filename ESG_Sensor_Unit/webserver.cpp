@@ -77,7 +77,7 @@ static bool checkAuth() {
       strcmp(gSettings->dashboardPassword, DEFAULT_DASHBOARD_PASSWORD) == 0) {
     httpServer.send_P(403, PSTR("text/plain"), PSTR("Configure the device in the ESG app")); return false;
   }
-  if (!(WiFiManager::getMode() == WiFiManager::MODE_ACCESS_POINT) && !Esg13Direct::enabled() && !Esg14::active() && EsgFamily::allowed(httpServer.uri()) && EsgFamily::homeLan(httpServer) && httpServer.authenticate("esg-family", EsgFamily::token())) return true;
+  if (!(WiFiManager::getMode() == WiFiManager::MODE_ACCESS_POINT) && !Esg13Direct::enabled() && !Esg14::active() && EsgFamily::allowed(httpServer.uri()) && EsgFamily::homeLan(httpServer) && EsgFamily::authenticated(httpServer)) return true;
   if (httpServer.authenticate(gSettings->dashboardUsername, gSettings->dashboardPassword)) {
     return true;
   }
@@ -154,7 +154,7 @@ static void handleStatus() {
   if (!checkAuth()) return;
 const bool familyViewer = !(WiFiManager::getMode() == WiFiManager::MODE_ACCESS_POINT) &&
       !Esg13Direct::enabled() && !Esg14::active() && EsgFamily::homeLan(httpServer) &&
-      httpServer.authenticate("esg-family", EsgFamily::token()) &&
+      EsgFamily::authenticated(httpServer) &&
       !httpServer.authenticate(gSettings->dashboardUsername, gSettings->dashboardPassword);
   float distanceCm = (gLastDistanceCm != nullptr) ? *gLastDistanceCm : -1.0f;
   bool distanceValid = (distanceCm > 0);
@@ -183,6 +183,7 @@ const bool familyViewer = !(WiFiManager::getMode() == WiFiManager::MODE_ACCESS_P
   json += "\"peerAuthMode\":\"multi-peer-hmac-candidate\",";
   json += "\"freeHeapBytes\":" + String(ESP.getFreeHeap()) + ",";
   json += "\"uptimeSeconds\":" + String(millis() / 1000UL) + ",";
+  json += "\"bootEpoch\":\"" + EsgIdentity::bootEpoch() + "\",";
   json += "\"testMode\":" + String(Notify::isTestMode() ? "true" : "false") + ",";
   json += "\"armed\":" + String(*gArmed ? "true":"false") + ",";
   json += "\"alarmEnabled\":" + String(gSettings->alarmEnabled ? "true":"false") + ","; // Telegram mute state — despite the field's historical name, this ONLY gates Telegram alerts, not the buzzer
@@ -574,7 +575,7 @@ static void handleSetAuth() { if (!checkAuth()) return;
   }
   String user = httpServer.arg("username");
   String pass = httpServer.arg("password");
-  if (!Esg17::cleanText(user) || !Esg17::cleanText(pass) || user.length()==0 || user.length()>=sizeof(gSettings->dashboardUsername) ||
+  if (!Esg17::cleanText(user) || !Esg17::cleanText(pass) || user.length()==0 || user == "esg-family" || user.indexOf(':') >= 0 || user.length()>=sizeof(gSettings->dashboardUsername) ||
       pass.length()<12 || pass.length()>=sizeof(gSettings->dashboardPassword)) {
     httpServer.send(400,"text/plain","Empty or too long"); return;
   }
@@ -590,6 +591,7 @@ static void handleSetAuth() { if (!checkAuth()) return;
 
 static void handleFactoryReset() { if (!checkAuth()) return;
   if (*gArmed || Alarm::isActive() || Alarm::deliveryPending() || Calibration::isRunning()) { httpServer.send(409,"text/plain","Disarm, stop alarm, and finish calibration before reset"); return; }
+  if (!EsgFamily::clearGrants()) { httpServer.send(503,"text/plain","Family grant reset failed"); return; }
   if (!Storage::factoryReset()) { httpServer.send(503,"text/plain","Reset persistence failed"); return; }
   httpServer.send(200,"text/plain","Reset persisted; restarting");
 
@@ -938,9 +940,11 @@ static void handleEstopToggle() { if (!checkAuth()) return;
 }
 
 static void handleSetWifi() {
-  // The setup hotspot is not an authentication boundary. A secure build
-  // requires wired login and TLS; a legacy AP must be provisioned over USB.
   if (!checkAuth()) return;
+  if (Alarm::deliveryPending() || Alarm::isActive()) {
+    httpServer.send(409, "text/plain", "Wait until the alarm is clear before changing Wi-Fi");
+    return;
+  }
 for(unsigned i=0;i<httpServer.args();++i) {
     const String arg=httpServer.argName(i);
     if (arg!="ssid" && arg!="password") { httpServer.send(400,"text/plain","Unexpected configuration argument"); return; }
@@ -954,19 +958,16 @@ for(unsigned i=0;i<httpServer.args();++i) {
   }
   Esg17::LiveConfigGuard<Settings> configGuard(*gSettings);
   if (!configGuard.ready()) { httpServer.send(503,"text/plain","Insufficient memory; configuration unchanged"); return; }
+  if (!WiFiManager::markWifiPending(gSettings->wifiSSID, gSettings->wifiPassword)) {
+    httpServer.send(503, "text/plain", "Wi-Fi recovery marker unavailable");
+    return;
+  }
   ssid.toCharArray(gSettings->wifiSSID, sizeof(gSettings->wifiSSID));
   password.toCharArray(gSettings->wifiPassword, sizeof(gSettings->wifiPassword));
   if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; live configuration restored; recovery required"); return; }
   configGuard.commit();
-  WiFiManager::markWifiPending();
   recordShutdownTimestamp();
   httpServer.send(200,"text/plain","OK - restarting");
-  Notify::sendTextMessage("📶 WiFi Settings Updated\n\nNew SSID: " + ssid + "\nReconnecting now...");
-  const uint32_t flushStart = millis();
-  while (Notify::pendingCount() > 0 && uint32_t(millis() - flushStart) < 1500UL) {
-    Notify::servicePending();
-    yield();
-  }
   delay(200);
   ESP.restart();
 }
@@ -987,15 +988,16 @@ void begin(Settings *settingsPtr, bool *armedPtr, bool *armedByNightModePtr, flo
 #if 1
 #if 1
   // Fresh or physically requested AP provisioning. No factory login and no HTTP fallback.
-  httpServer.on("/pair/family", HTTP_POST, []() { 
-    if ((WiFiManager::getMode() == WiFiManager::MODE_ACCESS_POINT) || Esg13Direct::enabled() || Esg14::active() || !gSettings->wifiSSID[0] || !gSettings->dashboardUsername[0] || !gSettings->dashboardPassword[0] ||
-        !EsgFamily::homeLan(httpServer) || httpServer.args()!=1 || httpServer.arg("mode")!="local" ||
-        !Esg06::mutationAllowed(httpServer,WiFi.localIP().toString())) {
-      httpServer.send(403,"text/plain","Home LAN required"); return;
+  auto manageFamily = []() {
+    if (!checkAuth()) return;
+    if (WiFiManager::getMode() == WiFiManager::MODE_ACCESS_POINT ||
+        Esg13Direct::enabled() || Esg14::active() || !EsgFamily::homeLan(httpServer)) {
+      httpServer.send(403, "text/plain", "Home LAN required"); return;
     }
-    httpServer.sendHeader("Cache-Control","no-store");
-    httpServer.send(200,"text/plain",String("sensor:esg-family:")+EsgFamily::token());
-  });
+    EsgFamily::manage(httpServer);
+  };
+  httpServer.on("/pair/family/issue", HTTP_POST, manageFamily);
+  httpServer.on("/pair/family/revoke", HTTP_POST, manageFamily);
   httpServer.on("/pair/enroll", HTTP_POST, []() {
     if (!(WiFiManager::getMode() == WiFiManager::MODE_ACCESS_POINT)) { httpServer.send_P(403, PSTR("text/plain"), PSTR("Setup AP required")); return; }
     // The one-time code is checked only inside the private HTTPS server.
@@ -1054,6 +1056,10 @@ void begin(Settings *settingsPtr, bool *armedPtr, bool *armedByNightModePtr, flo
     if (!EsgIdentity::equalMac(httpServer.arg("mac"), EsgIdentity::sign(message))) { httpServer.send_P(403, PSTR("text/plain"), PSTR("Setup authentication failed")); return; }
     Esg17::LiveConfigGuard<Settings> setupGuard(*gSettings);
     if (!setupGuard.ready()) { httpServer.send(503,"text/plain","Setup memory unavailable"); return; }
+    if (!WiFiManager::markWifiPending("", "")) {
+      httpServer.send(503, "text/plain", "Wi-Fi recovery marker unavailable");
+      return;
+    }
     ssid.toCharArray(gSettings->wifiSSID, sizeof(gSettings->wifiSSID));
     wifiPass.toCharArray(gSettings->wifiPassword, sizeof(gSettings->wifiPassword));
     user.toCharArray(gSettings->dashboardUsername, sizeof(gSettings->dashboardUsername));
@@ -1061,7 +1067,6 @@ void begin(Settings *settingsPtr, bool *armedPtr, bool *armedByNightModePtr, flo
     name.toCharArray(gSettings->deviceName, sizeof(gSettings->deviceName));
     if (!Storage::save(*gSettings)) { httpServer.send_P(503, PSTR("text/plain"), PSTR("Setup persistence failed")); return; }
     setupGuard.commit();
-    WiFiManager::markWifiPending();
     EsgSetupCode::close();
     committed = true;
     httpServer.sendHeader("Cache-Control", "no-store");

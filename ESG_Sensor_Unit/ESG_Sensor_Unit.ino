@@ -256,14 +256,6 @@ void checkSerialCommands() {
   Serial.println(F("Diagnostic only: STATUS or OTAIDENTITY"));
 }
 
-// While the device is in Access Point (first-time setup) mode, the OLED
-// shows persistent "join this WiFi, then open this address" instructions
-// instead of the normal live-reading screen — there's no point showing a
-// sensor dashboard summary before the device is even reachable on the
-// person's own network. Once it's in Station mode (connected to a real
-// network), it shows the normal reading screen as before.
-
-
 static void fireIntrusion(float distanceCm) {
   Alarm::trigger(settings);
   Stats::recordIntrusion();
@@ -319,17 +311,10 @@ void loop() {
     Notify::sendTextMessage("✅ A Sensor device is back online\n\nDashboard: https://" + WiFiManager::getIPAddress());
   }
 
-  // Dashboard requests get top priority — processed BEFORE any periodic
-  // network checks (Telegram poll, buzzer heartbeat), which can each
-  // block for a couple seconds. Previously those ran first, so a button
-  // click landing during one of those checks would sit queued for
-  // seconds before being handled — this is what caused the inconsistent
-  // "sometimes fast, sometimes slow" button response.
   if (!esgBootStreakCleared && millis() >= 12000UL) {
     esgBootStreakCleared = true;
     Esg18::flagClear("/esg-boot-streak");
   }
-  if (!Esg13Direct::enabled()) DashboardServer::handleClient();
   // --- Diagnostics: mark this session's start once NTP time is known,
   // and periodically save "last alive" so next boot can show an
   // approximate shutdown time + on/off history. ---
@@ -432,6 +417,7 @@ void loop() {
       settings.wifiSSID[0] == 0 && settings.wallDistanceCm <= 0 &&
       !armed && !settings.nightMode && !emergencyStopActive &&
       !Alarm::isActive() && !Alarm::deliveryPending()) {
+    DashboardServer::handleClient();
     delay(1);
     return;
   }
@@ -439,7 +425,12 @@ void loop() {
   // Interrupt-captured echo; each poll starts or consumes a sample without waiting.
   // Yield the shared Sensor::pollDistanceCM state machine while Calibration::tick() runs.
   float distanceCm = -1.0f;
-  if (Calibration::isRunning() || !Sensor::pollDistanceCM(distanceCm)) { delay(1); return; }
+  if (Calibration::isRunning()) {
+    if (!Esg13Direct::enabled()) DashboardServer::handleClient();
+    delay(1);
+    return;
+  }
+  if (!Sensor::pollDistanceCM(distanceCm)) { delay(1); return; }
   lastDistanceCm = distanceCm; // Shared with the dashboard's /status endpoint
 
   // Routine raw serial output is bounded, but transitions are still logged immediately.
@@ -522,6 +513,7 @@ void loop() {
   } else {
     frozenAlertSent = false;
   }
+  if (!Esg13Direct::enabled()) DashboardServer::handleClient();
   Notify::expirePending();
   // Optional network tasks never precede local detection or queued alarm delivery.
   if (WiFiManager::isConnected() && !Alarm::deliveryPending() &&

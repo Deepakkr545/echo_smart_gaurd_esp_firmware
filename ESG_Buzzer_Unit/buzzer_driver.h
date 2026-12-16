@@ -43,12 +43,21 @@ struct PatternClock {
 namespace Esg12Buzzer {
 static Esg12::PatternClock clock;
 static bool installed = false;
-static uint32_t mask = 0;
+static uint32_t mask = 0, setupButtonMask = 0;
+static uint16_t setupButtonTicks = 0;
+static volatile bool setupRequested = false;
 static void IRAM_ATTR service() {
+  if (setupButtonMask && !(GPI & setupButtonMask)) {
+    if (setupButtonTicks < 1000 && ++setupButtonTicks == 1000) setupRequested = true;
+  } else {
+    setupButtonTicks = 0;
+  }
+  if (setupRequested) { clock.active = false; clock.high = false; }
   if (clock.tick(micros())) GPOS = mask; else GPOC = mask;
 }
-static void begin(uint8_t pin) {
-  if (installed || pin >= 16) return;
+static void begin(uint8_t pin, uint8_t setupButtonPin) {
+  if (installed || pin >= 16 || setupButtonPin >= 16) return;
+  setupButtonMask = 1UL << setupButtonPin;
   mask = 1UL << pin; GPOC = mask;
   timer1_attachInterrupt(service);
   timer1_enable(TIM_DIV16, TIM_EDGE, TIM_LOOP);
@@ -56,7 +65,8 @@ static void begin(uint8_t pin) {
   installed = true;
 }
 static void start(uint8_t pattern, uint32_t duration, bool muted) {
-  noInterrupts(); clock.start(micros(), pattern, duration, muted);
+  noInterrupts();
+  if (!setupRequested) clock.start(micros(), pattern, duration, muted);
   if (clock.high) GPOS = mask; else GPOC = mask;
   interrupts();
 }
@@ -64,7 +74,13 @@ static void stop() { noInterrupts(); clock.stop(); GPOC = mask; interrupts(); }
 static void extend(uint32_t remaining) { noInterrupts(); clock.extend(micros(), remaining); interrupts(); }
 static void mute(bool value) {
   if (clock.muted == value) return;
-  noInterrupts(); clock.muted = value; service(); interrupts();
+  noInterrupts(); clock.muted = value;
+  if (clock.tick(micros())) GPOS = mask; else GPOC = mask;
+  interrupts();
+}
+static bool takeSetupRequest() {
+  noInterrupts(); const bool requested = setupRequested; setupRequested = false; interrupts();
+  return requested;
 }
 static bool running() { noInterrupts(); const bool active = clock.active; interrupts(); return active; }
 } // namespace Esg12Buzzer

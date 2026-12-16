@@ -28,8 +28,16 @@ jobs:
           key: ${{ runner.os }}-pio-${{ matrix.unit }}-${{ hashFiles(format('{0}/platformio.ini', matrix.unit)) }}
 
       - name: Install PlatformIO
-        run: pip install --upgrade platformio
+        run: pip install platformio==6.1.18
 
       - name: Build ${{ matrix.unit }}
         working-directory: ${{ matrix.unit }}
         run: pio run
+
+      - name: Archive firmware evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.unit }}-${{ github.sha }}
+          path: |
+            ${{ matrix.unit }}/.pio/build/nodemcuv2/firmware.elf
+            ${{ matrix.unit }}/.pio/build/nodemcuv2/firmware.bin

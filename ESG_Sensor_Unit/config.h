@@ -22,7 +22,7 @@
 // FIRMWARE IDENTITY
 // ---------------------------------------------------------------------
 #define FIRMWARE_NAME     "Echo Smart Guard"
-#define FIRMWARE_VERSION  "1.3.0"
+#define FIRMWARE_VERSION  "1.3.1"
 #define ESG_BUILD_ID "ESG-RUNTIME-SENSOR"
 
 #define NTP_GMT_OFFSET_SEC 19800   // IST (+5:30)

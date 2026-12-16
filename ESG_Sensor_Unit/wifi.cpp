@@ -1,4 +1,5 @@
 #include "network_recovery.h"
+#include "live_config_guard.h"
 #include "wifi.h"
 #include "setup_code.h"
 #include "storage_atomic.h"
@@ -127,7 +128,7 @@ void begin(const Settings &settings) {
   attemptConnect(settings, false);
 }
 
-void retry(const Settings &settings, bool safeRouterProbe, bool deliveryPending) {
+void retry(Settings &settings, bool safeRouterProbe, bool deliveryPending) {
   if (!pendingWifiVerify && !Esg13Direct::enabled() && currentMode!=MODE_ACCESS_POINT && settings.wifiSSID[0]) {
     const uint8_t *first=firstConfiguredKey(settings);
     if(!Esg14::active())selectedDirectKey=first;
@@ -187,11 +188,29 @@ void retry(const Settings &settings, bool safeRouterProbe, bool deliveryPending)
     if (pendingWifiVerify) {
       pendingWifiVerify = false;
       Esg18::flagClear("/esg-wifi-pending");
+      Esg18::clearWifiBackup();
       Serial.println(F("[WIFI] New Wi-Fi credentials confirmed."));
     }
     return;
   }
   if (pendingWifiVerify && uint32_t(millis() - pendingWifiStart) >= 45000UL) {
+    if (!safeRouterProbe || deliveryPending) return;
+    Esg18::WifiBackup backup{};
+    if (Esg18::readWifiBackup(backup)) {
+      Esg17::LiveConfigGuard<Settings> guard(settings);
+      if (guard.ready()) {
+        memcpy(settings.wifiSSID, backup.ssid, sizeof(backup.ssid));
+        memcpy(settings.wifiPassword, backup.password, sizeof(backup.password));
+        if (Storage::save(settings)) {
+          guard.commit();
+          if (Esg18::clearWifiBackup()) {
+            pendingWifiStart = millis();
+            attemptConnect(settings, false);
+            return;
+          }
+        }
+      }
+    }
     pendingWifiVerify = false;
     Esg18::flagClear("/esg-wifi-pending");
     Serial.println(F("[WIFI] Newly configured Wi-Fi failed — auto-returning to setup AP."));
@@ -208,7 +227,9 @@ void retry(const Settings &settings, bool safeRouterProbe, bool deliveryPending)
   attemptConnect(settings);
 }
 
-void markWifiPending() { Esg18::flagSet("/esg-wifi-pending"); }
+bool markWifiPending(const char *previousSsid, const char *previousPassword) {
+  return Esg18::stageWifi(previousSsid, previousPassword);
+}
 
 bool isRecoveryMode() { return currentMode == MODE_ACCESS_POINT && recoveryAp; }
 

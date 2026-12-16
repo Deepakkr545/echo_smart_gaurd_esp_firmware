@@ -133,14 +133,41 @@ struct FsMount {
 inline bool flagExists(const char *path) {
   FsMount m; return m.ok && LittleFS.exists(path);
 }
-inline void flagSet(const char *path) {
-  FsMount m; if (!m.ok) return;
+inline bool flagSet(const char *path) {
+  FsMount m;
+  if (!m.ok) return false;
   File f = LittleFS.open(path, "w");
-  if (f) { f.write((uint8_t)1); f.close(); }
+  if (!f) return false;
+  const bool written = f.write((uint8_t)1) == 1;
+  f.flush();
+  f.close();
+  File checked = LittleFS.open(path, "r");
+  return written && checked && checked.size() == 1 && checked.read() == 1;
 }
 inline void flagClear(const char *path) {
   FsMount m; if (m.ok && LittleFS.exists(path)) LittleFS.remove(path);
 }
+struct WifiBackup { char ssid[32], password[64]; };
+inline AtomicRecord<WifiBackup, 0x45535742UL> &wifiBackupStore() {
+  static AtomicRecord<WifiBackup, 0x45535742UL> record(
+      "/esg-wifi-backup", "/esg-wifi-backup-stage");
+  return record;
+}
+inline bool stageWifi(const char *previousSsid, const char *previousPassword) {
+  WifiBackup backup{};
+  strncpy(backup.ssid, previousSsid, sizeof(backup.ssid) - 1);
+  strncpy(backup.password, previousPassword, sizeof(backup.password) - 1);
+  return wifiBackupStore().commit(backup) && flagSet("/esg-wifi-pending");
+}
+inline bool readWifiBackup(WifiBackup &backup) {
+  return wifiBackupStore().read(backup) == ReadResult::Valid &&
+      backup.ssid[0] && memchr(backup.ssid, 0, sizeof(backup.ssid)) &&
+      memchr(backup.password, 0, sizeof(backup.password));
+}
+inline bool clearWifiBackup() {
+  return wifiBackupStore().commit(WifiBackup{});
+}
+
 inline bool checkBootStreak(const char *path = "/esg-boot-streak") {
   FsMount m; if (!m.ok) return false;
   uint8_t streak = 0;
