@@ -119,9 +119,10 @@ void expirePending() {
   }
 }
 uint8_t pendingCount() { return esgNotifyQueue.count(); }
-void servicePending() {
+void servicePending(bool priorityOnly) {
   if (!isConfigured()) { esgNotifyQueue.clear(); return; }
   if (!esgNotifyQueue.pending()) return;
+  if (priorityOnly && !esgNotifyQueue.priorityPending()) return;
   const unsigned long start=millis();
   const int outcome=esgNotifyQueue.tick(gSettings->telegramBotToken,gSettings->telegramChatId,gSettings->telegramChatId2,gSettings->telegramChatId3);
   if (outcome) lastResponseMs=millis()-start;

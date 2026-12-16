@@ -13,7 +13,7 @@ namespace Notify {
   // Call every loop() — internally rate-limited (polls Telegram every
   // few seconds). Responds to the /status command with a full report.
   void checkIncomingCommands();
-  void servicePending();
+  void servicePending(bool priorityOnly = false);
   void expirePending();
   uint8_t pendingCount();
 

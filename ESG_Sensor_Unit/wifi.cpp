@@ -128,7 +128,7 @@ void begin(const Settings &settings) {
 }
 
 void retry(const Settings &settings, bool safeRouterProbe, bool deliveryPending) {
-  if (!Esg13Direct::enabled() && currentMode!=MODE_ACCESS_POINT && settings.wifiSSID[0]) {
+  if (!pendingWifiVerify && !Esg13Direct::enabled() && currentMode!=MODE_ACCESS_POINT && settings.wifiSSID[0]) {
     const uint8_t *first=firstConfiguredKey(settings);
     if(!Esg14::active())selectedDirectKey=first;
     const uint32_t now=millis();

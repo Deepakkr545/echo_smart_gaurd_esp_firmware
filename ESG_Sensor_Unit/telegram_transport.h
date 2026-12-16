@@ -249,24 +249,23 @@ inline EsgDelivery::Outcome sendOne(const String &token, const String &chat, con
   if (WiFi.status() != WL_CONNECTED || ESP.getFreeHeap() < 9000 || ESP.getMaxFreeBlockSize() < 4096) return Outcome::NotSent;
   BearSSL::WiFiClientSecure client;
   if (!client.setSSLVersion(BR_TLS12, BR_TLS12)) return Outcome::NotSent;
-  client.setTrustAnchors(&trustAnchors()); client.setBufferSizes(512, 512); client.setTimeout(2200);
+  client.setTrustAnchors(&trustAnchors()); client.setBufferSizes(512, 512); client.setTimeout(900);
   if (!client.connect("api.telegram.org", 443)) { client.stop(); return Outcome::NotSent; }
-  client.setTimeout(2200);
+  client.setTimeout(900);
   const String path = String("/bot") + token + "/sendMessage?chat_id=" + encode(chat) + "&text=" + encode(text);
   constexpr size_t cap = 1536;
   if (ESP.getFreeHeap() < cap + 1800) { client.stop(); return Outcome::NotSent; }
   std::unique_ptr<char[]> buffer(new(std::nothrow) char[cap]);
   std::unique_ptr<EsgDelivery::Response> response(buffer ? new(std::nothrow) EsgDelivery::Response(buffer.get(), cap) : nullptr);
   if (!response || !path.length()) { client.stop(); return Outcome::NotSent; }
-  String request;
-  if (!request.reserve(path.length() + 112) || !request.concat("GET ") || !request.concat(path) ||
-      !request.concat(" HTTP/1.1\r\nHost: api.telegram.org\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n")) {
-    client.stop(); return Outcome::NotSent;
-  }
   const unsigned long start = millis();
-  if (client.print(request) != request.length()) { client.stop(); return Outcome::Uncertain; }
-  while (!response->finished() && (client.connected() || client.available()) && millis() - start < 2200UL) {
-    while (!response->finished() && client.available() && millis() - start < 2200UL) {
+  if (client.print(F("GET ")) != 4 ||
+      client.print(path) != path.length() ||
+      client.print(F(" HTTP/1.1\r\nHost: api.telegram.org\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n")) == 0) {
+    client.stop(); return Outcome::Uncertain;
+  }
+  while (!response->finished() && (client.connected() || client.available()) && millis() - start < 900UL) {
+    while (!response->finished() && client.available() && millis() - start < 900UL) {
       const int v = client.read(); if (v < 0) break; response->feed(char(v));
     }
     yield();

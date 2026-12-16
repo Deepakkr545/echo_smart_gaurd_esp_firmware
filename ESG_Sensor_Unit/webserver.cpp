@@ -337,6 +337,7 @@ static bool esgSilentControl() {
 }
 
 static void handleArm() { if (!esgControlAuth()) return;
+  if (Calibration::isRunning()) { esgControlReply(409, "Calibration in progress; wait before arming"); return; }
   bool wasArmed = *gArmed;
   const bool priorSavedArmed=gSettings->armed;
   gSettings->armed=true;
@@ -525,6 +526,7 @@ static bool esg15UIntArg(const char *name,unsigned maximum,unsigned &out) {
   return esg15UniqueArg(name) && Esg15::unsignedField(httpServer.arg(name).c_str(),maximum,out);
 }
 static void handleSetTrigger() { if (!checkAuth()) return;
+  if (Calibration::isRunning()) { httpServer.send(409,"text/plain","Calibration in progress; wait before updating trigger"); return; }
   if (!httpServer.hasArg("value")) { httpServer.send(400,"text/plain","Missing value"); return; }
   float val = 0;
   if (!esg15UniqueArg("value") || !Esg15::distanceField(httpServer.arg("value").c_str(), val)) {
@@ -587,7 +589,7 @@ static void handleSetAuth() { if (!checkAuth()) return;
 }
 
 static void handleFactoryReset() { if (!checkAuth()) return;
-  if (*gArmed || Alarm::isActive() || Alarm::deliveryPending()) { httpServer.send(409,"text/plain","Disarm and stop alarm before reset"); return; }
+  if (*gArmed || Alarm::isActive() || Alarm::deliveryPending() || Calibration::isRunning()) { httpServer.send(409,"text/plain","Disarm, stop alarm, and finish calibration before reset"); return; }
   if (!Storage::factoryReset()) { httpServer.send(503,"text/plain","Reset persistence failed"); return; }
   httpServer.send(200,"text/plain","Reset persisted; restarting");
 
@@ -666,6 +668,7 @@ static void handleSetBuzzerIps() { if (!checkAuth()) return;
 
   // Keep legacy single-IP field in sync (slot 0) for backward compatibility.
   strncpy(gSettings->buzzerDeviceIp, gSettings->buzzerIps[0], sizeof(gSettings->buzzerDeviceIp)-1);
+  gSettings->buzzerDeviceIp[sizeof(gSettings->buzzerDeviceIp)-1] = '\0';
 
   if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; live configuration restored; recovery required"); return; }
   configGuard.commit();
@@ -673,6 +676,9 @@ static void handleSetBuzzerIps() { if (!checkAuth()) return;
 }
 
 static void handleRemoveBuzzerIp() { if (!checkAuth()) return;
+  if (!gArmed || *gArmed || Alarm::isActive() || Alarm::deliveryPending()) {
+    httpServer.send(409,"text/plain","Disarm and clear alarm before changing peer targets"); return;
+  }
   for(unsigned i=0;i<httpServer.args();++i) {
     const String arg=httpServer.argName(i);
     if (arg!="ip") { httpServer.send(400,"text/plain","Unexpected configuration argument"); return; }
@@ -701,6 +707,7 @@ static void handleRemoveBuzzerIp() { if (!checkAuth()) return;
     else gSettings->buzzerIps[i][0] = '\0';
   }
   strncpy(gSettings->buzzerDeviceIp, gSettings->buzzerIps[0], sizeof(gSettings->buzzerDeviceIp)-1);
+  gSettings->buzzerDeviceIp[sizeof(gSettings->buzzerDeviceIp)-1] = '\0';
 
   if (!Storage::save(*gSettings)) { httpServer.send(503,"text/plain","Persistence failed; live configuration restored; recovery required"); return; }
   configGuard.commit();

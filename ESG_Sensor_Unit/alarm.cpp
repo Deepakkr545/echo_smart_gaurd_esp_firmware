@@ -240,7 +240,7 @@ static bool sendAuthenticated(const String &ip, const String &path, unsigned lon
       static_cast<int32_t>(millis() - peerCooldownUntil[peerIndex]) < 0) {
     return false;
   }
-  if (ESP.getFreeHeap() < 9000 || ESP.getMaxFreeBlockSize() < 5000) {
+  if (ESP.getFreeHeap() < 9000 || ESP.getMaxFreeBlockSize() < 6500) {
     Serial.println(F("[ALARM] Peer TLS deferred: insufficient heap; no acknowledgement")); return false;
   }
   // One session per immutable provisioned key-table entry; never shared across peers.
@@ -396,7 +396,7 @@ void update(const Settings &settings, bool allowAutomaticDelivery) {
     if(attemptedSlot && uint32_t(millis()-lastAttemptAt)<1000UL)return;
     attemptedSlot=true; lastAttemptAt=millis(); ++pendingAttempts;
     bool commandAttempted=false;
-    const bool ok=sendRemote(pendingIps[i],pendingPath,1500,pendingSince,30000UL,&commandAttempted);
+    const bool ok=sendRemote(pendingIps[i],pendingPath,3500,pendingSince,30000UL,&commandAttempted);
     if(ok) {
       ++lastAcknowledged; recordConnStateChange(i,true); slotReachable[i]=true; slotAckAt[i]=millis(); slotAckIp[i]=pendingIps[i];
     } else if(Esg15::retryable(commandAttempted,pendingAttempts,millis(),pendingSince)) {

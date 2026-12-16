@@ -529,7 +529,7 @@ void loop() {
     static uint8_t esgNetworkTurn=0;
     if (++esgNetworkTurn==3) esgNetworkTurn=0;
     if (esgNetworkTurn==0 && !Alarm::isActive()) Alarm::checkHeartbeat(settings);
-    else if (!Esg13Direct::enabled() && !Esg14::active() && esgNetworkTurn==1) Notify::servicePending();
+    else if (!Esg13Direct::enabled() && !Esg14::active() && esgNetworkTurn==1) Notify::servicePending(Alarm::isActive());
     else if (!Esg13Direct::enabled() && !Esg14::active() && !Alarm::isActive()) Notify::checkIncomingCommands();
   }
 }

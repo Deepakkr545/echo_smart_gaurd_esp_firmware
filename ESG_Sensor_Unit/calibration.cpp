@@ -48,14 +48,25 @@ static bool finishCalibration(Settings &settings, const float *samples, int vali
     return false;
   }
 
+  const float oldWall = settings.wallDistanceCm;
+  const float oldTrigger = settings.triggerDistanceCm;
+  const uint32_t oldEpoch = settings.lastCalibrationEpoch;
+
   settings.wallDistanceCm = wallDistance;
   settings.triggerDistanceCm = triggerDistance;
   const time_t nowEpoch = time(nullptr);
   settings.lastCalibrationEpoch = (nowEpoch > 100000) ? (uint32_t)nowEpoch : 0;
 
   const bool saved = Storage::save(settings);
+  if (!saved) {
+    settings.wallDistanceCm = oldWall;
+    settings.triggerDistanceCm = oldTrigger;
+    settings.lastCalibrationEpoch = oldEpoch;
+    Serial.println(F("[CALIBRATION] FAILED: storage save error; previous calibration restored."));
+    return false;
+  }
   Serial.printf("[CALIBRATION] SUCCESS. Wall=%.1f cm, Trigger=%.1f cm.\n", wallDistance, triggerDistance);
-  return saved;
+  return true;
 }
 
 static struct {

@@ -69,8 +69,8 @@ bool recordShutdownTimestamp();
 
 #include <ESP8266WebServerSecure.h>
 static BearSSL::ESP8266WebServerSecure server(443);
-// Four bounded session slots (100 bytes each); reduce app/peer session eviction.
-static BearSSL::ServerSessions esgLanTlsSessions(4);
+// Six bounded session slots (100 bytes each); reduce app/peer session eviction.
+static BearSSL::ServerSessions esgLanTlsSessions(6);
 static void esgLanHint(bool ap) {
   static unsigned long lastSent = 0;
   if (ap || WiFi.status() != WL_CONNECTED || millis() - lastSent < 1500UL ||
@@ -662,6 +662,7 @@ void handleRemoveSensor() {
   if (!checkAuth()) return;
 if (!server.hasArg("ip")) { server.send(400, "text/plain", "Missing ip"); return; }
   String ip = server.arg("ip");
+  ip.trim();
   Esg17::LiveConfigGuard<BuzzerConfig> configGuard(cfg);
   if (!configGuard.ready()) { server.send(503,"text/plain","Insufficient memory; configuration unchanged"); return; }
   for (int i = 0; i < MAX_MANUAL_SENSORS; i++) {
@@ -1233,8 +1234,8 @@ void retryWifiIfNeeded() {
           Serial.println(F("[HANDOVER] Router recovered; private AP retired"));
         }
       }else esg14LeaseSeen=false;
-      // While sounding, do not initiate a router association which may retune the radio.
-      if(!lease && buzzActive)return;
+      // While sounding or hosting a connected peer, do not initiate a router association which retunes the radio.
+      if(!lease && (buzzActive || WiFi.softAPgetStationNum() > 0))return;
     } else if(esg14RouterLoss.due(now,lease) && !EsgConnectivity::state().scanning && Esg14Policy::elapsed(now,esg14ApAttempt,Esg14Policy::outageMs)) {
       esg14ApAttempt=now;
       if(Esg14::startAP(EsgPeer::keyAt(0))){Esg14::active()=true;esg14LeaseSeen=false;Serial.println(F("[HANDOVER] Private peer AP started; station recovery retained"));}
@@ -1674,7 +1675,7 @@ void loop() {
   if(Esg13Direct::enabled()) {
 
     if(esg13DirectReady && WiFi.getMode()==WIFI_AP && static_cast<uint32_t>(WiFi.softAPIP())!=0) server.handleClient();
-    updateBuzzer(); checkButton(); checkEstopAutoResume(); checkSerialCommands();
+    checkSerialCommands();
     const uint8_t expired=esgNotifyQueue.expire(millis());
     if(expired)esgNotifyExpired=UINT32_MAX-esgNotifyExpired<expired?UINT32_MAX:esgNotifyExpired+expired;
     yield();return;
