@@ -214,31 +214,33 @@ void checkIncomingCommands() {
   client.setTrustAnchors(&EsgP01Notify::trustAnchors());
   client.setBufferSizes(512, 512); // Default BearSSL buffers (~16KB) can OOM-crash the ESP8266 right after boot when other modules already hold most of the heap. 512B is plenty for Telegram's small JSON responses.
   if (!client.setSSLVersion(BR_TLS12,BR_TLS12)) return;
-  client.setTimeout(3000);
+  client.setTimeout(900);
   if (!client.connect("api.telegram.org", 443)) return;
 
-  String url = "/bot" + String(gSettings->telegramBotToken) + "/getUpdates?offset=" +
-               String(lastUpdateId + 1) + "&limit=5&timeout=0";
-  client.print(String("GET ") + url + " HTTP/1.0\r\nHost: api.telegram.org\r\nConnection: close\r\n\r\n");
+  String url = F("/bot"); url += gSettings->telegramBotToken;
+  url += F("/getUpdates?offset="); url += String(lastUpdateId + 1);
+  url += F("&limit=5&timeout=0");
+  client.print(F("GET ")); client.print(url);
+  client.print(F(" HTTP/1.0\r\nHost: api.telegram.org\r\nConnection: close\r\n\r\n"));
 
   String response;
-  response.reserve(2048);
+  response.reserve(1024);
   unsigned long t0 = millis();
   while ((client.connected() || client.available()) && millis() - t0 < TELEGRAM_POLL_MAX_WAIT_MS) {
     while (client.available() && millis()-t0<TELEGRAM_POLL_MAX_WAIT_MS) {
-      if (response.length() >= 8192) { client.stop(); return; }
+      if (response.length() >= 4096) { client.stop(); return; }
       response += (char)client.read();
     }
     yield();
   }
   client.stop();
 
-  const int split=response.indexOf("\r\n\r\n");
-  if(split<0 || (!response.startsWith("HTTP/1.0 200 ") && !response.startsWith("HTTP/1.1 200 ")))return;
+  const int split=response.indexOf(F("\r\n\r\n"));
+  if(split<0 || (!response.startsWith(F("HTTP/1.0 200 ")) && !response.startsWith(F("HTTP/1.1 200 "))))return;
   String headers=response.substring(0,split); headers.toLowerCase();
   // HTTP/1.0 requests should not be chunked; reject unsupported framing.
-  if(headers.indexOf("\r\ntransfer-encoding:")>=0)return;
-  const int contentAt=headers.indexOf("\r\ncontent-length:");
+  if(headers.indexOf(F("\r\ntransfer-encoding:"))>=0)return;
+  const int contentAt=headers.indexOf(F("\r\ncontent-length:"));
   const size_t bodyAt=split+4;
   if(contentAt>=0){int end=headers.indexOf('\n',contentAt+2);if(end<0)end=headers.length();
     String count=headers.substring(contentAt+17,end);count.trim();if(count.length()==0||count.length()>5)return;

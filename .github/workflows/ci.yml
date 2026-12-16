@@ -30,9 +30,13 @@ jobs:
       - name: Install PlatformIO
         run: pip install platformio==6.1.18
 
-      - name: Build ${{ matrix.unit }}
+      - name: Build ${{ matrix.unit }} (provisional mmu=4816)
         working-directory: ${{ matrix.unit }}
-        run: pio run
+        run: pio run -e nodemcuv2
+
+      - name: Build ${{ matrix.unit }} (fallback mmu=3232)
+        working-directory: ${{ matrix.unit }}
+        run: pio run -e nodemcuv2_3232
 
       - name: Archive firmware evidence
         uses: actions/upload-artifact@v4

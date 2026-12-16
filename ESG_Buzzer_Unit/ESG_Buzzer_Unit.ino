@@ -689,116 +689,128 @@ static String esgJsonEscape(const String &value) {
   return out;
 }
 
+static void jKey(String &j, const __FlashStringHelper *k) { j += '"'; j += k; j += F("\":"); }
+static void jStr(String &j, const __FlashStringHelper *k, const String &v, bool comma = true) {
+  jKey(j, k); j += '"'; j += v; j += '"'; if (comma) j += ',';
+}
+static void jBool(String &j, const __FlashStringHelper *k, bool v, bool comma = true) {
+  jKey(j, k); j += (v ? F("true") : F("false")); if (comma) j += ',';
+}
+static void jLong(String &j, const __FlashStringHelper *k, long v, bool comma = true) {
+  jKey(j, k); j += v; if (comma) j += ',';
+}
+static void jULong(String &j, const __FlashStringHelper *k, unsigned long v, bool comma = true) {
+  jKey(j, k); j += v; if (comma) j += ',';
+}
+
 void handleInfo() {
   // Unauthenticated discovery reveals type only, never live status, identities,
   // network topology, history or heap. Authenticated dashboard retains its API.
   if (!strlen(cfg.dashUsername) || !strlen(cfg.dashPassword) ||
       !(server.authenticate(cfg.dashUsername, cfg.dashPassword) || (!apMode && !Esg13Direct::enabled() && !Esg14::active() && EsgFamily::homeLan(server) && EsgFamily::authenticated(server)))) {
     if (server.hasHeader("Authorization")) {
-      server.send(401, "text/plain", "Unauthorized");
+      server.send(401, F("text/plain"), F("Unauthorized"));
     } else {
-      server.send(200, "application/json", "{\"deviceType\":\"buzzer\",\"authenticationRequired\":true}");
+      server.send(200, F("application/json"), F("{\"deviceType\":\"buzzer\",\"authenticationRequired\":true}"));
     }
     return;
   }
   String json = "{";
-  // Reserved upfront so the ~30 "+=" concatenations below reuse this one
-  // buffer instead of repeatedly reallocating — this handler is hit every
-  // ~3 seconds by the dashboard, and the resulting heap churn from dozens
-  // of tiny reallocations per call was fragmenting the heap badly enough
-  // to crash the device every few minutes. 1800 bytes comfortably covers
-  // the worst case (5 sensors + 5 manual sensors + history arrays).
   json.reserve(2400);
-  json += "\"name\":\"" + esgJsonEscape(String(cfg.name)) + "\",";
-  json += "\"id\":\"" + esgJsonEscape(String(cfg.id)) + "\",";
-  json += "\"firmwareVersion\":\"" + String(FIRMWARE_VERSION) + "\",";
-  json += "\"persistenceBlocked\":" + String((configRecoveryRequired || configWritesBlocked) ? "true" : "false") + ",";
-  json += "\"buildId\":\"" + String(ESG_BUILD_ID) + "\",";
-  json += "\"buildRole\":\"buzzer\",";
-  json += "\"cpuMHz\":" + String(ESP.getCpuFreqMHz()) + ",";
-  json += "\"peerAuthMode\":\"provisioned-hmac-candidate\",";
-  json += "\"freeHeapBytes\":" + String(ESP.getFreeHeap()) + ",";
-  json += "\"rssi\":" + String(WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0) + ",";
-  json += "\"resetReason\":\"" + esgJsonEscape(ESP.getResetReason()) + "\",";
-  json += "\"uptimeSeconds\":" + String(millis() / 1000UL) + ",";
-  json += "\"bootEpoch\":\"" + EsgIdentity::bootEpoch() + "\",";
-  json += "\"testMode\":" + String(buzzerTestModeActive ? "true" : "false") + ",";
-  json += "\"currentMode\":\"" + esgJsonEscape(String(cfg.currentMode)) + "\",";
-  json += "\"alarmEventKind\":\"" + String(esgAlarmEventKind) + "\",";
-  json += "\"buzzActive\":" + String(buzzActive ? "true" : "false") + ",";
-  json += "\"buzzerPaused\":" + String(cfg.buzzerPaused ? "true" : "false") + ",";
-  json += "\"estopActive\":" + String(buzzerEStopActive ? "true" : "false") + ",";
-  json += "\"telegramConfigured\":" + String(isTelegramConfigured() ? "true" : "false") + ",";
-  json += "\"telegramEnabled\":" + String(cfg.telegramEnabled ? "true" : "false") + ",";
-  json += "\"telegramPending\":" + String(esgNotifyQueue.count()) + ",";
-  json += "\"telegramExpired\":" + String(esgNotifyExpired) + ",";
-  json += "\"currentPattern\":" + String(currentPattern) + ",";
-  json += "\"lastBuzzSecAgo\":" + String(lastBuzzMillis > 0 ? (long)((millis() - lastBuzzMillis) / 1000) : -1) + ",";
-  json += "\"recentCallers\":[";
+  jStr(json, F("name"), esgJsonEscape(String(cfg.name)));
+  jStr(json, F("id"), esgJsonEscape(String(cfg.id)));
+  jStr(json, F("firmwareVersion"), F(FIRMWARE_VERSION));
+  jBool(json, F("persistenceBlocked"), configRecoveryRequired || configWritesBlocked);
+  jStr(json, F("buildId"), F(ESG_BUILD_ID));
+  jStr(json, F("buildRole"), F("buzzer"));
+  jULong(json, F("cpuMHz"), ESP.getCpuFreqMHz());
+  jStr(json, F("peerAuthMode"), F("provisioned-hmac-candidate"));
+  jULong(json, F("freeHeapBytes"), ESP.getFreeHeap());
+  jLong(json, F("rssi"), WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0);
+  jStr(json, F("resetReason"), esgJsonEscape(ESP.getResetReason()));
+  jULong(json, F("uptimeSeconds"), millis() / 1000UL);
+  jStr(json, F("bootEpoch"), EsgIdentity::bootEpoch());
+  jBool(json, F("testMode"), buzzerTestModeActive);
+  jStr(json, F("currentMode"), esgJsonEscape(String(cfg.currentMode)));
+  jStr(json, F("alarmEventKind"), String(esgAlarmEventKind));
+  jBool(json, F("buzzActive"), buzzActive);
+  jBool(json, F("buzzerPaused"), cfg.buzzerPaused);
+  jBool(json, F("estopActive"), buzzerEStopActive);
+  jBool(json, F("telegramConfigured"), isTelegramConfigured());
+  jBool(json, F("telegramEnabled"), cfg.telegramEnabled);
+  jLong(json, F("telegramPending"), esgNotifyQueue.count());
+  jULong(json, F("telegramExpired"), esgNotifyExpired);
+  jLong(json, F("currentPattern"), currentPattern);
+  jLong(json, F("lastBuzzSecAgo"), lastBuzzMillis > 0 ? (long)((millis() - lastBuzzMillis) / 1000) : -1);
+  jKey(json, F("recentCallers")); json += '[';
   {
     bool firstCaller = true;
     for (int offset = 1; offset <= MAX_CALLERS; offset++) {
       int idx = ((callerIdx - offset) % MAX_CALLERS + MAX_CALLERS) % MAX_CALLERS;
       if (recentCallers[idx].ip.length() == 0) continue;
-      if (!firstCaller) json += ",";
+      if (!firstCaller) json += ',';
       firstCaller = false;
-      json += "{\"ip\":\"" + esgJsonEscape(recentCallers[idx].ip) + "\",\"name\":\"" + esgJsonEscape(recentCallers[idx].name) +
-              "\",\"id\":\"" + esgJsonEscape(recentCallers[idx].id) + "\",\"epoch\":" + String(recentCallers[idx].epoch) + "}";
+      json += '{';
+      jStr(json, F("ip"), esgJsonEscape(recentCallers[idx].ip));
+      jStr(json, F("name"), esgJsonEscape(recentCallers[idx].name));
+      jStr(json, F("id"), esgJsonEscape(recentCallers[idx].id));
+      jLong(json, F("epoch"), (long)recentCallers[idx].epoch, false);
+      json += '}';
     }
   }
-  json += "],";
-  json += "\"wifiConnected\":" + String(WiFi.status() == WL_CONNECTED ? "true" : "false") + ",";
-  json += "\"currentSsid\":\"" + esgJsonEscape(WiFi.status() == WL_CONNECTED ? WiFi.SSID() : String("--")) + "\",";
-  json += "\"dashboardIp\":\"" + (WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : String("--")) + "\",";
-  json += "\"loginEnabled\":" + String(strlen(cfg.dashUsername) > 0 ? "true" : "false") + ",";
-  json += "\"sensors\":[";
+  json += F("],");
+  jBool(json, F("wifiConnected"), WiFi.status() == WL_CONNECTED);
+  jStr(json, F("currentSsid"), esgJsonEscape(WiFi.status() == WL_CONNECTED ? WiFi.SSID() : String(F("--"))));
+  jStr(json, F("dashboardIp"), WiFi.status() == WL_CONNECTED ? WiFi.localIP().toString() : String(F("--")));
+  jBool(json, F("loginEnabled"), strlen(cfg.dashUsername) > 0);
+  jKey(json, F("sensors")); json += '[';
   {
     bool first = true;
     for (int i = 0; i < MAX_SENSORS; i++) {
       if (sensors[i].ip.length() == 0) continue;
-      if (!first) json += ",";
+      if (!first) json += ',';
       first = false;
-      json += "{";
-      json += "\"ip\":\"" + esgJsonEscape(sensors[i].ip) + "\",";
-      json += "\"name\":\"" + esgJsonEscape(sensors[i].name) + "\",";
-      json += "\"id\":\"" + esgJsonEscape(sensors[i].id) + "\",";
-      json += "\"shortPattern\":" + String(sensors[i].shortPattern) + ",";
-      json += "\"shortSec\":" + String(sensors[i].shortSec) + ",";
-      json += "\"longPattern\":" + String(sensors[i].longPattern) + ",";
-      json += "\"longSec\":" + String(sensors[i].longSec) + ",";
-      json += "\"thresholdSec\":" + String(sensors[i].thresholdSec) + ",";
-      json += "\"lastAnnounceSecAgo\":" + String(sensors[i].lastAnnounceMillis > 0 ? (long)((millis() - sensors[i].lastAnnounceMillis) / 1000) : -1);
-      json += "}";
+      json += '{';
+      jStr(json, F("ip"), esgJsonEscape(sensors[i].ip));
+      jStr(json, F("name"), esgJsonEscape(sensors[i].name));
+      jStr(json, F("id"), esgJsonEscape(sensors[i].id));
+      jLong(json, F("shortPattern"), sensors[i].shortPattern);
+      jLong(json, F("shortSec"), sensors[i].shortSec);
+      jLong(json, F("longPattern"), sensors[i].longPattern);
+      jLong(json, F("longSec"), sensors[i].longSec);
+      jLong(json, F("thresholdSec"), sensors[i].thresholdSec);
+      jLong(json, F("lastAnnounceSecAgo"), sensors[i].lastAnnounceMillis > 0 ? (long)((millis() - sensors[i].lastAnnounceMillis) / 1000) : -1, false);
+      json += '}';
     }
   }
-  json += "],";
-  json += "\"manualSensors\":[";
+  json += F("],");
+  jKey(json, F("manualSensors")); json += '[';
   {
     bool first = true;
     for (int i = 0; i < MAX_MANUAL_SENSORS; i++) {
       if (strlen(cfg.manualSensors[i].ip) == 0) continue;
-      if (!first) json += ",";
+      if (!first) json += ',';
       first = false;
-      json += "{\"ip\":\"" + esgJsonEscape(String(cfg.manualSensors[i].ip)) + "\"}";
+      json += '{'; jStr(json, F("ip"), esgJsonEscape(String(cfg.manualSensors[i].ip)), false); json += '}';
     }
   }
-  json += "],";
+  json += F("],");
 
   // Diagnostics
-  json += "\"sessionStartEpoch\":" + String((long)cfg.sessionStartEpoch) + ",";
+  jLong(json, F("sessionStartEpoch"), (long)cfg.sessionStartEpoch);
   {
     String hs = "[", he = "[";
     int count = cfg.historyCount;
     int shown = (count < 5) ? count : 5;
     for (int n = 0; n < shown; n++) {
       int idx = ((count - 1 - n) % 5 + 5) % 5;
-      if (n > 0) { hs += ","; he += ","; }
-      hs += String((long)cfg.historyStart[idx]);
-      he += String((long)cfg.historyEnd[idx]);
+      if (n > 0) { hs += ','; he += ','; }
+      hs += (long)cfg.historyStart[idx];
+      he += (long)cfg.historyEnd[idx];
     }
-    hs += "]"; he += "]";
-    json += "\"historyStart\":" + hs + ",";
-    json += "\"historyEnd\":" + he + ",";
+    hs += ']'; he += ']';
+    jKey(json, F("historyStart")); json += hs; json += ',';
+    jKey(json, F("historyEnd")); json += he; json += ',';
   }
   {
     String wh = "[";
@@ -806,13 +818,13 @@ void handleInfo() {
     int shown = (count < 5) ? count : 5;
     for (int n = 0; n < shown; n++) {
       int idx = ((count - 1 - n) % 5 + 5) % 5;
-      if (n > 0) wh += ",";
-      wh += String((long)cfg.wifiReconnectLog[idx]);
+      if (n > 0) wh += ',';
+      wh += (long)cfg.wifiReconnectLog[idx];
     }
-    wh += "]";
-    json += "\"wifiHistory\":" + wh;
+    wh += ']';
+    jKey(json, F("wifiHistory")); json += wh;
   }
-  json += "}";
+  json += '}';
   server.send(200, "application/json", json);
 }
 

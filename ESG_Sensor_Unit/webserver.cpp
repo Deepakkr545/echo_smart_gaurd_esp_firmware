@@ -149,6 +149,23 @@ static String esgJsonEscape(const String &value) {
   return out;
 }
 
+static void jKey(String &j, const __FlashStringHelper *k) { j += '"'; j += k; j += F("\":"); }
+static void jStr(String &j, const __FlashStringHelper *k, const String &v, bool comma = true) {
+  jKey(j, k); j += '"'; j += v; j += '"'; if (comma) j += ',';
+}
+static void jBool(String &j, const __FlashStringHelper *k, bool v, bool comma = true) {
+  jKey(j, k); j += (v ? F("true") : F("false")); if (comma) j += ',';
+}
+static void jLong(String &j, const __FlashStringHelper *k, long v, bool comma = true) {
+  jKey(j, k); j += v; if (comma) j += ',';
+}
+static void jULong(String &j, const __FlashStringHelper *k, unsigned long v, bool comma = true) {
+  jKey(j, k); j += v; if (comma) j += ',';
+}
+static void jFloat(String &j, const __FlashStringHelper *k, float v, int dec, bool comma = true) {
+  jKey(j, k); j += String(v, dec); if (comma) j += ',';
+}
+
 static void handleStatus() {
 
   if (!checkAuth()) return;
@@ -159,7 +176,6 @@ const bool familyViewer = !(WiFiManager::getMode() == WiFiManager::MODE_ACCESS_P
   float distanceCm = (gLastDistanceCm != nullptr) ? *gLastDistanceCm : -1.0f;
   bool distanceValid = (distanceCm > 0);
   bool calibrated = Esg15::usableTrigger(gSettings->triggerDistanceCm);
-  String wifiModeStr = (WiFiManager::getMode()==WiFiManager::MODE_STATION) ? "Station":"Access Point";
 
   unsigned long muteElapsed = *gMuteStartMillis > 0 ? (millis()-*gMuteStartMillis)/1000 : 0;
   long estopRemaining = 0;
@@ -174,81 +190,81 @@ const bool familyViewer = !(WiFiManager::getMode() == WiFiManager::MODE_ACCESS_P
 
   String json = "{";
   json.reserve(2400);
-  json += "\"firmwareName\":\"" + String(FIRMWARE_NAME) + "\",";
-  json += "\"firmwareVersion\":\"" + String(FIRMWARE_VERSION) + "\",";
-  json += "\"persistenceBlocked\":" + String(Storage::persistenceBlocked() ? "true" : "false") + ",";
-  json += "\"buildId\":\"" + String(ESG_BUILD_ID) + "\",";
-  json += "\"buildRole\":\"sensor\",";
-  json += "\"cpuMHz\":" + String(ESP.getCpuFreqMHz()) + ",";
-  json += "\"peerAuthMode\":\"multi-peer-hmac-candidate\",";
-  json += "\"freeHeapBytes\":" + String(ESP.getFreeHeap()) + ",";
-  json += "\"uptimeSeconds\":" + String(millis() / 1000UL) + ",";
-  json += "\"bootEpoch\":\"" + EsgIdentity::bootEpoch() + "\",";
-  json += "\"testMode\":" + String(Notify::isTestMode() ? "true" : "false") + ",";
-  json += "\"armed\":" + String(*gArmed ? "true":"false") + ",";
-  json += "\"alarmEnabled\":" + String(gSettings->alarmEnabled ? "true":"false") + ","; // Telegram mute state — despite the field's historical name, this ONLY gates Telegram alerts, not the buzzer
-  json += "\"armedByNightMode\":" + String(*gArmedByNightMode ? "true":"false") + ",";
-  json += "\"alarmActive\":" + String(Alarm::isActive() ? "true":"false") + ",";
-  json += "\"alarmEventKind\":\"" + String(Alarm::eventKind()) + "\",";
-  json += "\"alarmDeliveryPending\":" + String(Alarm::deliveryPending() ? "true" : "false") + ",";
-  json += "\"alarmTargets\":" + String(Alarm::deliveryTargets()) + ",";
-  json += "\"alarmAcknowledged\":" + String(Alarm::deliveryAcknowledged()) + ",";
-  json += "\"distanceValid\":" + String(distanceValid ? "true":"false") + ",";
-  json += "\"distanceCm\":" + String(distanceCm,4) + ",";
-  json += "\"calibrated\":" + String(calibrated ? "true":"false") + ",";
-  json += "\"calibrating\":" + String(Calibration::isRunning() ? "true":"false") + ",";
-  json += "\"calibrationPercent\":" + String(Calibration::percent()) + ",";
-  json += "\"triggerDistanceCm\":" + String(gSettings->triggerDistanceCm,1) + ",";
-  json += "\"wallDistanceCm\":" + String(gSettings->wallDistanceCm,1) + ",";
-  json += "\"lastCalibrationEpoch\":" + String((long)gSettings->lastCalibrationEpoch) + ",";
-  json += "\"triggerCount\":" + String(Alarm::getTriggerCount()) + ",";
-  json += "\"wifiMode\":\"" + wifiModeStr + "\",";
-  json += "\"ipAddress\":\"" + WiFiManager::getIPAddress() + "\",";
-  json += "\"ssid\":\"" + esgJsonEscape(String(gSettings->wifiSSID)) + "\",";
-  json += "\"rssi\":" + String(WiFiManager::getRSSI()) + ",";
-  json += "\"resetReason\":\"" + esgJsonEscape(ESP.getResetReason()) + "\",";
-  json += "\"uptimeSec\":" + String(millis()/1000) + ",";
-  json += "\"nightMode\":" + String(gSettings->nightMode ? "true":"false") + ",";
-  json += "\"muted\":" + String(!gSettings->alarmEnabled ? "true":"false") + ",";
-  json += "\"muteElapsedSec\":" + String(muteElapsed) + ",";
-  json += "\"estopActive\":" + String(*gEStopActive ? "true":"false") + ",";
-  json += "\"estopRemainingSec\":" + String(estopRemaining) + ",";
-  json += "\"lastTriggerSecAgo\":" + String(lastTrig) + ",";
-  json += "\"botConfigured\":" + String(Notify::isConfigured() ? "true":"false") + ",";
-  json += "\"todayIntrusions\":" + String(Stats::getTodayIntrusions()) + ",";
-  json += "\"sensorHealth\":\"" + Stats::getSensorHealth() + "\",";
-  json += "\"sensorFrozen\":" + String(Stats::isSensorFrozen() ? "true":"false") + ",";
-  json += "\"minDistToday\":" + String(Stats::getMinDistanceToday(),1) + ",";
-  json += "\"maxDistToday\":" + String(Stats::getMaxDistanceToday(),1) + ",";
-  json += "\"avgDistToday\":" + String(Stats::getAvgDistanceToday(),1) + ",";
-  json += "\"sensorHz\":" + String(Stats::getSensorUpdateRateHz(),1) + ",";
-  json += "\"lastAlertSecAgo\":" + String(lastAlert) + ",";
-  json += "\"lastAlertEpoch\":" + String((long)Notify::getLastAlertEpoch()) + ",";
-  json += "\"totalAlertsSent\":" + String(Notify::getTotalSent()) + ",";
-  json += "\"telegramPending\":" + String(Notify::pendingCount()) + ",";
-  json += "\"todayAlerts\":" + String(Stats::getTodayAlerts()) + ",";
-  json += "\"protectionSec\":" + esg06Seconds(Stats::getProtectionTimeMs()) + ",";
-  json += "\"detectionEligibleSec\":" + esg06Seconds(Stats::getDetectionEligibleTimeMs()) + ",";
-  json += "\"pauseSec\":" + esg06Seconds(Stats::getPauseTimeMs()) + ",";
-  json += "\"estopTotalSec\":" + esg06Seconds(Stats::getEstopTimeMs()) + ",";
-  json += "\"longestArmedSec\":" + esg06Seconds(Stats::getLongestArmedMs()) + ",";
-  json += "\"buzzerMasterEnabled\":" + String(gSettings->buzzerMasterEnabled ? "true":"false") + ",";
-  json += "\"shortBuzzerSec\":" + String(gSettings->alarmDurationSec) + ",";
-  json += "\"longBuzzerSec\":" + String(gSettings->longTermBuzzerDurationSec) + ",";
-  json += "\"sustainedThresholdSec\":" + String(gSettings->sustainedThresholdSec) + ",";
-  json += "\"shortBuzzerPattern\":" + String(gSettings->shortTermBuzzerPattern) + ",";
-  json += "\"longBuzzerPattern\":" + String(gSettings->longTermBuzzerPattern) + ",";
-  json += "\"deviceName\":\"" + esgJsonEscape(String(gSettings->deviceName)) + "\",";
-  json += "\"deviceId\":\"" + esgJsonEscape(String(gSettings->deviceId)) + "\",";
-  json += "\"currentMode\":\"" + esgJsonEscape(String(gSettings->currentMode)) + "\",";
-  json += "\"notifyOtherEnabled\":" + String(gSettings->notifyOtherEnabled ? "true" : "false") + ",";
-  json += "\"nightStartHour\":" + String(gSettings->nightStartHour) + ",";
-  json += "\"nightEndHour\":" + String(gSettings->nightEndHour) + ",";
-  json += "\"telegramChatId2\":\"" + (familyViewer ? String("") : esgJsonEscape(String(gSettings->telegramChatId2))) + "\",";
-  json += "\"telegramChatId3\":\"" + (familyViewer ? String("") : esgJsonEscape(String(gSettings->telegramChatId3))) + "\",";
-  json += "\"exitDelaySec\":" + String(gSettings->exitDelaySec) + ",";
-  json += "\"entryDelaySec\":" + String(gSettings->entryDelaySec) + ",";
-  json += "\"sensitivityProfile\":" + String(gSettings->sensitivityProfile) + ",";
+  jStr(json, F("firmwareName"), F(FIRMWARE_NAME));
+  jStr(json, F("firmwareVersion"), F(FIRMWARE_VERSION));
+  jBool(json, F("persistenceBlocked"), Storage::persistenceBlocked());
+  jStr(json, F("buildId"), F(ESG_BUILD_ID));
+  jStr(json, F("buildRole"), F("sensor"));
+  jULong(json, F("cpuMHz"), ESP.getCpuFreqMHz());
+  jStr(json, F("peerAuthMode"), F("multi-peer-hmac-candidate"));
+  jULong(json, F("freeHeapBytes"), ESP.getFreeHeap());
+  jULong(json, F("uptimeSeconds"), millis() / 1000UL);
+  jStr(json, F("bootEpoch"), EsgIdentity::bootEpoch());
+  jBool(json, F("testMode"), Notify::isTestMode());
+  jBool(json, F("armed"), *gArmed);
+  jBool(json, F("alarmEnabled"), gSettings->alarmEnabled); // Telegram mute state only
+  jBool(json, F("armedByNightMode"), *gArmedByNightMode);
+  jBool(json, F("alarmActive"), Alarm::isActive());
+  jStr(json, F("alarmEventKind"), String(Alarm::eventKind()));
+  jBool(json, F("alarmDeliveryPending"), Alarm::deliveryPending());
+  jLong(json, F("alarmTargets"), Alarm::deliveryTargets());
+  jLong(json, F("alarmAcknowledged"), Alarm::deliveryAcknowledged());
+  jBool(json, F("distanceValid"), distanceValid);
+  jFloat(json, F("distanceCm"), distanceCm, 4);
+  jBool(json, F("calibrated"), calibrated);
+  jBool(json, F("calibrating"), Calibration::isRunning());
+  jLong(json, F("calibrationPercent"), Calibration::percent());
+  jFloat(json, F("triggerDistanceCm"), gSettings->triggerDistanceCm, 1);
+  jFloat(json, F("wallDistanceCm"), gSettings->wallDistanceCm, 1);
+  jLong(json, F("lastCalibrationEpoch"), (long)gSettings->lastCalibrationEpoch);
+  jULong(json, F("triggerCount"), Alarm::getTriggerCount());
+  jStr(json, F("wifiMode"), (WiFiManager::getMode()==WiFiManager::MODE_STATION) ? F("Station") : F("Access Point"));
+  jStr(json, F("ipAddress"), WiFiManager::getIPAddress());
+  jStr(json, F("ssid"), esgJsonEscape(String(gSettings->wifiSSID)));
+  jLong(json, F("rssi"), WiFiManager::getRSSI());
+  jStr(json, F("resetReason"), esgJsonEscape(ESP.getResetReason()));
+  jULong(json, F("uptimeSec"), millis() / 1000);
+  jBool(json, F("nightMode"), gSettings->nightMode);
+  jBool(json, F("muted"), !gSettings->alarmEnabled);
+  jULong(json, F("muteElapsedSec"), muteElapsed);
+  jBool(json, F("estopActive"), *gEStopActive);
+  jLong(json, F("estopRemainingSec"), estopRemaining);
+  jLong(json, F("lastTriggerSecAgo"), lastTrig);
+  jBool(json, F("botConfigured"), Notify::isConfigured());
+  jULong(json, F("todayIntrusions"), Stats::getTodayIntrusions());
+  jStr(json, F("sensorHealth"), Stats::getSensorHealth());
+  jBool(json, F("sensorFrozen"), Stats::isSensorFrozen());
+  jFloat(json, F("minDistToday"), Stats::getMinDistanceToday(), 1);
+  jFloat(json, F("maxDistToday"), Stats::getMaxDistanceToday(), 1);
+  jFloat(json, F("avgDistToday"), Stats::getAvgDistanceToday(), 1);
+  jFloat(json, F("sensorHz"), Stats::getSensorUpdateRateHz(), 1);
+  jLong(json, F("lastAlertSecAgo"), lastAlert);
+  jLong(json, F("lastAlertEpoch"), (long)Notify::getLastAlertEpoch());
+  jULong(json, F("totalAlertsSent"), Notify::getTotalSent());
+  jLong(json, F("telegramPending"), Notify::pendingCount());
+  jULong(json, F("todayAlerts"), Stats::getTodayAlerts());
+  jKey(json, F("protectionSec")); json += esg06Seconds(Stats::getProtectionTimeMs()); json += ',';
+  jKey(json, F("detectionEligibleSec")); json += esg06Seconds(Stats::getDetectionEligibleTimeMs()); json += ',';
+  jKey(json, F("pauseSec")); json += esg06Seconds(Stats::getPauseTimeMs()); json += ',';
+  jKey(json, F("estopTotalSec")); json += esg06Seconds(Stats::getEstopTimeMs()); json += ',';
+  jKey(json, F("longestArmedSec")); json += esg06Seconds(Stats::getLongestArmedMs()); json += ',';
+  jBool(json, F("buzzerMasterEnabled"), gSettings->buzzerMasterEnabled);
+  jLong(json, F("shortBuzzerSec"), gSettings->alarmDurationSec);
+  jLong(json, F("longBuzzerSec"), gSettings->longTermBuzzerDurationSec);
+  jLong(json, F("sustainedThresholdSec"), gSettings->sustainedThresholdSec);
+  jLong(json, F("shortBuzzerPattern"), gSettings->shortTermBuzzerPattern);
+  jLong(json, F("longBuzzerPattern"), gSettings->longTermBuzzerPattern);
+  jStr(json, F("deviceName"), esgJsonEscape(String(gSettings->deviceName)));
+  jStr(json, F("deviceId"), esgJsonEscape(String(gSettings->deviceId)));
+  jStr(json, F("currentMode"), esgJsonEscape(String(gSettings->currentMode)));
+  jBool(json, F("notifyOtherEnabled"), gSettings->notifyOtherEnabled);
+  jLong(json, F("nightStartHour"), gSettings->nightStartHour);
+  jLong(json, F("nightEndHour"), gSettings->nightEndHour);
+  jStr(json, F("telegramChatId2"), familyViewer ? String() : esgJsonEscape(String(gSettings->telegramChatId2)));
+  jStr(json, F("telegramChatId3"), familyViewer ? String() : esgJsonEscape(String(gSettings->telegramChatId3)));
+  jLong(json, F("exitDelaySec"), gSettings->exitDelaySec);
+  jLong(json, F("entryDelaySec"), gSettings->entryDelaySec);
+  jLong(json, F("sensitivityProfile"), gSettings->sensitivityProfile);
 
   // --- Multi-buzzer arrays ---
   {
@@ -256,27 +272,27 @@ const bool familyViewer = !(WiFiManager::getMode() == WiFiManager::MODE_ACCESS_P
     bool first = true;
     for (int i = 0; i < MAX_BUZZER_UNITS; i++) {
       if (strlen(gSettings->buzzerIps[i]) == 0) continue;
-      if (!first) { ipsArr += ","; reachArr += ","; sinceArr += ","; hist1Arr += ","; hist2Arr += ","; }
-      ipsArr += "\"" + esgJsonEscape(Alarm::peerDisplayAddress(String(gSettings->buzzerIps[i]))) + "\"";
-      reachArr += Alarm::isBuzzerSlotReachable(i) ? "true" : "false";
-      sinceArr += String((long)Alarm::getBuzzerConnectedSince(i));
+      if (!first) { ipsArr += ','; reachArr += ','; sinceArr += ','; hist1Arr += ','; hist2Arr += ','; }
+      ipsArr += '"'; ipsArr += esgJsonEscape(Alarm::peerDisplayAddress(String(gSettings->buzzerIps[i]))); ipsArr += '"';
+      reachArr += Alarm::isBuzzerSlotReachable(i) ? F("true") : F("false");
+      sinceArr += (long)Alarm::getBuzzerConnectedSince(i);
 
       uint32_t c1, d1, c2, d2;
       Alarm::getBuzzerHistory(i, 0, c1, d1);
       Alarm::getBuzzerHistory(i, 1, c2, d2);
-      hist1Arr += "{\"c\":" + String((long)c1) + ",\"d\":" + String((long)d1) + "}";
-      hist2Arr += "{\"c\":" + String((long)c2) + ",\"d\":" + String((long)d2) + "}";
+      hist1Arr += F("{\"c\":"); hist1Arr += (long)c1; hist1Arr += F(",\"d\":"); hist1Arr += (long)d1; hist1Arr += '}';
+      hist2Arr += F("{\"c\":"); hist2Arr += (long)c2; hist2Arr += F(",\"d\":"); hist2Arr += (long)d2; hist2Arr += '}';
       first = false;
     }
-    ipsArr += "]"; reachArr += "]"; sinceArr += "]"; hist1Arr += "]"; hist2Arr += "]";
-    json += "\"buzzerIps\":" + ipsArr + ",";
-    json += "\"buzzerReachableList\":" + reachArr + ",";
-    json += "\"buzzerConnectedSince\":" + sinceArr + ",";
-    json += "\"buzzerHistory1\":" + hist1Arr + ",";
-    json += "\"buzzerHistory2\":" + hist2Arr + ",";
+    ipsArr += ']'; reachArr += ']'; sinceArr += ']'; hist1Arr += ']'; hist2Arr += ']';
+    jKey(json, F("buzzerIps")); json += ipsArr; json += ',';
+    jKey(json, F("buzzerReachableList")); json += reachArr; json += ',';
+    jKey(json, F("buzzerConnectedSince")); json += sinceArr; json += ',';
+    jKey(json, F("buzzerHistory1")); json += hist1Arr; json += ',';
+    jKey(json, F("buzzerHistory2")); json += hist2Arr; json += ',';
   }
 
-  json += "\"buzzerReachable\":" + String(Alarm::isBuzzerReachable() ? "true":"false") + ",";
+  jBool(json, F("buzzerReachable"), Alarm::isBuzzerReachable());
 
   // --- Diagnostics ---
   {
@@ -286,19 +302,19 @@ const bool familyViewer = !(WiFiManager::getMode() == WiFiManager::MODE_ACCESS_P
     int shown = (count < 5) ? count : 5;
     for (int n = 0; n < shown; n++) {
       int idx = ((count - 1 - n) % 5 + 5) % 5;
-      if (n > 0) { histStartArr += ","; histEndArr += ","; }
-      histStartArr += String(gSettings->historyStart[idx]);
-      histEndArr += String(gSettings->historyEnd[idx]);
+      if (n > 0) { histStartArr += ','; histEndArr += ','; }
+      histStartArr += gSettings->historyStart[idx];
+      histEndArr += gSettings->historyEnd[idx];
       if (n == 0) lastShutdown = gSettings->historyEnd[idx];
     }
-    histStartArr += "]"; histEndArr += "]";
-    json += "\"lastShutdownEpoch\":" + String(lastShutdown) + ",";
-    json += "\"historyStart\":" + histStartArr + ",";
-    json += "\"historyEnd\":" + histEndArr + ",";
-    json += "\"sessionStartEpoch\":" + String((long)gSettings->sessionStartEpoch);
+    histStartArr += ']'; histEndArr += ']';
+    jLong(json, F("lastShutdownEpoch"), lastShutdown);
+    jKey(json, F("historyStart")); json += histStartArr; json += ',';
+    jKey(json, F("historyEnd")); json += histEndArr; json += ',';
+    jLong(json, F("sessionStartEpoch"), (long)gSettings->sessionStartEpoch, false);
   }
-  json += "}";
-  httpServer.send(200, "application/json", json);
+  json += '}';
+  httpServer.send(200, F("application/json"), json);
 }
 
 extern unsigned long entryGraceUntilMillis;

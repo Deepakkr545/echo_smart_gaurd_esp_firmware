@@ -249,9 +249,9 @@ inline EsgDelivery::Outcome sendOne(const String &token, const String &chat, con
   if (WiFi.status() != WL_CONNECTED || ESP.getFreeHeap() < 9000 || ESP.getMaxFreeBlockSize() < 4096) return Outcome::NotSent;
   BearSSL::WiFiClientSecure client;
   if (!client.setSSLVersion(BR_TLS12, BR_TLS12)) return Outcome::NotSent;
-  client.setTrustAnchors(&trustAnchors()); client.setBufferSizes(512, 512); client.setTimeout(1500);
+  client.setTrustAnchors(&trustAnchors()); client.setBufferSizes(512, 512); client.setTimeout(900);
   if (!client.connect("api.telegram.org", 443)) { client.stop(); return Outcome::NotSent; }
-  client.setTimeout(1500);
+  client.setTimeout(900);
   const String path = String("/bot") + token + "/sendMessage?chat_id=" + encode(chat) + "&text=" + encode(text);
   constexpr size_t cap = 1536;
   if (ESP.getFreeHeap() < cap + 1800) { client.stop(); return Outcome::NotSent; }
@@ -264,8 +264,8 @@ inline EsgDelivery::Outcome sendOne(const String &token, const String &chat, con
       client.print(F(" HTTP/1.1\r\nHost: api.telegram.org\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n")) == 0) {
     client.stop(); return Outcome::Uncertain;
   }
-  while (!response->finished() && (client.connected() || client.available()) && millis() - start < 1500UL) {
-    while (!response->finished() && client.available() && millis() - start < 1500UL) {
+  while (!response->finished() && (client.connected() || client.available()) && millis() - start < 900UL) {
+    while (!response->finished() && client.available() && millis() - start < 900UL) {
       const int v = client.read(); if (v < 0) break; response->feed(char(v));
     }
     yield();
