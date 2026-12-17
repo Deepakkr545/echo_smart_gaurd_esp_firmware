@@ -54,7 +54,9 @@ static SirenState siren;
 static SensorInfo sensors[MAX_SENSORS];
 static CallerInfo callers[5];
 static uint8_t nextCaller = 0;
-static EsgP01Notify::Queue telegramQueue;
+bool peerPacketWaiting();
+// A handshake ends at once when a Sensor, the button or a phone waits.
+static EsgP01Notify::Service telegram([]() { return peerPacketWaiting() || server.getServer().hasClient(); });
 static bool testMode = false;   // messages are marked as a test
 static bool setupMode = false;  // no Wi-Fi is saved; only the setup hotspot runs
 static bool recovery = false;   // setup hotspot beside the normal connection
@@ -64,15 +66,15 @@ void sendTelegram(const String &text) {
   if (!cfg.telegramBotToken[0] || !cfg.telegramEnabled) return;
   String full = testMode ? String(F("🧪 TEST MODE\n\n")) + text : text;
   full += F("\n\n🔊 Buzzer: "); full += cfg.name;
-  if (!telegramQueue.push(full, siren.active && siren.real, cfg.telegramBotToken, cfg.telegramChatId, cfg.telegramChatId2, cfg.telegramChatId3))
+  if (!telegram.queue.push(full, siren.active && siren.real, cfg.telegramBotToken, cfg.telegramChatId, cfg.telegramChatId2, cfg.telegramChatId3))
     Serial.println(F("[TELEGRAM] Queue full; message not queued"));
 }
 void serviceTelegram() {
-  if (!cfg.telegramBotToken[0] || !cfg.telegramEnabled) { telegramQueue.clear(); return; }
-  telegramQueue.expire(millis());
-  // Sending blocks the loop, so it waits until the siren has stopped.
-  if (siren.active || setupMode || EsgDirect::active() || WiFi.status() != WL_CONNECTED || !telegramQueue.pending()) return;
-  telegramQueue.tick(cfg.telegramBotToken, cfg.telegramChatId, cfg.telegramChatId2, cfg.telegramChatId3);
+  if (!cfg.telegramBotToken[0] || !cfg.telegramEnabled) { telegram.queue.clear(); telegram.release(); return; }
+  telegram.queue.expire(millis());
+  if (setupMode || EsgDirect::active()) { telegram.release(); return; }
+  if (siren.active) return; // the siren, STOP and the phones have the whole processor
+  telegram.tick(cfg.telegramBotToken, cfg.telegramChatId, cfg.telegramChatId2, cfg.telegramChatId3, false, false, nullptr);
 }
 
 // ---- Siren -----------------------------------------------------------------------
@@ -86,6 +88,7 @@ void startSiren(int pattern, uint32_t durationMs, const char *event) {
   siren.startedAt = siren.lastAt = millis();
   if (siren.real) ++siren.alarms;
   Esg12Buzzer::start(pattern, durationMs, sirenBlocked());
+  siren.soundAtUs = micros(); ++siren.sounds;
 }
 void stopSiren() {
   Esg12Buzzer::stop();
@@ -188,6 +191,7 @@ void setup() {
   if (!EsgRuntime::begin(EsgRuntime::RoleBuzzer)) return;
 
   loadConfig();
+  EsgAccess::begin(cfg.dashUsername, cfg.dashPassword);
   if (!configNeedsRecovery()) { recordPreviousSession(); saveConfig(); }
   testMode = strcmp(cfg.currentMode, "test") == 0;
   beginWifi();
@@ -204,13 +208,15 @@ void loop() {
   if (!EsgRuntime::ready()) { delay(10); return; } // erase by button or power still works
   EsgHealth::tick();
   serviceSiren();
+  servicePeerPackets(); // alarms go before the phones
   serviceWifi();
   EsgPairing::sizeBuffers(server, EsgMaintenance::uploadExpected());
+  if (server.getServer().hasClient() && ESP.getFreeHeap() < 15000UL) telegram.release(); // a phone goes first
   server.handleClient();
   serviceSiren();
   serviceButton();
-  answerPeerDiscovery();
   servicePeerPackets();
+  answerPeerDiscovery();
   EsgMaintenance::tick(maintenanceAllowed());
   serviceSerial();
   if (EsgHealth::safeMode() || configNeedsRecovery()) { delay(1); return; }

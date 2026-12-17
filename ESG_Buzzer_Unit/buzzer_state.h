@@ -18,6 +18,9 @@ struct SirenState {
   uint32_t quietUntil = 0;      // silenced with the button; 0 = not
   bool estop = false;
   uint32_t estopSince = 0;
+  uint32_t sounds = 0, soundAtUs = 0;
+  uint32_t soundUs = 0;         // last alarm: from reading the packet to the sound
+  uint32_t waitMs = 0;          // and the longest the packet can have waited before
 };
 
 // One entry per linked Sensor, at the same position as its pair key.

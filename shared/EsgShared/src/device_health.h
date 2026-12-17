@@ -74,6 +74,7 @@ inline bool runIfRequested() {
   static const char *const files[] = {
     "/esg-prov20.bin", "/esg-prov20.tmp",
     "/esg-config19.bin", "/esg-config19.tmp", "/esg-config19.bak", // both units
+    "/esg-access", "/esg-access-stage", "/esg-access-lock", "/esg-access-lock-stage",
     "/esg-family-grants", "/esg-family-grants-stage",
     "/esg-wifi-backup", "/esg-wifi-backup-stage", "/esg-wifi-backup2", "/esg-wifi-backup2-stage", "/esg-wifi-pending",
     "/esg-events", "/esg-events-stage", "/esg-p06-a.bin", "/esg-p06-b.bin", "/esg-boot-streak",

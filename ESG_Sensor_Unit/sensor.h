@@ -9,6 +9,18 @@ namespace Sensor {
 
   void begin();
 
+  // Gives the next single ping: its distance, or a negative value, and the time
+  // it was sent in units of 1.024 ms (see pingClock).
+  // early: it followed the one before sooner than the normal pace.
+  bool pollPing(float &cm, uint16_t &sentAt, bool &early);
+  // An echo closer than this is followed by two quick pings; 0 = never.
+  void watchZone(float cm);
+  uint16_t pingClock();
+  // Adds a ping to the filtered reading; true when a reading is complete.
+  bool addToReading(float ping, float &distanceCm);
+  // True when a stored ping that was not looked at yet is closer than this.
+  bool closerPending(float cm);
+
   // Gives the next filtered reading, or false when none is waiting. The value
   // is -1 when the reading is not usable. Call until it returns false.
   bool pollDistanceCM(float &distanceCm);

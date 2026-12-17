@@ -7,6 +7,7 @@
 #include "event_log.h"
 #include "network_recovery.h"
 #include "notify.h"
+#include "state.h"
 #include "web_security.h"
 #include "wifi.h"
 #include <ESP8266WiFi.h>
@@ -148,7 +149,7 @@ static String urlEncode(const String &value) {
 
 // Waits for the answer and repeats the same packet while it is missing. The
 // Buzzer carries a repeated packet out only once.
-static Reply sendPacket(int index, const IPAddress &destination, const String &path, uint32_t timeoutMs) {
+static Reply sendPacket(int index, const IPAddress &destination, const String &path, uint32_t timeoutMs, bool check) {
   static std::unique_ptr<EsgOscore::Client> clients[MAX_BUZZER_UNITS]; // only for linked Buzzers
   static uint8_t context[EsgOscore::ContextSize]; // random for each start; the radio is on by now
   static bool haveContext = false;
@@ -174,12 +175,13 @@ static Reply sendPacket(int index, const IPAddress &destination, const String &p
   char text[16];
   bool answered = false;
   while (!answered && uint32_t(millis() - started) < timeoutMs) {
+    if (check && device.movementWaiting()) break; // an alarm may be next
     if (!gap || uint32_t(millis() - sentAt) >= gap) {
       if (link.beginPacket(destination, EsgOscore::Port)) { link.write(packet, size); link.endPacket(); }
       sentAt = millis();
-      gap = !gap ? 150 : gap < 800 ? gap * 2 : gap;
+      gap = !gap ? 60 : gap < 800 ? gap * 2 : gap;
     }
-    delay(2);
+    delay(1);
     const int received = link.parsePacket();
     if (received <= 0) continue;
     uint8_t reply[EsgOscore::MaxReply], echo[EsgOscore::EchoSize];
@@ -203,6 +205,10 @@ static Reply sendPacket(int index, const IPAddress &destination, const String &p
   link.stop();
   if (!answered) return Reply::NoAnswer;
   if (code == EsgOscore::Changed) {
+    if (char *router = strchr(text, '+')) {
+      if (EsgDirect::active()) WiFiManager::notePeerRouter(router[1] == 'r');
+      *router = 0;
+    }
     lastPeerState = !strcmp(text, "paused") ? BuzzerState::Paused : !strcmp(text, "stopped") ? BuzzerState::Stopped : BuzzerState::Online;
     return Reply::Ok;
   }
@@ -265,7 +271,9 @@ static Link links[MAX_BUZZER_UNITS]; // how each linked Buzzer answered last
 Link linkOf(const String &label) { const int i = peerIndex(label); return i < 0 || i >= MAX_BUZZER_UNITS ? Link::Unknown : links[i]; }
 
 // check: the regular check, which also finds out that an old Buzzer was updated.
-static Reply sendRemote(const String &target, const String &path, uint32_t timeoutMs, bool check) {
+// first: the first try of an alarm. It is short, so one Buzzer that is switched
+// off cannot hold up the others.
+static Reply sendRemote(const String &target, const String &path, uint32_t timeoutMs, bool check, bool first = false) {
   receivePeerAddress();
   const int index = peerIndex(peerLabelForAddress(target));
   if (index < 0 || index >= MAX_BUZZER_UNITS) return Reply::NoAnswer;
@@ -285,17 +293,18 @@ static Reply sendRemote(const String &target, const String &path, uint32_t timeo
   // A Buzzer that has answered a packet since the start never needs HTTPS.
   // Sending both ways is safe: the event ID makes it sound only once.
   const bool oldFirst = links[index] == Link::Https && !check;
-  if (oldFirst) { const Reply r = sendHttps(index, destination, path, timeoutMs); if (r != Reply::NoAnswer) return r; }
-  const uint32_t wait = links[index] == Link::Packet ? timeoutMs : links[index] == Link::Https ? 500UL : 1000UL;
+  if (oldFirst) { const Reply r = sendHttps(index, destination, path, 3000UL); if (r != Reply::NoAnswer) return r; }
+  const uint32_t limit = links[index] == Link::Packet ? timeoutMs : links[index] == Link::Https ? 500UL : 1000UL;
+  const uint32_t wait = limit < timeoutMs ? limit : timeoutMs;
 #else
-  (void)check;
+  (void)first;
   const uint32_t wait = timeoutMs;
 #endif
-  Reply r = sendPacket(index, destination, path, wait);
+  Reply r = sendPacket(index, destination, path, wait, check);
   if (r != Reply::NoAnswer) { links[index] = Link::Packet; return r; }
 #if ESG_LEGACY_PEER_HTTPS
-  if (links[index] != Link::Packet && !oldFirst) {
-    r = sendHttps(index, destination, path, timeoutMs);
+  if (links[index] != Link::Packet && !oldFirst && !first && !(check && device.movementWaiting())) {
+    r = sendHttps(index, destination, path, check ? 2000UL : 3000UL);
     if (r != Reply::NoAnswer) links[index] = Link::Https;
   }
 #endif
@@ -307,6 +316,9 @@ struct SlotInfo {
   String label;
   BuzzerState state = BuzzerState::Unknown;
   uint32_t seenAt = 0, connectedSince = 0;
+  uint32_t checkAt = 0, offlineAt = 0;   // next regular check; when it stopped answering
+  uint8_t misses = 0;                    // checks without an answer, one after the other
+  bool lostToTell = false, told = false; // a message follows only when it stays away
 };
 static SlotInfo slots[MAX_BUZZER_UNITS];
 static bool reachable(BuzzerState s) { return s == BuzzerState::Online || s == BuzzerState::Paused || s == BuzzerState::Stopped; }
@@ -317,10 +329,9 @@ static void setState(int i, BuzzerState next) {
   const time_t now = time(nullptr);
   const uint32_t epoch = now > 100000 ? uint32_t(now) : 0;
   if (is && !was) s.connectedSince = epoch;
-  if (!is && was) {
-    s.connectedSince = 0;
-  }
-  if (is) s.seenAt = millis();
+  if (!is && was) { s.connectedSince = 0; s.offlineAt = millis(); s.lostToTell = true; }
+  if (is) { s.seenAt = millis(); s.misses = 0; }
+  if (s.state != next) Esg06::broadcastStateHint(); // the app shows this as part of the protection
   s.state = next;
 }
 static int targetCount(const Settings &settings) {
@@ -328,20 +339,30 @@ static int targetCount(const Settings &settings) {
   for (const auto &label : settings.buzzerIps) if (label[0]) ++n;
   return n;
 }
-static uint32_t checkGap(int targets) {
-  const uint32_t share = BUZZER_CHECK_PERIOD_MS / uint32_t(targets > 0 ? targets : 1);
-  return share > BUZZER_CHECK_MIN_GAP_MS ? share : BUZZER_CHECK_MIN_GAP_MS;
+// A Buzzer that answers packets is asked all the time, because a check is only a
+// small packet each way. Others need a secure connection, or another network
+// while the router is down, and are asked seldom.
+static bool checkedOften(const String &label) {
+  return linkOf(label) == Link::Packet && (!EsgDirect::active() || WiFiManager::onDirectLinkTo(label));
 }
-// Three missed checks in a row.
-static uint32_t stateLifetime(int targets) { return checkGap(targets) * uint32_t(targets > 0 ? targets : 1) * 3UL + 15000UL; }
+static uint32_t slowCheckMs(int targets) {
+  const uint32_t all = BUZZER_CHECK_MIN_GAP_MS * uint32_t(targets > 0 ? targets : 1);
+  return all > BUZZER_CHECK_PERIOD_MS ? all : BUZZER_CHECK_PERIOD_MS;
+}
+// How long an answer counts as the state of a Buzzer.
+static uint32_t stateLifetime(const String &label, int targets) {
+  return checkedOften(label) ? BUZZER_LOST_MS : slowCheckMs(targets) * 3UL + 15000UL;
+}
 
 static void refreshSlots(const Settings &settings) {
   const int targets = targetCount(settings);
   for (int i = 0; i < MAX_BUZZER_UNITS; ++i) {
     SlotInfo &s = slots[i];
-    if (s.label != settings.buzzerIps[i]) { s = SlotInfo(); s.label = settings.buzzerIps[i]; }
-    if (reachable(s.state) && uint32_t(millis() - s.seenAt) > stateLifetime(targets)) {
-      setState(i, BuzzerState::Offline);
+    if (s.label != settings.buzzerIps[i]) { s = SlotInfo(); s.label = settings.buzzerIps[i]; s.checkAt = millis(); }
+    // Time alone is not enough: a firmware upload can keep the Sensor busy.
+    if (reachable(s.state) && s.misses >= 3 && uint32_t(millis() - s.seenAt) >= stateLifetime(s.label, targets)) setState(i, BuzzerState::Offline);
+    if (s.lostToTell && !reachable(s.state) && uint32_t(millis() - s.offlineAt) >= BUZZER_LOST_MESSAGE_MS) {
+      s.lostToTell = false; s.told = true;
       Notify::sendTextMessage(String(F("⚠️ Buzzer not reachable\n\nCheck the power and Wi-Fi of the Buzzer at ")) + peerDisplayAddress(s.label) + ".");
     }
   }
@@ -388,6 +409,8 @@ static uint32_t activeSince = 0, activeMs = 0;
 static uint32_t triggerCount = 0, reportCount = 0;
 static unsigned long lastTriggerMillis = 0;
 static const char *lastEvent = "unknown";
+static Timing lastTiming;
+const Timing &timing() { return lastTiming; }
 
 bool deliveryPending() { return current.kind != Kind::None || queued.kind != Kind::None; }
 bool deliveryComplete() { return !deliveryPending() && targets > 0 && acknowledged == targets; }
@@ -460,10 +483,11 @@ void update(const Settings &settings, bool automaticAllowed) {
   // before any of them gets a second one.
   int i = -1;
   bool waiting = false;
-  for (int n = 0; n < MAX_BUZZER_UNITS; ++n) {
+  for (int pass = 0; pass < 2 && i < 0; ++pass) for (int n = 0; n < MAX_BUZZER_UNITS; ++n) {
     const int at = (cursor + n) % MAX_BUZZER_UNITS;
     if (progress[at] != Progress::Waiting) continue;
     waiting = true;
+    if (!pass && (attempts[at] || !reachable(slots[at].state))) continue; // first the ones that answered lately
     if (int32_t(millis() - nextAttemptAt[at]) >= 0) { i = at; break; }
   }
   if (!waiting) { finishDelivery(); return; }
@@ -479,15 +503,19 @@ void update(const Settings &settings, bool automaticAllowed) {
     }
     directWaiting = false;
   }
-  const Reply reply = sendRemote(String(settings.buzzerIps[i]), current.path, 3000, false);
+  const bool first = !attempts[i], alarm = current.kind != Kind::Stop;
+  if (alarm && lastTiming.sendMs < 0) lastTiming.sendMs = int32_t(millis() - current.since);
+  if (alarm && lastTiming.confirmMs < 0 && lastTiming.attempts < 255) ++lastTiming.attempts;
+  const Reply reply = sendRemote(String(settings.buzzerIps[i]), current.path, first ? 400 : 1000, false, first);
   cursor = i + 1;
   learn(i, reply);
+  if (alarm && reply == Reply::Ok && lastTiming.confirmMs < 0) lastTiming.confirmMs = int32_t(millis() - current.since);
   if (reply == Reply::Ok) { progress[i] = Progress::Done; ++acknowledged; }
   else if (reply == Reply::Busy || reply == Reply::Paused || reply == Reply::Stopped) progress[i] = Progress::Blocked;
   else nextAttemptAt[i] = millis() + EsgDeliveryPolicy::retryDelay(++attempts[i]);
 }
 
-static void startAlarm(const Settings &settings, bool panic, bool sustained) {
+static void startAlarm(const Settings &settings, bool panic, bool sustained, int32_t detectMs = -1) {
   const bool test = Notify::isTestMode() && !panic;
   if (test && reportableActive()) return;
   lastEvent = panic ? "panic" : test ? "test" : "intrusion";
@@ -498,11 +526,12 @@ static void startAlarm(const Settings &settings, bool panic, bool sustained) {
   const uint32_t seconds = sustained ? settings.longTermBuzzerDurationSec : settings.alarmDurationSec;
   activeMs = (seconds ? seconds : 5UL) * 1000UL;
   active = true; activeSince = millis();
+  if (!sustained) { lastTiming = Timing(); lastTiming.detectMs = detectMs; }
   send(settings, panic ? Kind::Panic : test ? Kind::Test : Kind::Intrusion,
       String(sustained ? "/pulse" : "/trigger") + "?duration=" + String(activeMs) + "&pattern=" +
       String(sustained ? settings.longTermBuzzerPattern : settings.shortTermBuzzerPattern) + describe(settings, lastEvent));
 }
-void trigger(const Settings &settings) { startAlarm(settings, false, false); }
+void trigger(const Settings &settings, uint16_t detectMs) { startAlarm(settings, false, false, detectMs); }
 void triggerSustained(const Settings &settings) {
   // The first alarm may still be on its way; this longer one replaces it.
   if (current.kind == Kind::Intrusion) current = Delivery();
@@ -515,6 +544,7 @@ bool triggerManualPanic(const Settings &settings) {
 void testBuzzer(const Settings &settings) {
   if (deliveryPending() || active || !settings.buzzerMasterEnabled) return;
   lastEvent = "test";
+  lastTiming = Timing();
   send(settings, Kind::Test, "/test?duration=" + String(TEST_BUZZER_DURATION_MS) + describe(settings, "test"));
 }
 void stop(const Settings &settings) {
@@ -523,35 +553,53 @@ void stop(const Settings &settings) {
 }
 
 // ---- Regular check -------------------------------------------------------------
-static uint32_t lastCheckAt = 0;
-static int nextCheck = 0;
-void announceNow() { lastCheckAt = millis() - BUZZER_CHECK_PERIOD_MS; }
+void announceNow() { for (auto &s : slots) s.checkAt = millis(); }
 
 void checkHeartbeat(const Settings &settings) {
   const int count = targetCount(settings);
-  if (!count || deliveryPending() || uint32_t(millis() - lastCheckAt) < checkGap(count)) return;
-  lastCheckAt = millis();
+  if (!count || deliveryPending()) return;
+  static int next = 0;
   int i = -1;
   for (int n = 0; n < MAX_BUZZER_UNITS && i < 0; ++n) {
-    const int at = (nextCheck + n) % MAX_BUZZER_UNITS;
-    if (settings.buzzerIps[at][0]) i = at;
+    const int at = (next + n) % MAX_BUZZER_UNITS;
+    if (settings.buzzerIps[at][0] && slots[at].label == settings.buzzerIps[at] && int32_t(millis() - slots[at].checkAt) >= 0) i = at;
   }
   if (i < 0) return;
-  nextCheck = i + 1;
+  SlotInfo &slot = slots[i];
   const String label(settings.buzzerIps[i]);
-  if (EsgDirect::active() && !WiFiManager::selectDirectPeer(label)) return;
+  if (EsgDirect::active() && !WiFiManager::onDirectLinkTo(label)) {
+    // It is on another private network. Change over, and give up after a while.
+    static uint32_t since = 0;
+    static int joining = -1;
+    if (joining != i) { joining = i; since = millis(); }
+    if (!WiFiManager::selectDirectPeer(label)) {
+      if (uint32_t(millis() - since) >= 8000UL) { joining = -1; if (slot.misses < 255) ++slot.misses; slot.checkAt = millis() + slowCheckMs(count); next = i + 1; }
+      return;
+    }
+    joining = -1;
+  }
+  next = i + 1;
+  const bool often = checkedOften(label);
   const String path = "/announce?name=" + urlEncode(String(settings.deviceName)) + "&id=" + urlEncode(String(settings.deviceId)) +
       "&shortPattern=" + String(settings.shortTermBuzzerPattern) + "&shortSec=" + String(settings.alarmDurationSec) +
       "&longPattern=" + String(settings.longTermBuzzerPattern) + "&longSec=" + String(settings.longTermBuzzerDurationSec) +
-      "&thresholdSec=" + String(settings.sustainedThresholdSec) + "&ttl=" + String(stateLifetime(count) / 1000UL);
-  const bool wasReachable = reachable(slots[i].state), known = slots[i].state != BuzzerState::Unknown;
-  const Reply reply = sendRemote(label, path, 2000, true);
-  // One missed check is not an outage; refreshSlots() decides after three.
+      "&thresholdSec=" + String(settings.sustainedThresholdSec) + "&ttl=" +
+      String(often && !EsgDirect::active() ? 12UL : stateLifetime(String(), count) / 1000UL);
+  const uint32_t begun = millis();
+  const Reply reply = sendRemote(label, path, often ? 250 : 800, true);
+  const uint32_t took = millis() - begun;
+  if (reply == Reply::NoAnswer && device.movementWaiting()) { slot.checkAt = millis() + 200UL; return; } // interrupted
   if (reply == Reply::NoAnswer || reply == Reply::Refused) {
-    if (!known) setState(i, BuzzerState::Offline);
+    // refreshSlots() decides. The longer a check blocks, the longer is the pause after it.
+    if (slot.misses < 255) ++slot.misses;
+    if (slot.state == BuzzerState::Unknown && slot.misses >= 3 && millis() > 15000UL) setState(i, BuzzerState::Offline);
+    const uint32_t pause = took * 8UL;
+    slot.checkAt = millis() + (pause < 1500UL ? 1500UL : pause > 20000UL ? 20000UL : pause);
     return;
   }
   learn(i, reply);
-  if (known && !wasReachable) Notify::sendTextMessage(F("✅ Buzzer back online\n\nThe connection is restored."));
+  slot.checkAt = millis() + (checkedOften(label) ? BUZZER_CHECK_OFTEN_MS : slowCheckMs(count));
+  slot.lostToTell = false;
+  if (slot.told) { slot.told = false; Notify::sendTextMessage(F("✅ Buzzer back online\n\nThe connection is restored.")); }
 }
 } // namespace Alarm

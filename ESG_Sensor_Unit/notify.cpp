@@ -1,11 +1,11 @@
 #include "notify.h"
 #include "config.h"
 #include "alarm.h"
+#include "webserver.h"
 #include "wifi.h"
 #include "stats.h"
 #include "event_log.h"
 #include "network_recovery.h"
-#include <WiFiClientSecureBearSSL.h>
 #include "telegram_transport.h"
 #include <time.h>
 
@@ -20,18 +20,11 @@ void setTestMode(bool active) {
 }
 static DeviceState *gDevice = nullptr;
 
-static EsgP01Notify::Queue esgNotifyQueue;
+// A handshake ends at once when movement or a phone waits.
+static EsgP01Notify::Service telegram([]() { return device.movementWaiting() || DashboardServer::clientWaiting(); });
 static uint32_t totalSent = 0;
 static uint32_t failedCount = 0;
 static uint32_t lastAlertEpoch = 0;
-
-static int32_t lastUpdateId = 0;
-static unsigned long lastPollMillis = 0;
-// Each check is a blocking TLS connection. While armed it is rare, because an
-// alarm raised during a check has to wait for it to end.
-static constexpr uint32_t PollIdleMs = 17000UL, PollArmedMs = 60000UL, PollMaxWaitMs = 1200UL;
-static constexpr size_t MaxUpdateBytes = 4096;
-static uint8_t pollLimit = 5;
 
 static String formatTime(time_t t) {
   if (t < 100000) return "time not synced";
@@ -100,28 +93,21 @@ void sendTextMessage(const String &text, bool ignorePause, bool isSecurityAlert)
     fullText += "\n\n📡 Device name: " + String(gSettings->deviceName) + ", ID: " + String(gSettings->deviceId);
   }
 
-  if (!esgNotifyQueue.push(fullText,isSecurityAlert,gSettings->telegramBotToken,gSettings->telegramChatId,gSettings->telegramChatId2,gSettings->telegramChatId3)) {
+  if (!telegram.queue.push(fullText,isSecurityAlert,gSettings->telegramBotToken,gSettings->telegramChatId,gSettings->telegramChatId2,gSettings->telegramChatId3)) {
     ++failedCount; Serial.println(F("[NOTIFY] Queue full or low heap; message not queued"));
   }
 }
 
 void expirePending() {
-  if (!isConfigured()) { esgNotifyQueue.clear(); return; }
-  const uint8_t expired=esgNotifyQueue.expire(millis());
+  if (!isConfigured()) { telegram.queue.clear(); return; }
+  const uint8_t expired=telegram.queue.expire(millis());
   if (expired) {
     failedCount=UINT32_MAX-failedCount<expired?UINT32_MAX:failedCount+expired;
     Serial.println(F("[NOTIFY] Queued notifications expired without confirmed delivery"));
   }
 }
-uint8_t pendingCount() { return esgNotifyQueue.count(); }
-void servicePending(bool priorityOnly) {
-  if (!isConfigured()) { esgNotifyQueue.clear(); return; }
-  if (!esgNotifyQueue.pending()) return;
-  if (priorityOnly && !esgNotifyQueue.priorityPending()) return;
-  const int outcome=esgNotifyQueue.tick(gSettings->telegramBotToken,gSettings->telegramChatId,gSettings->telegramChatId2,gSettings->telegramChatId3);
-  if (outcome>0) { ++totalSent; if (esgNotifyQueue.deliveredPriority()) { Stats::recordAlertSent(); EventLog::markNotified(); } }
-  if (outcome<0) { ++failedCount; Serial.println(F("[NOTIFY] Delivery failed or uncertain; not replayed")); }
-}
+uint8_t pendingCount() { return telegram.queue.count(); }
+void releaseMemory() { telegram.release(); }
 
 void sendIntruderAlert(uint32_t triggerCount) {
   time_t t = time(nullptr);
@@ -188,59 +174,12 @@ static void sendFullStatusReport() {
   sendTextMessage(r);
 }
 
-void checkIncomingCommands() {
-  if (!isConfigured() || !gSettings->extra.telegramCommands || EsgDirect::active() ||
-      WiFi.status() != WL_CONNECTED || ESP.getFreeHeap() < 9000 || ESP.getMaxFreeBlockSize() < 4096) return;
-  const uint32_t now = millis();
-  if (now - lastPollMillis < (gDevice->armed ? PollArmedMs : PollIdleMs)) return;
-  lastPollMillis = now;
-
-  BearSSL::WiFiClientSecure client;
-  client.setTrustAnchors(&EsgP01Notify::trustAnchors());
-  client.setBufferSizes(512, 512);
-  if (!client.setSSLVersion(BR_TLS12, BR_TLS12)) return;
-  client.setTimeout(900);
-  if (!client.connect("api.telegram.org", 443)) return;
-
-  String url = F("/bot"); url += gSettings->telegramBotToken;
-  url += F("/getUpdates?timeout=0&allowed_updates=%5B%22message%22%5D&offset="); url += String(lastUpdateId + 1);
-  url += F("&limit="); url += String(pollLimit);
-  client.print(F("GET ")); client.print(url);
-  client.print(F(" HTTP/1.0\r\nHost: api.telegram.org\r\nConnection: close\r\n\r\n"));
-
-  String response;
-  response.reserve(1024);
-  const uint32_t startedAt = millis();
-  while ((client.connected() || client.available()) && millis() - startedAt < PollMaxWaitMs) {
-    while (client.available() && millis() - startedAt < PollMaxWaitMs) {
-      if (response.length() >= MaxUpdateBytes) {
-        client.stop();
-        // Ask for one message at a time. If a single one is still too long, skip it.
-        if (pollLimit > 1) pollLimit = 1;
-        else if (const int32_t id = Esg06::firstUpdateId(response.c_str())) lastUpdateId = id;
-        return;
-      }
-      response += char(client.read());
-    }
-    yield();
-  }
-  client.stop();
-
-  const int split=response.indexOf(F("\r\n\r\n"));
-  if(split<0 || (!response.startsWith(F("HTTP/1.0 200 ")) && !response.startsWith(F("HTTP/1.1 200 "))))return;
-  String headers=response.substring(0,split); headers.toLowerCase();
-  // HTTP/1.0 requests should not be chunked; reject unsupported framing.
-  if(headers.indexOf(F("\r\ntransfer-encoding:"))>=0)return;
-  const int contentAt=headers.indexOf(F("\r\ncontent-length:"));
-  const size_t bodyAt=split+4;
-  if(contentAt>=0){int end=headers.indexOf('\n',contentAt+2);if(end<0)end=headers.length();
-    String count=headers.substring(contentAt+17,end);count.trim();if(count.length()==0||count.length()>5)return;
-    for(unsigned i=0;i<count.length();++i)if(count[i]<'0'||count[i]>'9')return;
-    if(size_t(count.toInt())!=response.length()-bodyAt)return;
-  }
-  pollLimit = 5;
-  Esg06::authorizedUpdates(response.c_str()+bodyAt,response.length()-bodyAt,lastUpdateId,
-      gSettings->telegramChatId,gSettings->telegramChatId2,gSettings->telegramChatId3,[](){sendFullStatusReport();});
+void service(bool priorityOnly) {
+  if (!isConfigured() || EsgDirect::active()) { telegram.release(); return; }
+  const int outcome = telegram.tick(gSettings->telegramBotToken, gSettings->telegramChatId, gSettings->telegramChatId2,
+      gSettings->telegramChatId3, priorityOnly, gSettings->extra.telegramCommands != 0, sendFullStatusReport);
+  if (outcome > 0) { ++totalSent; if (telegram.deliveredPriority()) { Stats::recordAlertSent(); EventLog::markNotified(); } }
+  if (outcome < 0) { ++failedCount; Serial.println(F("[NOTIFY] Delivery failed or uncertain")); }
 }
 
 uint32_t getTotalSent() { return totalSent; }

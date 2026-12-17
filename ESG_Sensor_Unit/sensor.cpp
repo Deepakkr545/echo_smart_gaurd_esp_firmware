@@ -4,22 +4,27 @@
 
 namespace Sensor {
 // ---- Interrupt side: no heap, no I/O, no waiting. Everything is in IRAM. ----
-static constexpr uint8_t TicksPerPing = SENSOR_PING_MS / 10;
-static constexpr uint8_t StoreSize = 128; // about 9 seconds of pings
+static constexpr uint8_t TicksPerPing = SENSOR_PING_MS / 10, QuickA = SENSOR_QUICK_PING_A_MS / 10, QuickB = SENSOR_QUICK_PING_B_MS / 10;
+static constexpr uint16_t QuickFlag = 0x8000; // in the stored width: this ping came early
+static constexpr uint8_t StoreSize = 128; // about 7 seconds of pings
 static constexpr uint32_t TrigMask = 1UL << PIN_SENSOR_TRIG, EchoMask = 1UL << PIN_SENSOR_ECHO;
 static_assert(PIN_SENSOR_ECHO < 16 && PIN_SENSOR_TRIG < 16, "Sensor pins must be GPIO0..15");
-static_assert(SENSOR_TIMEOUT_US < SENSOR_PING_MS * 1000UL, "An echo must end before the next ping");
-static_assert(SENSOR_TIMEOUT_US < 65536UL, "Echo width is stored in 16 bits");
+static_assert(SENSOR_TIMEOUT_US < SENSOR_QUICK_PING_A_MS * 1000UL, "An echo must end before the next ping");
+static_assert(SENSOR_TIMEOUT_US < 32768UL, "Echo width is stored in 15 bits");
 
 enum Phase : uint8_t { Idle, WaitRise, WaitFall, LineStuck };
-static volatile uint8_t phase = Idle, ticks = 0, head = 0, tail = 0;
-static volatile uint16_t store[StoreSize];
+static volatile uint8_t phase = Idle, ticks = 0, wait = TicksPerPing, quickLeft = 0, head = 0, tail = 0;
+static constexpr uint32_t MinWidth = SENSOR_MIN_RANGE_CM * SENSOR_US_PER_CM;
+static volatile uint16_t store[StoreSize], storeAt[StoreSize];
+static volatile bool quick = false; // the current ping came early
 static volatile uint32_t pingAt = 0, riseAt = 0, dropped = 0;
+static volatile uint32_t nearWidth = 0; // echoes shorter than this are inside the zone; 0 = no quick pings
 
 static inline __attribute__((always_inline)) void push(uint32_t width) {
   const uint8_t next = (head + 1) % StoreSize;
   if (next == tail) { tail = (tail + 1) % StoreSize; ++dropped; } // keep the newest
-  store[head] = uint16_t(width);
+  store[head] = uint16_t(width) | (quick ? QuickFlag : 0);
+  storeAt[head] = uint16_t(pingAt >> 10);
   head = next;
 }
 static void IRAM_ATTR onEcho() {
@@ -28,14 +33,19 @@ static void IRAM_ATTR onEcho() {
   if (phase == WaitRise && high) { riseAt = now; phase = WaitFall; }
   else if (phase == WaitFall && !high) {
     const uint32_t width = now - riseAt;
-    push(now - pingAt < SENSOR_TIMEOUT_US ? width : 0);
+    const bool good = now - pingAt < SENSOR_TIMEOUT_US;
+    push(good ? width : 0);
     phase = Idle;
+    if (!good || width >= nearWidth) quickLeft = 2;
+    else if (width >= MinWidth && quickLeft) wait = quickLeft-- == 2 ? QuickA : QuickB;
   }
 }
 static void IRAM_ATTR onTimer() {
-  if (++ticks < TicksPerPing) return;
+  if (++ticks < wait) return;
   ticks = 0;
-  if (phase != Idle) push(0); // no complete echo for the previous ping
+  if (phase != Idle) { push(0); quickLeft = 2; } // no complete echo for the previous ping
+  quick = wait != TicksPerPing;
+  wait = TicksPerPing;
   pingAt = micros();
   if (GPI & EchoMask) { phase = LineStuck; return; } // never time a line that is already high
   phase = WaitRise;
@@ -96,18 +106,37 @@ static float filtered(const float (&s)[3]) {
   return usable == 2 ? sum * 0.5f : sum - low - high;
 }
 
+void watchZone(float cm) { nearWidth = cm > 0 ? uint32_t(cm * SENSOR_US_PER_CM) : 0; }
+uint16_t pingClock() { return uint16_t(micros() >> 10); }
+bool pollPing(float &cm, uint16_t &sentAt, bool &early) {
+  noInterrupts();
+  if (tail == head) { interrupts(); return false; }
+  const uint16_t width = store[tail];
+  sentAt = storeAt[tail];
+  tail = (tail + 1) % StoreSize;
+  interrupts();
+  early = (width & QuickFlag) != 0;
+  cm = distanceFromPulse(width & ~QuickFlag);
+  return true;
+}
+bool addToReading(float ping, float &distanceCm) {
+  samples[sampleCount++] = ping;
+  if (sampleCount < 3) return false;
+  sampleCount = 0;
+  distanceCm = filtered(samples);
+  return true;
+}
 bool pollDistanceCM(float &distanceCm) {
-  for (;;) {
-    noInterrupts();
-    if (tail == head) { interrupts(); return false; }
-    const uint16_t width = store[tail];
-    tail = (tail + 1) % StoreSize;
-    interrupts();
-    samples[sampleCount++] = distanceFromPulse(width);
-    if (sampleCount < 3) continue;
-    sampleCount = 0;
-    distanceCm = filtered(samples);
-    return true;
+  float ping; uint16_t sentAt; bool early;
+  while (pollPing(ping, sentAt, early)) if (addToReading(ping, distanceCm)) return true;
+  return false;
+}
+bool closerPending(float cm) {
+  const uint8_t end = head;
+  for (uint8_t i = tail; i != end; i = (i + 1) % StoreSize) {
+    const float d = distanceFromPulse(store[i] & ~QuickFlag);
+    if (d > 0 && d < cm) return true;
   }
+  return false;
 }
 } // namespace Sensor

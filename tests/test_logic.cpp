@@ -3,6 +3,9 @@
 #include "device_health.h"
 #include "esg_identity_record.h"
 #include "esg_oscore.h"
+#include "home_access.h"
+#include "http_reader.h"
+#include "router_policy.h"
 #include "storage_atomic.h"
 #include <set>
 
@@ -17,10 +20,12 @@ static void detection() {
   CHECK(d.sample(true, Zone::Inside, 2));                       // second reading raises it
   for (int i = 0; i < 50; ++i) CHECK(!d.sample(true, Zone::Inside, 2)); // only once
   for (int i = 0; i < 50; ++i) CHECK(!d.sample(true, i % 2 ? Zone::Edge : Zone::Inside, 2)); // standing on the line
-  CHECK(!d.sample(true, Zone::Clear, 2) && d.latched);          // one stray clear reading is ignored
+  CHECK(!d.sample(true, Zone::Clear, 2) && d.latched);          // one stray clear ping is ignored
   d.sample(true, Zone::Inside, 2);
   CHECK(d.latched);
-  d.sample(true, Zone::Clear, 2); d.sample(true, Zone::Clear, 2);
+  for (int i = 0; i < Detection::ClearPings - 1; ++i) d.sample(true, Zone::Clear, 2);
+  CHECK(d.latched);                                             // a short gap is the same visit
+  d.sample(true, Zone::Clear, 2);
   CHECK(!d.latched);
   d.sample(true, Zone::Inside, 2);
   CHECK(d.sample(true, Zone::Inside, 2));                       // the next visitor is a new alarm
@@ -28,9 +33,37 @@ static void detection() {
   d.sample(true, Zone::Inside, 2); d.sample(true, Zone::Invalid, 2);
   CHECK(d.sample(true, Zone::Inside, 2));                       // one lost echo does not hide a person
   d.reset();
-  d.sample(true, Zone::Inside, 2); d.sample(true, Zone::Invalid, 2); d.sample(true, Zone::Invalid, 2);
+  d.sample(true, Zone::Inside, 2); d.sample(true, Zone::Invalid, 2); d.sample(true, Zone::Invalid, 2); d.sample(true, Zone::Invalid, 2);
   CHECK(!d.sample(true, Zone::Inside, 2));
   CHECK(!d.sample(false, Zone::Inside, 1));                     // disarmed
+
+  // Normal: 3 pings that agree, or 4 that do not.
+  d.reset();
+  CHECK(!d.sample(true, Zone::Inside, 4, 120, 3) && !d.sample(true, Zone::Inside, 4, 124, 3) && d.sample(true, Zone::Inside, 4, 118, 3));
+  d.reset();
+  CHECK(!d.sample(true, Zone::Inside, 4, 60, 3) && !d.sample(true, Zone::Inside, 4, 150, 3) && !d.sample(true, Zone::Inside, 4, 90, 3));
+  CHECK(d.sample(true, Zone::Inside, 4, 100, 3));
+  d.reset();                                                    // single and double stray echoes never alarm
+  for (int i = 0; i < 300; ++i) CHECK(!d.sample(true, i % 4 < 2 ? Zone::Inside : Zone::Clear, 4, 100, 3));
+  d.reset();                                                    // a person hidden by one clear ping in four is still found
+  bool found = false;
+  for (int i = 0; i < 34; ++i) found = d.sample(true, i % 4 == 3 ? Zone::Clear : Zone::Inside, 17, 100) || found;
+  CHECK(found);
+
+  // Quick pings after a first echo. Agreeing ones count, jumping ones do not.
+  d.reset();
+  CHECK(!d.sample(true, Zone::Inside, 4, 120, 3) && !d.sample(true, Zone::Inside, 4, 122, 3, true) && d.sample(true, Zone::Inside, 4, 119, 3, true));
+  d.reset();
+  CHECK(!d.sample(true, Zone::Inside, 2, 120, 2) && d.sample(true, Zone::Inside, 2, 125, 2, true));
+  for (uint8_t profile = 1; profile <= 2; ++profile) {
+    d.reset();                                                  // one stray echo, then two late echoes 170 cm apart, for ever
+    const uint8_t need = profile == 1 ? 4 : 2, same = profile == 1 ? 3 : 2;
+    for (int i = 0; i < 200; ++i) {
+      CHECK(!d.sample(true, Zone::Inside, need, 90, same));
+      CHECK(!d.sample(true, Zone::Inside, need, 207, same, true) && !d.sample(true, Zone::Inside, need, 37, same, true));
+      for (int k = 0; k < 2; ++k) CHECK(!d.sample(true, Zone::Clear, need, 300, same));
+    }
+  }
 
   d.reset(); d.sample(true, Zone::Inside, 1);
   CHECK(!d.sustainedTick(true, Zone::Inside, false, 1000, 5000));
@@ -55,7 +88,55 @@ static void distances() {
   unsigned n = 0;
   CHECK(Esg15::unsignedField("300", 300, n) && n == 300 && !Esg15::unsignedField("301", 300, n) && !Esg15::unsignedField("", 300, n));
 }
+static void nightSchedule() {
+  using Esg15::nightStep; using Esg15::NightStep;
+  for (float bad : {0.0f, 20.0f, 451.0f, __builtin_nanf("")}) CHECK(nightStep(true, false, false, false, false, bad) == NightStep::NotCalibrated);
+  CHECK(nightStep(false, false, false, false, false, 0) == NightStep::None);
+  CHECK(nightStep(true, false, false, true, false, 0) == NightStep::None);    // the owner disarmed
+  CHECK(nightStep(true, false, false, false, true, 85) == NightStep::None);   // calibration is running
+  CHECK(nightStep(true, false, false, false, false, 85) == NightStep::Arm);   // calibrated during the night
+  CHECK(nightStep(true, true, true, false, false, 85) == NightStep::None);
+  CHECK(nightStep(true, false, false, true, false, 85) == NightStep::None);
+  CHECK(nightStep(false, true, true, false, false, 85) == NightStep::Disarm);
+  CHECK(nightStep(false, true, false, false, false, 85) == NightStep::None);  // armed by hand stays armed
+
+  // After a calibration against a wall at 200 cm a person at 120 cm raises one alarm.
+  const float trigger = 200 - Esg15::safetyMargin(200), release = Esg15::releaseDistance(trigger, 200);
+  CHECK(Esg15::usableTrigger(trigger));
+  Detection d;
+  for (int i = 0; i < 20; ++i) CHECK(!d.sample(true, zoneFor(200, trigger, release), 2));
+  CHECK(!d.sample(true, zoneFor(120, trigger, release), 2) && d.sample(true, zoneFor(120, trigger, release), 2));
+}
+static void routerReturn() {
+  using namespace Esg14Policy;
+  CHECK(!probeAllowed(true, true, PeerRouter::Away, 0, 900000UL));   // a working private link is not given up
+  CHECK(probeAllowed(true, true, PeerRouter::Back, 0, 0) && !probeAllowed(true, false, PeerRouter::Back, 0, 900000UL));
+  CHECK(!probeAllowed(true, true, PeerRouter::Back, 1, 19999UL) && probeAllowed(true, true, PeerRouter::Back, 1, 20000UL));
+  CHECK(!probeAllowed(true, true, PeerRouter::Unknown, 0, 299999UL) && probeAllowed(false, false, PeerRouter::Away, 9, 15000UL));
+  Search s; s.channel = 9; s.restart(0);
+  std::set<int> seen;
+  uint32_t now = 0;
+  for (int i = 0; i < 26; ++i) { CHECK(!s.mayLook(now + 2499UL)); now += 2500UL; CHECK(s.mayLook(now)); const int c = s.look(now); if (i % 2 == 0) CHECK(c == 9); else seen.insert(c); }
+  CHECK(seen.size() == 13);
+  Search fresh; std::set<int> all; for (int i = 0; i < 13; ++i) all.insert(fresh.look(0)); CHECK(all.size() == 13);
+  CHECK(s.mayJoin(now)); s.join(now); CHECK(!s.mayLook(now + 5000UL) && !s.joinFailed(now + 9999UL) && s.joinFailed(now + 10000UL));
+  CHECK(!s.mayJoin(now + 19999UL) && s.mayJoin(now + 20000UL));
+}
+static EsgHttp::Reader readHttp(const char *text, size_t keep) { EsgHttp::Reader r; r.begin(keep); for (; *text; ++text) r.feed(*text); return r; }
+static void http() {
+  auto r = readHttp("HTTP/1.1 200 OK\r\nServer: x\r\nContent-Length: 5\r\nConnection: keep-alive\r\n\r\nhello", 100);
+  CHECK(r.valid() && r.status() == 200 && !r.closing() && !r.truncated() && !strcmp(r.text(), "hello") && r.size() == 5);
+  r = readHttp("HTTP/1.1 429 Too Many Requests\r\ncontent-length: 10\r\nConnection: close\r\n\r\n0123456789", 4);
+  CHECK(r.valid() && r.status() == 429 && r.closing() && r.truncated() && !strcmp(r.text(), "0123") && r.size() == 4);
+  CHECK(!readHttp("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhell", 9).finished());
+  for (const char *bad : {"HTP/1.1 200 OK\r\n", "HTTP/1.1 2x0 OK\r\n", "HTTP/1.1 200 OK\r\n\r\n", "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n",
+                          "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\n", "HTTP/1.1 200 OK\r\nContent-Length: 99999999999\r\n"})
+    CHECK(readHttp(bad, 9).finished() && !readHttp(bad, 9).valid());
+  const std::string lineTooLong = "HTTP/1.1 200 OK\r\nX: " + std::string(900, 'a') + "\r\nContent-Length: 2\r\n\r\nok";
+  CHECK(readHttp(lineTooLong.c_str(), 9).valid());
+}
 static void delivery() {
+  CHECK(EsgDeliveryPolicy::retryDelay(1) == 150UL && EsgDeliveryPolicy::retryDelay(2) == 1000UL);
   using namespace EsgDeliveryPolicy;
   CHECK(decide(Kind::None, Kind::Test) == Decision::Start);
   CHECK(decide(Kind::Test, Kind::Intrusion) == Decision::Start);   // a real alarm replaces a test
@@ -133,7 +214,7 @@ static void erase() {
   // A power cut during the erase must not leave the old owner in place.
   for (int steps = 0; steps < 14; ++steps) {
     LittleFS = FakeFs();
-    for (const char *n : {"/esg-prov20.bin", "/esg-config19.bin", "/esg-config19.bak", "/esg-family-grants", "/esg-wifi-backup2"}) LittleFS.files[n] = {1};
+    for (const char *n : {"/esg-prov20.bin", "/esg-config19.bin", "/esg-config19.bak", "/esg-family-grants", "/esg-wifi-backup2", "/esg-access", "/esg-access-lock"}) LittleFS.files[n] = {1};
     LittleFS.files["/esg-setup-code"] = {1}; LittleFS.files["/esg-ota-floor"] = {1};
     CHECK(EsgErase::request());
     LittleFS.stepsLeft = steps;
@@ -274,8 +355,91 @@ static void oscoreCommands() {
   Wire big; CHECK(reborn.build("trigger", query.c_str(), echo, big.data, sizeof(big.data)) > 0);
 }
 
+// The unit's side of the PIN check. The curve itself is BearSSL; here it is
+// replaced by the points of the first example in RFC 9382.
+static const char *const SpakeW = "2ee57912099d31560b3a44b1184b9b4866e904c49d12ac5042c97dca461b1a5f",
+  *const SpakePA = "04a56fa807caaa53a4d28dbb9853b9815c61a411118a6fe516a8798434751470f9010153ac33d0d5f2047ffdb1a3e42c9b4e6be662766e1eeb4116988ede5f912c",
+  *const SpakePB = "0406557e482bd03097ad0cbaa5df82115460d951e3451962f1eaf4367a420676d09857ccbc522686c83d1852abfa8ed6e4a1155cf8f1543ceca528afb591a1e0b7",
+  *const SpakeK = "0412af7e89717850671913e6b469ace67bd90a4df8ce45c2af19010175e37eed69f75897996d539356e2fa6a406d528501f907e04d97515fbe83db277b715d3325";
+namespace EsgRuntime {
+uint8_t identityKey[32];
+bool ready() { return true; }
+const char *roleName() { return "sensor"; }
+const char *certificateFingerprint() { return "0000000000000000000000000000000000000000000000000000000000000000"; }
+bool curveSum(uint8_t *a, const uint8_t *b, const uint8_t *, size_t, const uint8_t *) {
+  uint8_t pA[65];
+  EsgIdentity::fromHex(SpakePA, pA, 65);
+  if (b && memcmp(a, pA, 65)) return false; // not a point of this example
+  return EsgIdentity::fromHex(b ? SpakeK : SpakePB, a, 65);
+}
+}
+static void homeAccess() {
+  using namespace EsgAccess;
+  uint8_t pA[65], pB[65], k[65], w[32], phone[32], unit[32];
+  EsgIdentity::fromHex(SpakePA, pA, 65); EsgIdentity::fromHex(SpakePB, pB, 65); EsgIdentity::fromHex(SpakeK, k, 65); EsgIdentity::fromHex(SpakeW, w, 32);
+  Transcript rfc;
+  rfc.put("server", 6); rfc.put("client", 6); rfc.put(pA, 65); rfc.put(pB, 65); rfc.put(k, 65); rfc.put(w, 32);
+  CHECK(confirmations(rfc, phone, unit));
+  CHECK(EsgIdentity::toHex(phone, 32) == "58ad4aa88e0b60d5061eb6b5dd93e80d9c4f00d127c65b3b35b1b5281fee38f0");
+  CHECK(EsgIdentity::toHex(unit, 32) == "d3e2e547f1ae04f2dbdbf0fc4b79f8ecff2dff314b5d32fe9fcef2fb26dc459b");
+
+  LittleFS = FakeFs();
+  char user[20] = "admin", login[24] = "login-from-settings";
+  state() = State();
+  begin(user, login);
+  CHECK(state().version == 0 && !state().hasHome && !strcmp(login, "login-from-settings")); // updated from 1.5
+  Record r{};
+  r.version = 100; strcpy(r.user, "admin"); strcpy(r.login, "first-shared-login"); r.key[0] = 1; r.home[0] = 7; memcpy(r.w, w, 32);
+  CHECK(save(r) && state().hasHome && !strcmp(login, "first-shared-login") && EsgRuntime::identityKey[0] == 1);
+
+  // A power cut while the access changes leaves the old or the new login, never a mix.
+  Record next = r;
+  next.version = 200; strcpy(next.login, "second-shared-login"); next.key[0] = 2;
+  const FakeFs before = LittleFS;
+  bool sawOld = false, sawNew = false;
+  for (int steps = 0; steps < 12; ++steps) {
+    LittleFS = before; LittleFS.stepsLeft = steps;
+    try { save(next); } catch (FakeFs::PowerLost &) {}
+    LittleFS.stepsLeft = -1;
+    strcpy(login, "login-from-settings"); state() = State(); begin(user, login);
+    const bool old = state().version == 100 && !strcmp(login, "first-shared-login") && EsgRuntime::identityKey[0] == 1;
+    const bool fresh = state().version == 200 && !strcmp(login, "second-shared-login") && EsgRuntime::identityKey[0] == 2;
+    CHECK(old || fresh); sawOld |= old; sawNew |= fresh;
+  }
+  CHECK(sawOld && sawNew);
+  // A damaged record must not bring the login from the settings back.
+  LittleFS.files["/esg-access"][20] ^= 1;
+  strcpy(login, "login-from-settings"); state() = State(); begin(user, login);
+  CHECK(!login[0]);
+
+  // One proof for each exchange, and only in time.
+  LittleFS = before; state() = State(); begin(user, login);
+  const String self = String("esg:sensor:") + EsgRuntime::certificateFingerprint();
+  Transcript t; t.put("", 0); t.put(self.c_str(), self.length()); t.put(pA, 65); t.put(pB, 65); t.put(k, 65); t.put(w, 32);
+  uint8_t proof[32], expected[32], answer[32];
+  CHECK(confirmations(t, proof, expected));
+  CHECK(openExchange(r) && finishExchange(r, pA, proof, answer) == Result::Ok && !memcmp(answer, expected, 32));
+  CHECK(finishExchange(r, pA, proof, answer) == Result::Expired);
+  uint8_t bad[32]; memcpy(bad, proof, 32); bad[31] ^= 1;
+  CHECK(openExchange(r) && finishExchange(r, pA, bad, answer) == Result::Wrong);
+  CHECK(openExchange(r) && finishExchange(r, pB, proof, answer) == Result::Wrong);
+  CHECK(finishExchange(r, pA, proof, answer) == Result::Expired);
+  CHECK(openExchange(r)); fakeMillis += SessionMs + 1;
+  CHECK(finishExchange(r, pA, proof, answer) == Result::Expired);
+
+  // Wrong PINs: the wait grows, survives a restart and ends.
+  for (uint8_t i = 1; i < FreeTries; ++i) { setFails(i); CHECK(waitSeconds() == 0); }
+  setFails(FreeTries); CHECK(waitSeconds() == 900);
+  fakeMillis += 600000; CHECK(waitSeconds() == 300);
+  state() = State(); begin(user, login); CHECK(waitSeconds() == 900);
+  fakeMillis += 900000; CHECK(waitSeconds() == 0);
+  CHECK(lockMs(6) == 1800000 && lockMs(250) == 4UL * 3600000UL);
+  setFails(0); state() = State(); begin(user, login); CHECK(waitSeconds() == 0);
+}
+
 int main() {
-  detection(); distances(); delivery(); storagePowerLoss(); bootPattern(); erase(); safeMode(); identityRecord(); oscoreVectors(); oscoreCommands();
+  homeAccess();
+  detection(); distances(); nightSchedule(); delivery(); routerReturn(); http(); storagePowerLoss(); bootPattern(); erase(); safeMode(); identityRecord(); oscoreVectors(); oscoreCommands();
   printf("%d checks, %d failed\n", checks, failures);
   return failures ? 1 : 0;
 }

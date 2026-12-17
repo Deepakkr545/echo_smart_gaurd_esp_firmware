@@ -16,6 +16,7 @@
 #include "esg_ota_public_key.h"
 #include "event_log.h"
 #include "network_recovery.h"
+#include "home_access.h"
 #include "notify.h"
 #include "sensor.h"
 #include "setup_code.h"
@@ -48,6 +49,12 @@ uint32_t DeviceState::estopRemainingSec() const {
   return estopActive && elapsed < ESG_ESTOP_DURATION_MS ? (ESG_ESTOP_DURATION_MS - elapsed) / 1000UL : 0;
 }
 
+uint32_t DeviceState::exitRemainingSec() const {
+  const int32_t left = int32_t(exitUntil - millis());
+  return armed && exitUntil && left > 0 ? uint32_t(left + 999) / 1000UL : 0;
+}
+bool DeviceState::movementWaiting() const { return watching() && !detection.latched && Sensor::closerPending(settings.triggerDistanceCm); }
+
 Control::ArmResult Control::arm(bool quiet) {
   if (Calibration::isRunning()) return ArmResult::Calibrating;
   if (!device.calibrated()) return ArmResult::NotCalibrated;
@@ -57,6 +64,7 @@ Control::ArmResult Control::arm(bool quiet) {
   const bool wasArmed = device.armed;
   device.armed = true;
   device.armedByNightMode = device.nightGuess = device.nightDisarmed = false;
+  Alarm::announceNow();
   if (wasArmed) return ArmResult::Ok;
   if (settings.exitDelaySec) {
     device.exitUntil = Esg06::deadline(millis(), uint32_t(settings.exitDelaySec) * 1000UL);
@@ -112,12 +120,14 @@ void setup() {
   if (!EsgRuntime::begin(EsgRuntime::RoleSensor)) return;
 
   Storage::loadInto(settings);
+  EsgAccess::begin(settings.dashboardUsername, settings.dashboardPassword);
   EventLog::begin();
   if (!EsgHealth::safeMode() && !Storage::needsRecovery()) {
     recordPreviousSession();
+    if (!device.calibrated()) settings.armed = false; // it could not detect anything
     Storage::save(settings);
     device.armed = settings.armed;
-    if (settings.nightMode && !device.armed) {
+    if (settings.nightMode && !device.armed && device.calibrated()) {
       // The time is not known yet. Protect until it is; Night Mode corrects this.
       device.armed = device.armedByNightMode = device.nightGuess = true;
     }
@@ -133,8 +143,9 @@ void setup() {
 }
 
 // ---- Detection -----------------------------------------------------------------
+static uint16_t insideSince = 0, detectMs = 0; // for the latency report
 static void raiseIntrusion() {
-  Alarm::trigger(settings);
+  Alarm::trigger(settings, detectMs);
   Stats::recordIntrusion();
   Esg06::broadcastStateHint();
   if (settings.alarmEnabled) Notify::sendIntruderAlert(Alarm::getTriggerCount());
@@ -154,20 +165,31 @@ static void serviceDelays() {
     Esg06::broadcastStateHint();
     if (device.announceExitEnd) { device.announceExitEnd = false; Notify::sendTextMessage(F("🛡️ The exit delay has ended and the Sensor is watching")); }
   }
-  if (Esg06::due(now, device.entryUntil)) { device.entryUntil = 0; if (!device.exitUntil) raiseIntrusion(); }
+  if (Esg06::due(now, device.entryUntil)) { device.entryUntil = 0; detectMs = 0; if (!device.exitUntil) raiseIntrusion(); }
 }
-static void handleReading(float cm, bool watching) {
-  device.lastDistanceCm = cm;
-  const auto zone = device.calibrated()
+static Esg06::Zone zoneOf(float cm) {
+  return device.calibrated()
       ? Esg06::zoneFor(cm, settings.triggerDistanceCm, Esg15::releaseDistance(settings.triggerDistanceCm, settings.wallDistanceCm))
       : cm > 0 ? Esg06::Zone::Clear : Esg06::Zone::Invalid;
-  const uint8_t required = settings.sensitivityProfile == 0 ? 5 : settings.sensitivityProfile == 2 ? 1 : INTRUSION_CONFIRM_READINGS;
-  if (detection.sample(watching, zone, required) && !device.entryUntil) {
+}
+// Decides about an alarm with every single ping.
+static void handlePing(float cm, uint16_t sentAt, bool early, bool watching) {
+  const auto zone = zoneOf(cm);
+  const uint8_t profile = settings.sensitivityProfile;
+  if (!detection.count && !detection.agree && zone == Esg06::Zone::Inside) insideSince = sentAt;
+  if (detection.sample(watching, zone, profile == 0 ? CONFIRM_PINGS_PET : profile == 2 ? CONFIRM_PINGS_HIGH : CONFIRM_PINGS_NORMAL,
+      cm, profile == 1 ? AGREE_PINGS_NORMAL : profile == 2 ? AGREE_PINGS_HIGH : 0, early) && !device.entryUntil) {
+    detectMs = uint16_t(Sensor::pingClock() - insideSince);
     if (settings.entryDelaySec) {
       device.entryUntil = Esg06::deadline(millis(), uint32_t(settings.entryDelaySec) * 1000UL);
       Esg06::broadcastStateHint();
     } else raiseIntrusion();
   }
+}
+// Everything slower uses the filtered reading, the median of three pings.
+static void handleReading(float cm, bool watching) {
+  device.lastDistanceCm = cm;
+  const auto zone = zoneOf(cm);
   if (detection.sustainedTick(watching, zone, device.entryUntil != 0, millis(), uint32_t(settings.sustainedThresholdSec) * 1000UL)) {
     Alarm::triggerSustained(settings);
     if (settings.alarmEnabled) Notify::sendTextMessage(F("🚨 Someone is still in the protected zone"), false, true);
@@ -193,9 +215,26 @@ static void serviceDetection() {
   Stats::recordState(device.armed, !settings.alarmEnabled, device.estopActive, watching);
   if (Calibration::isRunning()) { Calibration::tick(); return; }
   // After a long network call several readings wait; handle every one of them.
-  float cm = -1.0f;
-  for (uint8_t n = 0; n < 48 && Sensor::pollDistanceCM(cm); ++n) handleReading(cm, watching);
+  float ping = -1.0f, cm = -1.0f;
+  uint16_t sentAt = 0;
+  bool early = false;
+  for (uint8_t n = 0; n < 144 && Sensor::pollPing(ping, sentAt, early); ++n) {
+    handlePing(ping, sentAt, early, watching);
+    if (Sensor::addToReading(ping, cm)) handleReading(cm, watching);
+  }
+  Sensor::watchZone(watching && !detection.latched && settings.sensitivityProfile ? settings.triggerDistanceCm : 0);
   watchForFrozenSensor();
+}
+// The longest time the Sensor stored echoes without looking at them. An alarm
+// can be late by this much. Counted from the moment it starts to watch.
+static void measurePause() {
+  static bool was = false;
+  static uint32_t last = 0;
+  const uint32_t now = millis();
+  const bool watching = device.watching();
+  if (watching && !was) device.longestPauseMs = 0;
+  else if (watching && now - last > device.longestPauseMs) device.longestPauseMs = now - last;
+  was = watching; last = now;
 }
 
 // ---- Time based work -------------------------------------------------------------
@@ -205,13 +244,20 @@ static void serviceNightMode() {
   if (now <= 100000) return;
   const int hour = localtime(&now)->tm_hour, start = settings.nightStartHour, end = settings.nightEndHour;
   const bool night = start == end || (start < end ? hour >= start && hour < end : hour >= start || hour < end);
-  if (!night) device.nightDisarmed = false;
+  static bool warned = false; // once per night
+  if (!night) device.nightDisarmed = warned = false;
   if (night && device.armedByNightMode) device.nightGuess = false;
-  if (night && !device.armed && !device.nightDisarmed) {
+  const auto step = Esg15::nightStep(night, device.armed, device.armedByNightMode, device.nightDisarmed, Calibration::isRunning(), settings.triggerDistanceCm);
+  if (step == Esg15::NightStep::Arm) {
     device.armed = device.armedByNightMode = true;
+    warned = false;
+    Alarm::announceNow();
     Esg06::broadcastStateHint();
-    Notify::sendTextMessage(device.calibrated() ? F("🌙 Night Mode armed the Sensor") : F("⚠️ Night Mode is on, but the Sensor is not calibrated and cannot protect"), false, !device.calibrated());
-  } else if (!night && device.armedByNightMode) {
+    Notify::sendTextMessage(F("🌙 Night Mode armed the Sensor"));
+  } else if (step == Esg15::NightStep::NotCalibrated && !warned) {
+    warned = true;
+    Notify::sendTextMessage(F("⚠️ Not armed, no protection tonight\n\nNight Mode is on, but the Sensor is not calibrated. Calibrate it in the app; it then arms itself."), false, true);
+  } else if (step == Esg15::NightStep::Disarm) {
     const bool guess = device.nightGuess;
     device.armed = device.armedByNightMode = device.nightGuess = false;
     Esg06::broadcastStateHint();
@@ -248,13 +294,12 @@ static void serviceSerial() {
   }
 }
 static void serviceInternet() {
-  if (!WiFiManager::isConnected() || Alarm::deliveryPending() || device.entryUntil || device.exitUntil || detection.count) return;
-  static uint8_t turn = 0;
-  turn = (turn + 1) % 3;
-  if (turn == 0) { if (!Alarm::isActive()) Alarm::checkHeartbeat(settings); }
-  else if (EsgDirect::active()) return;
-  else if (turn == 1) Notify::servicePending(Alarm::isActive());
-  else if (!Alarm::isActive()) Notify::checkIncomingCommands();
+  // Not while a detection is being decided. Once the alarm is raised, the message
+  // must go out even while somebody stays in the zone.
+  if (!WiFiManager::isConnected() || Alarm::deliveryPending() || (detection.count && !detection.latched) || device.movementWaiting()) return;
+  Alarm::checkHeartbeat(settings);
+  if (device.entryUntil) return;
+  Notify::service(Alarm::isActive());
 }
 
 void loop() {
@@ -263,6 +308,7 @@ void loop() {
   EsgHealth::tick();
   const bool restricted = EsgHealth::safeMode() || Storage::needsRecovery();
   if (!restricted) {
+    measurePause();
     serviceDelays();
     serviceDetection();
     serviceDelays();

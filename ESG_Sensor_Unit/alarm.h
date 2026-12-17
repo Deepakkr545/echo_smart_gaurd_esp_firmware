@@ -13,7 +13,8 @@ namespace Alarm {
 
   void update(const Settings &settings, bool automaticAllowed); // every loop()
 
-  void trigger(const Settings &settings);          // confirmed intrusion
+  // Confirmed intrusion. detectMs: time from the first ping inside the zone.
+  void trigger(const Settings &settings, uint16_t detectMs);
   void triggerSustained(const Settings &settings); // the object stays in the zone
   bool triggerManualPanic(const Settings &settings); // false if there is no Buzzer to reach
   void testBuzzer(const Settings &settings);
@@ -25,6 +26,12 @@ namespace Alarm {
   int deliveryTargets();
   int deliveryAcknowledged();
   const char *eventKind();
+
+  // How long the last alarm took, in milliseconds; -1 = not known. The
+  // Buzzer switches the sound on before it confirms, so detect + confirm is the
+  // longest it can have taken from the first ping to the sound.
+  struct Timing { int32_t detectMs = -1, sendMs = -1, confirmMs = -1; uint8_t attempts = 0; };
+  const Timing &timing();
   bool reportableActive();      // a real alarm, not a test
   uint32_t reportedAlarmCount();
   uint32_t getTriggerCount();
@@ -32,7 +39,7 @@ namespace Alarm {
 
   // Regular check of one Buzzer at a time.
   void checkHeartbeat(const Settings &settings);
-  void announceNow();
+  void announceNow(); // checks every Buzzer soon, for example after arming
   BuzzerState buzzerState(int slot);
   const __FlashStringHelper *buzzerStateName(int slot);
   bool isBuzzerReachable();

@@ -5,8 +5,9 @@
 static bool verifyingNewWifi = false;
 static uint32_t verifyStartedAt = 0;
 static Esg14Policy::Loss routerLoss;
-static uint32_t directApAt = 0, leaseAt = 0, stationTryAt = 0;
+static uint32_t directApAt = 0, leaseAt = 0;
 static bool leaseSeen = false;
+static Esg14Policy::Search routerSearch;
 
 void attemptConnect() {
   Serial.print(F("[WIFI] Connecting to ")); Serial.println(cfg.extra.wifiSSID);
@@ -17,7 +18,6 @@ void attemptConnect() {
   EsgConnectivity::prepare(cfg.extra.wifiSSID);
   WiFi.setAutoReconnect(!EsgDirect::active());
   WiFi.begin(cfg.extra.wifiSSID, cfg.wifiPassword);
-  stationTryAt = millis();
 }
 bool startHotspot(bool keepStation) {
   WiFi.persistent(false);
@@ -60,10 +60,11 @@ void servicePrivateLink() {
   if (!EsgDirect::active()) {
     if (!routerLoss.due(now, lease) || EsgConnectivity::state().scanning || !Esg14Policy::elapsed(now, directApAt, Esg14Policy::outageMs)) return;
     directApAt = now;
-    if (EsgDirect::startAP(EsgPeer::keyAt(0))) { EsgDirect::active() = true; leaseSeen = false; Serial.println(F("[HANDOVER] Router unavailable; private network open")); }
+    if (EsgDirect::startAP(EsgPeer::keyAt(0))) { EsgDirect::active() = true; leaseSeen = false; routerSearch.restart(now); WiFi.disconnect(false); Serial.println(F("[HANDOVER] Router unavailable; private network open")); }
     return;
   }
   if (!lease) { leaseSeen = false; return; }
+  routerSearch.joined();
   if (!leaseSeen) { leaseSeen = true; leaseAt = now; }
   if (!Esg14Policy::canDropAP(Esg14Policy::elapsed(now, leaseAt, Esg14Policy::stableMs), siren.active, WiFi.softAPgetStationNum())) return;
   WiFi.softAPdisconnect(true);
@@ -91,6 +92,33 @@ void rollbackNewWifi() {
   if (havePrevious) attemptConnect(); else enterSetupMode();
 }
 
+// Looks for the router without leaving the private link: one channel at a time,
+// about a tenth of a second each. Only when the router answers does the Buzzer
+// join it. The Sensor stays connected, or comes back on the router's channel.
+void searchRouter() {
+  static bool scanning = false;
+  const uint32_t now = millis();
+  if (scanning) {
+    const int found = WiFi.scanComplete();
+    if (found == WIFI_SCAN_RUNNING && !Esg14Policy::elapsed(now, routerSearch.lookedAt, 4000UL)) return;
+    scanning = false;
+    bool seen = false;
+    for (int i = 0; i < found; ++i) seen = seen || WiFi.SSID(i) == cfg.extra.wifiSSID;
+    WiFi.scanDelete();
+    if (seen && routerSearch.mayJoin(now)) { routerSearch.join(now); attemptConnect(); }
+    return;
+  }
+  if (routerSearch.joining) {
+    if (!routerSearch.joinFailed(now)) return;
+    WiFi.disconnect(false); // a station that keeps trying disturbs the private link
+  }
+  if (siren.active || !routerSearch.mayLook(now)) return;
+  static char ssid[33]; // the scan reads it later
+  strlcpy(ssid, cfg.extra.wifiSSID, sizeof(ssid));
+  const int8_t result = WiFi.scanNetworks(true, true, routerSearch.look(now), reinterpret_cast<uint8_t *>(ssid));
+  scanning = result == WIFI_SCAN_RUNNING || result >= 0;
+}
+
 void serviceWifi() {
   if (recovery && !EsgSetup::withinWindow()) {
     recovery = false;
@@ -110,6 +138,7 @@ void serviceWifi() {
   const bool connected = EsgConnectivity::hasLease();
   if (connected != wasConnected) { wasConnected = connected; Serial.println(connected ? F("[WIFI] Connected") : F("[WIFI] Connection lost; retrying")); }
   if (connected) {
+    if (!EsgDirect::active()) routerSearch.channel = uint8_t(WiFi.channel());
     if (verifyingNewWifi) {
       verifyingNewWifi = false;
       Esg18::flagClear("/esg-wifi-pending");
@@ -119,10 +148,9 @@ void serviceWifi() {
     return;
   }
   if (verifyingNewWifi && uint32_t(millis() - verifyStartedAt) >= 45000UL) { if (!siren.active) rollbackNewWifi(); return; }
-  // Looking for the router moves the radio away from a connected Sensor or
-  // phone. Do it only when nobody is connected, or once every five minutes.
-  if ((recovery || EsgDirect::active()) && WiFi.softAPgetStationNum() > 0 &&
-      (siren.active || recovery || uint32_t(millis() - stationTryAt) < 300000UL)) return;
+  if (EsgDirect::active()) { searchRouter(); return; }
+  // Searching all channels would drop a phone from the setup hotspot.
+  if (recovery && WiFi.softAPgetStationNum() > 0) return;
   if (EsgConnectivity::shouldRetryStation()) attemptConnect();
 }
 

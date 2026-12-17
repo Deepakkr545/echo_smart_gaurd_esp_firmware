@@ -1,6 +1,6 @@
 # Echo Smart Guard firmware
 
-Firmware 1.5.1 for two ESP8266 units (NodeMCU 1.0, 4 MB flash):
+Firmware 1.6.0 for two ESP8266 units (NodeMCU 1.0, 4 MB flash):
 - `ESG_Sensor_Unit`: measures distance, decides about alarms, tells the Buzzers and Telegram.
 - `ESG_Buzzer_Unit`: makes the sound.
 - `shared/EsgShared`: code both units use. Change it here only.
@@ -25,7 +25,7 @@ Units with 1.5.x understand the alarm link of 1.3.0 to 1.4.0 as well, so a Senso
 
 ## Sensor to Buzzer messages
 One encrypted UDP packet each way on port 5683: CoAP with OSCORE (RFC 8613). `shared/EsgShared/src/esg_oscore.h` explains it; `tests/run.sh` checks it against the RFC's own examples, old packets, restarts and changed bytes.
-A lost packet is repeated after 150 ms, then less often. The router must let devices on the Wi-Fi talk to each other, as before.
+A lost packet is repeated after 60 ms, then less often. The Sensor also asks each Buzzer every 2.5 seconds whether it is there; after 3 checks without an answer, about 7 seconds, it reports the Buzzer as offline. The router must let devices on the Wi-Fi talk to each other, as before.
 A new Sensor tries the packet first. A Buzzer that does not know it gets the same command over HTTPS. The event ID makes a Buzzer sound only once.
 
 ## Old alarm link: how to retire it
@@ -48,11 +48,16 @@ The app does not offer 1.6.0 to a unit while a unit of the other kind has older 
 After 4 crashes in a row a unit starts in safe mode. It then only accepts a signed update and does not protect.
 
 ## Adding a unit to the app
-There is no permanent owner. `/pair/setup` gives a unit its login and key while pairing is open; the last setup wins. `pairing_routes.h` explains it. Units with 1.5.0 or older need this firmware before an app of the same age can add them; units that are already in the app keep working.
+There is no permanent owner. A new unit only needs the Wi-Fi password. Another account adds a unit with the 6-digit Home PIN; it gets the same login and key, so nobody loses access. `home_access.h` explains the PIN check (SPAKE2, RFC 9382) and `pairing_routes.h` the requests.
+
+- An armed Sensor refuses PIN checks, so they never delay detection. A Buzzer refuses them while its siren runs. One check is two requests with one curve calculation each; the serial monitor shows `[ACCESS] PIN step … ms, heap …`.
+- 5 wrong PINs stop new accounts for 15 minutes, then longer. Phones with access are not affected.
+- Opening pairing (above) is only for a forgotten PIN. The next setup then shuts out every phone that had access. Calibration, Wi-Fi, links and settings stay.
+- Units from before 1.6.0 keep their login. A phone that has access gives them the Home PIN after the update.
 
 ## Label codes (optional, for units you sell)
 Open the serial monitor at 115200 baud on a new unit, send `SETUPCODE`, and print the 12 characters on its label.
-From then on, setup always asks for this code and needs no power cycles.
+From then on, setup asks for this code, so a fake device cannot take the place of the real one. Units without a label work without it.
 
 ## Release
 1. Raise `FIRMWARE_VERSION` in `shared/EsgShared/src/esg_version.h` and build both units.
@@ -64,5 +69,8 @@ The signature key must match `esg_ota_<unit>_public.der` in the app. A unit neve
 ## Limits to know
 - The ESP8266 has room for one firmware. A bad release cannot switch back by itself, so test on a spare unit first.
 - Without the router, only the first Sensor linked to a Buzzer can sound it.
+- A unit has one radio. The Buzzer looks for the router beside the private link, one channel every 2.5 seconds. The change back to the router takes the Sensor a few seconds; an alarm raised then is sent as soon as it is connected again.
+- Telegram uses one connection that stays open. Only its handshake blocks, and movement ends it. A single step of it (checking a certificate, making the key) cannot be interrupted. `longestPauseMs` in `/status` shows the longest pause that really happened while armed.
+- The Telegram connection needs about 6 KB of memory. A phone goes first when there is too little for both.
 - Times use UTC+5:30. Change `ESG_GMT_OFFSET_SEC` in `esg_version.h` for another zone.
 - Telegram accepts one program that reads messages for each bot, so one Sensor answers `/status`.

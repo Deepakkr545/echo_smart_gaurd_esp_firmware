@@ -3,7 +3,7 @@
 
 // Live state of the Sensor. Defined in ESG_Sensor_Unit.ino.
 struct DeviceState {
-  bool armed = false;
+  bool armed = false;               // never true without a calibration
   bool armedByNightMode = false;    // Night Mode armed it, so Night Mode may disarm it
   bool nightGuess = false;          // armed at start because the time was not known yet
   bool nightDisarmed = false;       // the owner disarmed during the night; wait until morning
@@ -13,10 +13,15 @@ struct DeviceState {
   uint32_t entryUntil = 0;          // 0 = no entry delay running
   uint32_t exitUntil = 0;           // 0 = no exit delay running
   bool announceExitEnd = false;
+  uint32_t longestPauseMs = 0;      // longest pause between two looks at the echoes while watching
 
   bool calibrated() const;
   bool watching() const;            // a movement would raise the alarm now
   uint32_t estopRemainingSec() const;
+  uint32_t exitRemainingSec() const;
+  // An echo from inside the zone waits to be looked at. Network work that can
+  // wait stops for it.
+  bool movementWaiting() const;
 };
 extern DeviceState device;
 extern Settings settings;

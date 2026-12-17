@@ -61,7 +61,12 @@ bool peerCommandAllowed() {
 void peerOk() {
   if (command.packet) {
     command.code = EsgOscore::Changed;
-    command.text = siren.estop ? "stopped" : cfg.buzzerPaused ? "paused" : "online";
+    // On the private link "+r" adds that this Buzzer is on the router again, "+n"
+    // that it is not. The Sensor leaves the private link only after "+r".
+    static char state[12];
+    strcpy(state, siren.estop ? "stopped" : cfg.buzzerPaused ? "paused" : "online");
+    if (EsgDirect::active()) strcat(state, EsgConnectivity::hasLease() ? "+r" : "+n");
+    command.text = state;
     return;
   }
 #if ESG_LEGACY_PEER_HTTPS
@@ -168,7 +173,7 @@ void peerAnnounce() {
   s.longSec = peerArg("longSec").toInt();
   s.thresholdSec = peerArg("thresholdSec").toInt();
   const long ttl = peerArg("ttl").toInt(); // the Sensor knows how often it calls
-  s.ttlMs = ttl >= 60 && ttl <= 1800 ? uint32_t(ttl) * 1000UL : 400000UL;
+  s.ttlMs = ttl >= 10 && ttl <= 1800 ? uint32_t(ttl) * 1000UL : 400000UL;
   peerOk();
 }
 bool runPeerCommand(const String &path) {
@@ -181,15 +186,27 @@ bool runPeerCommand(const String &path) {
   return true;
 }
 
+static WiFiUDP peerLink;
+static bool peerLinkOpen = false;
+static int heldPacket = 0; // size of a packet that was seen but not read yet
+bool peerPacketWaiting() {
+  if (peerLinkOpen && heldPacket <= 0) heldPacket = peerLink.parsePacket();
+  return heldPacket > 0;
+}
 void servicePeerPackets() {
-  static WiFiUDP link;
-  static bool open = false;
+  WiFiUDP &link = peerLink;
+  bool &open = peerLinkOpen;
   static std::unique_ptr<EsgOscore::Session> sessions[MAX_SENSORS];
-  if (setupMode) { if (open) link.stop(); open = false; return; }
+  if (setupMode) { if (open) link.stop(); open = false; heldPacket = 0; return; }
   if (!open && !(open = link.begin(EsgOscore::Port) != 0)) return;
+  static uint32_t checkedAt = millis();
+  const uint32_t waited = millis() - checkedAt;
+  checkedAt = millis();
   for (uint8_t n = 0; n < 4; ++n) { // a flood must not hold up the siren or the app
-    const int size = link.parsePacket();
+    const int size = heldPacket > 0 ? heldPacket : link.parsePacket();
+    heldPacket = 0;
     if (size <= 0) return;
+    const uint32_t readAt = micros(), soundsBefore = siren.sounds;
     uint8_t packet[EsgOscore::MaxPacket];
     if (size > int(sizeof(packet)) || link.read(packet, size) != size) { while (link.available()) link.read(); continue; }
     for (int key = 0; key < int(EsgPeer::keyCount()) && key < MAX_SENSORS; ++key) {
@@ -206,6 +223,7 @@ void servicePeerPackets() {
       const auto result = sessions[key]->receive(secret, packet, size_t(size), millis(), path, command.query, reply, replySize);
       if (result == EsgOscore::Session::Result::Command) {
         if (!runPeerCommand(path)) command.code = 0x84; // 4.04
+        if (siren.sounds != soundsBefore) { siren.soundUs = siren.soundAtUs - readAt; siren.waitMs = waited; }
         replySize = sessions[key]->finish(command.code, command.text, reply);
       }
       if (replySize && link.beginPacket(command.from, port)) { link.write(reply, replySize); link.endPacket(); }

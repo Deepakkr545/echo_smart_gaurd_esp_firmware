@@ -177,13 +177,9 @@ bool removePeer(size_t index) {
   for(size_t i=index+1;i<v.count;++i)v.peers[i-1]=v.peers[i];
   --v.count;return writeRecord(v);
 }
-// The new key is live at once, because setup answers with it before restarting.
-bool replaceIdentityKey(const uint8_t *nextKey) {
-  if(!ready()||!nextKey||!EsgProvisionRecord::nonzero(nextKey,32))return false;
-  MountScope fs;if(!fs.ok)return false;
-  std::unique_ptr<uint8_t[]> buf;EsgProvisionRecord::View v;if(!readRecord(buf,v))return false;
-  v.identity.data=nextKey;if(!writeRecord(v))return false;
-  memcpy(identityKey,nextKey,32);return true;
+bool curveSum(uint8_t *a,const uint8_t *b,const uint8_t *x,size_t xSize,const uint8_t *y) {
+  const br_ec_impl *ec=br_ec_get_default();
+  return ec&&esgIdentityOnCryptoStack([&]()->size_t{return ec->muladd(a,b,65,x,xSize,y,32,BR_EC_secp256r1);})==1;
 }
 
 const char *certificateFingerprint(){return fingerprint;}

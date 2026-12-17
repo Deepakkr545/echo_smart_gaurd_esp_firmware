@@ -2,6 +2,7 @@
 #include <Arduino.h>
 #include <ESP8266WebServerSecure.h>
 #include "esg_identity_protocol.h"
+#include "home_access.h"
 #include "live_config_guard.h"
 #include "network_recovery.h"
 #include "setup_code.h"
@@ -15,9 +16,14 @@
 //   POST /pair/setup   new login and device key, and Wi-Fi if it should change
 // It is accepted while pairing is open: no Wi-Fi is saved yet, or somebody at the
 // unit has just opened it (3 power cycles, or the Buzzer button for 5 seconds).
-// A unit with a label code always asks for that code and needs nothing else.
-// The last setup wins. It replaces the login and the key, and keeps calibration,
-// links and all other settings.
+// A unit with a label code asks for that code too. Setup shuts out every phone
+// that had access, and keeps calibration, links and all other settings.
+//
+// Another account gets access with the Home PIN, and nobody loses it:
+//   POST /pair/access/start   our share of the PIN check
+//   POST /pair/access         the phone's proof; answers with the login and key
+// A phone with access changes the PIN, or also the login and key:
+//   POST /pair/access/set
 namespace EsgPairing {
 using Server = BearSSL::ESP8266WebServerSecure;
 
@@ -32,6 +38,7 @@ struct Host {
   bool (*unlinkingAllowed)();
   void (*peerRemoved)(size_t index);
   bool (*alarmActive)();
+  bool (*busy)(); // on guard or alarming: no time for a PIN check
   uint32_t (*alarmCount)();
 };
 
@@ -54,21 +61,42 @@ inline void info() {
   EsgSetup::touch();
   const String epoch = EsgIdentity::bootEpoch();
   const bool code = EsgSetupCode::required();
-  reply(200, "ESG3|" + role() + "|" + (host.pairingOpen() ? "1" : "0") + "|" + (code ? "1" : "0") + "|" + (host.hasWifi() ? "1" : "0") + "|" +
-      epoch + "|" + (code ? EsgSetupCode::proof("device", epoch) : String("-")));
+  String text = "|" + role() + "|" + (host.pairingOpen() ? "1" : "0") + "|" + (code ? "1" : "0") + "|" + (host.hasWifi() ? "1" : "0") + "|" +
+      epoch + "|" + (code ? EsgSetupCode::proof("device", epoch) : String("-"));
+  if (server->arg("v") != "4") { reply(200, "ESG3" + text); return; } // apps before 1.6
+  const auto &access = EsgAccess::state();
+  reply(200, "ESG4" + text + "|" + String(access.version) + "|" +
+      (access.hasHome ? EsgIdentity::toHex(access.home, sizeof(access.home)) : String("-")) + "|" +
+      (host.busy() ? "1" : "0") + "|" + String(EsgAccess::waitSeconds()));
+}
+// Versions only go up. The phone uses the time, so they do after an erase too.
+inline bool newerVersion(const String &text, uint32_t &version) {
+  if (!text.length() || text.length() > 10) return false;
+  uint64_t value = 0;
+  for (size_t i = 0; i < text.length(); ++i) { if (text[i] < '0' || text[i] > '9') return false; value = value * 10 + uint8_t(text[i] - '0'); }
+  if (value <= EsgAccess::state().version || value > 4102444800ULL) return false;
+  version = uint32_t(value);
+  return true;
+}
+inline bool validKey(const String &text, uint8_t (&key)[32]) {
+  return EsgIdentity::fromHex(text, key, sizeof(key)) && !EsgAccess::allZero(key, sizeof(key));
 }
 inline void setup() {
   if (!trustedOrigin()) { reply(403, F("Request blocked")); return; }
   const bool code = EsgSetupCode::required();
-  if (code ? !EsgIdentity::equalMac(server->arg("label"), EsgSetupCode::proof("phone", EsgIdentity::bootEpoch())) : !host.pairingOpen()) {
-    reply(403, code ? F("SETUP_CODE_REQUIRED") : F("PAIRING_CLOSED")); return;
+  if (!host.pairingOpen()) { reply(403, F("PAIRING_CLOSED")); return; }
+  if (code && !EsgIdentity::equalMac(server->arg("label"), EsgSetupCode::proof("phone", EsgIdentity::bootEpoch()))) {
+    reply(403, F("SETUP_CODE_REQUIRED")); return;
   }
   if (host.alarmActive()) { reply(409, F("Stop the alarm first")); return; }
   const bool wifi = server->hasArg("ssid");
   const String ssid = server->arg("ssid"), wifiPassword = server->arg("wifiPassword"), user = server->arg("username"),
       login = server->arg("loginPassword"), name = server->arg("name");
-  uint8_t key[32];
-  bool valid = server->args() == 4 + (wifi ? 2 : 0) + (code ? 1 : 0) && EsgIdentity::fromHex(server->arg("key"), key, sizeof(key)) &&
+  const bool versioned = server->hasArg("version");
+  EsgAccess::Record access{}; // without a Home PIN; the app sets it again
+  access.version = EsgAccess::state().version + 1U;
+  bool valid = server->args() == 4 + (wifi ? 2 : 0) + (code ? 1 : 0) + (versioned ? 1 : 0) &&
+      (!versioned || newerVersion(server->arg("version"), access.version)) && validKey(server->arg("key"), access.key) &&
       (wifi ? ssid.length() > 0 && ssid.length() <= 32 && wifiPassword.length() <= 63 : host.hasWifi()) &&
       user.length() > 0 && user.length() <= 19 && user.indexOf(':') < 0 && login.length() >= 12 && login.length() <= 23 &&
       name.length() > 0 && name.length() < host.nameCapacity;
@@ -76,12 +104,80 @@ inline void setup() {
   if (!valid) { reply(400, F("Invalid setup values")); return; }
   // The phone has stored the same values already. If power fails in between or
   // the answer gets lost, it simply sends them again.
-  const bool saved = EsgRuntime::replaceIdentityKey(key) && host.saveSetup(ssid, wifiPassword, user, login, name);
-  memset(key, 0, sizeof(key));
+  user.toCharArray(access.user, sizeof(access.user));
+  login.toCharArray(access.login, sizeof(access.login));
+  const bool saved = EsgAccess::save(access) && host.saveSetup(ssid, wifiPassword, user, login, name);
+  memset(&access, 0, sizeof(access));
   if (!saved) { reply(503, F("Setup could not be saved")); return; }
+  EsgAccess::setFails(0);
   EsgSetup::close();
   reply(200, wifi ? F("SETUP_SAVED_RESTARTING") : F("SETUP_SAVED"));
   if (wifi) restartSoon();
+}
+
+// Reads the stored record for one PIN check, or answers why there is none.
+inline bool accessReady(EsgAccess::Record &r) {
+  if (!trustedOrigin()) { reply(403, F("Request blocked")); return false; }
+  if (!EsgAccess::state().hasHome) { reply(404, F("NO_HOME_PIN")); return false; }
+  if (host.busy()) { reply(409, F("ON_GUARD")); return false; }
+  const uint32_t wait = EsgAccess::waitSeconds();
+  if (wait) { reply(429, String(wait)); return false; }
+  if (EsgAccess::store().read(r) == Esg18::ReadResult::Valid) return true;
+  reply(503, F("Storage unavailable"));
+  return false;
+}
+// For the serial monitor: how long one PIN step held the unit, and its memory.
+inline void reportStep(uint32_t startedAt) {
+  Serial.printf_P(PSTR("[ACCESS] PIN step %lu ms, heap %lu\n"), static_cast<unsigned long>(millis() - startedAt), static_cast<unsigned long>(ESP.getFreeHeap()));
+}
+inline void accessStart() {
+  EsgAccess::Record r{};
+  if (!accessReady(r)) return;
+  const uint32_t at = millis();
+  const bool ok = EsgAccess::openExchange(r);
+  reportStep(at);
+  memset(&r, 0, sizeof(r));
+  if (!ok) { reply(503, F("Not enough memory")); return; }
+  reply(200, EsgIdentity::toHex(EsgAccess::state().pB, EsgAccess::PointSize));
+}
+inline void accessFinish() {
+  EsgAccess::Record r{};
+  uint8_t share[EsgAccess::PointSize], proof[32], answer[32];
+  if (server->args() != 2 || !EsgIdentity::fromHex(server->arg("share"), share, sizeof(share)) ||
+      !EsgIdentity::fromHex(server->arg("proof"), proof, sizeof(proof))) { reply(400, F("Invalid proof")); return; }
+  if (!accessReady(r)) return;
+  const uint32_t at = millis();
+  const auto result = EsgAccess::finishExchange(r, share, proof, answer);
+  reportStep(at);
+  if (result == EsgAccess::Result::Ok) {
+    EsgAccess::setFails(0);
+    const auto hexText = [](const char *text) { return EsgIdentity::toHex(reinterpret_cast<const uint8_t *>(text), strlen(text)); };
+    reply(200, EsgIdentity::toHex(answer, sizeof(answer)) + "|" + String(r.version) + "|" + hexText(r.user) + "|" + hexText(r.login) + "|" +
+        EsgIdentity::toHex(r.key, sizeof(r.key)));
+  } else if (result == EsgAccess::Result::Wrong) {
+    EsgAccess::setFails(uint8_t(EsgAccess::state().fails < 250 ? EsgAccess::state().fails + 1 : 250));
+    const uint32_t wait = EsgAccess::waitSeconds();
+    if (wait) reply(429, String(wait)); else reply(403, F("WRONG_PIN"));
+  } else reply(409, F("EXPIRED"));
+  memset(&r, 0, sizeof(r));
+}
+inline void accessSet() {
+  if (!host.authorized()) return;
+  EsgAccess::Record r{};
+  const String user = server->arg("username"), login = server->arg("loginPassword"), version = server->arg("version");
+  if (server->args() != 8 || !EsgIdentity::fromHex(server->arg("home"), r.home, sizeof(r.home)) || EsgAccess::allZero(r.home, sizeof(r.home)) ||
+      !EsgIdentity::fromHex(server->arg("w"), r.w, sizeof(r.w)) || !EsgIdentity::fromHex(server->arg("wn"), r.wN, sizeof(r.wN)) ||
+      !EsgIdentity::fromHex(server->arg("wm"), r.minusWM, sizeof(r.minusWM)) || !validKey(server->arg("key"), r.key) ||
+      !user.length() || user.length() > 19 || user.indexOf(':') >= 0 || login.length() < 12 || login.length() > 23 ||
+      !Esg17::cleanText(user) || !Esg17::cleanText(login)) { reply(400, F("Invalid access values")); return; }
+  if (!newerVersion(version, r.version)) { reply(409, F("OLD_VERSION")); return; }
+  user.toCharArray(r.user, sizeof(r.user));
+  login.toCharArray(r.login, sizeof(r.login));
+  const bool saved = EsgAccess::save(r);
+  memset(&r, 0, sizeof(r));
+  if (!saved) { reply(503, F("Could not save; nothing changed")); return; }
+  EsgAccess::setFails(0);
+  reply(200, F("ACCESS_SAVED"));
 }
 
 inline void proof() {
@@ -141,6 +237,9 @@ inline void registerRoutes(Server &s, const Host &h) {
   server = &s; host = h;
   s.on(F("/pair/info"), HTTP_GET, info);
   s.on(F("/pair/setup"), HTTP_POST, setup);
+  s.on(F("/pair/access/start"), HTTP_POST, accessStart);
+  s.on(F("/pair/access"), HTTP_POST, accessFinish);
+  s.on(F("/pair/access/set"), HTTP_POST, accessSet);
   s.on(F("/pair/proof"), HTTP_GET, proof);
   s.on(F("/pair/alarm/v2"), HTTP_GET, alarm);
   s.on(F("/pair/offline"), HTTP_GET, offline);

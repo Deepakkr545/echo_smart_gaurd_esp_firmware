@@ -30,6 +30,7 @@ static void writeProtection(JsonStream &j) {
   j.flag(F("armed"), device.armed);
   j.flag(F("armedByNightMode"), device.armedByNightMode);
   j.flag(F("watching"), device.watching());
+  j.number(F("exitRemainingSec"), device.exitRemainingSec());
   j.text(F("currentMode"), settings.currentMode);
   j.flag(F("testMode"), Notify::isTestMode());
   j.flag(F("nightMode"), settings.nightMode);
@@ -45,6 +46,12 @@ static void writeProtection(JsonStream &j) {
   j.flag(F("alarmDeliveryPending"), Alarm::deliveryPending());
   j.number(F("alarmTargets"), Alarm::deliveryTargets());
   j.number(F("alarmAcknowledged"), Alarm::deliveryAcknowledged());
+  const Alarm::Timing &timing = Alarm::timing();
+  j.number(F("alarmDetectMs"), timing.detectMs);
+  j.number(F("alarmSendMs"), timing.sendMs);
+  j.number(F("alarmConfirmMs"), timing.confirmMs);
+  j.number(F("alarmAttempts"), timing.attempts);
+  j.number(F("longestPauseMs"), device.longestPauseMs);
   j.number(F("triggerCount"), Alarm::getTriggerCount());
   j.number(F("lastTriggerSecAgo"), Alarm::getLastTriggerMillis() ? int64_t(secondsSince(Alarm::getLastTriggerMillis())) : -1);
   j.number(F("todayIntrusions"), Stats::getTodayIntrusions());

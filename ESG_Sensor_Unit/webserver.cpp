@@ -135,6 +135,7 @@ void begin() {
   host.unlinkingAllowed = quiet;
   host.peerRemoved = peerRemoved;
   host.alarmActive = Alarm::reportableActive;
+  host.busy = []() { return !quiet(); };
   host.alarmCount = Alarm::reportedAlarmCount;
   EsgPairing::registerRoutes(server, host);
   EsgMaintenance::registerRoute(server, maintenanceAllowed, []() {
@@ -146,6 +147,7 @@ void begin() {
   Serial.printf_P(PSTR("[WEB] Secure server ready, heap %lu\n"), static_cast<unsigned long>(ESP.getFreeHeap()));
 }
 
+bool clientWaiting() { return Web::server.getServer().hasClient(); }
 void handleClient() {
   const bool setupOpen = WiFiManager::inSetupMode() || WiFiManager::recoveryOpen();
   EsgPairing::rebindOnChange(Web::server,
@@ -153,6 +155,8 @@ void handleClient() {
       setupOpen ? static_cast<uint32_t>(WiFi.softAPIP()) : 0);
   EsgConnectivity::poll(setupOpen);
   EsgPairing::sizeBuffers(Web::server, EsgMaintenance::uploadExpected());
+  // A phone goes before Telegram when there is not enough memory for both.
+  if (clientWaiting() && ESP.getFreeHeap() < PHONE_HEAP_BYTES) Notify::releaseMemory();
   Web::server.handleClient();
   if (!EsgDirect::active()) Esg06::announceOnLan();
   EsgMaintenance::tick(Web::maintenanceAllowed());

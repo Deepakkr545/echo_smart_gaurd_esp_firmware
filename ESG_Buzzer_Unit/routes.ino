@@ -110,6 +110,8 @@ void writeInfo(JsonStream &j) {
   j.flag(F("testMode"), testMode);
   j.flag(F("buzzActive"), siren.active);
   j.text(F("alarmEventKind"), siren.event);
+  j.number(F("soundStartUs"), siren.soundUs);
+  j.number(F("packetWaitMs"), siren.waitMs);
   j.number(F("currentPattern"), siren.pattern);
   j.number(F("lastBuzzSecAgo"), siren.lastAt ? int64_t(uint32_t(millis() - siren.lastAt) / 1000UL) : -1);
   j.flag(F("buzzerPaused"), cfg.buzzerPaused);
@@ -118,7 +120,7 @@ void writeInfo(JsonStream &j) {
   j.number(F("quietRemainingSec"), siren.quietUntil ? int32_t(siren.quietUntil - millis()) / 1000 : 0);
   j.flag(F("telegramConfigured"), cfg.telegramBotToken[0] != 0);
   j.flag(F("telegramEnabled"), cfg.telegramEnabled);
-  j.number(F("telegramPending"), telegramQueue.count());
+  j.number(F("telegramPending"), telegram.queue.count());
   j.number(F("sessionStartEpoch"), cfg.sessionStartEpoch);
   const int count = cfg.historyCount, shown = count < 5 ? count : 5;
   for (int pass = 0; pass < 2; ++pass) {
@@ -320,6 +322,8 @@ void registerRoutes() {
   host.unlinkingAllowed = []() { return !siren.active; };
   host.peerRemoved = [](size_t) {};
   host.alarmActive = []() { return siren.active && siren.real; };
+  // A PIN check takes no longer than a phone connecting, but never delays a siren.
+  host.busy = []() { return siren.active || peerPacketWaiting(); };
   host.alarmCount = []() { return siren.alarms; };
   EsgPairing::registerRoutes(server, host);
   EsgMaintenance::registerRoute(server, maintenanceAllowed, []() {

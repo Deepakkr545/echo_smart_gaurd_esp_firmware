@@ -1,5 +1,6 @@
 #include "wifi.h"
 #include "config.h"
+#include "state.h"
 #include "esg_peer_protocol.h"
 #include "live_config_guard.h"
 #include "network_recovery.h"
@@ -16,6 +17,8 @@ static uint32_t verifyStartedAt = 0;
 static Esg14Policy::Loss routerLoss;
 static uint32_t directAttemptAt = 0, routerProbeAt = 0;
 static bool probeFromLinked = false;
+static Esg14Policy::PeerRouter peerRouter = Esg14Policy::PeerRouter::Unknown;
+static uint8_t probeFailures = 0;
 static const uint8_t *directKey = nullptr;
 
 bool inSetupMode() { return currentMode == MODE_ACCESS_POINT; }
@@ -93,6 +96,7 @@ static const uint8_t *firstTarget(const Settings &settings) {
 }
 static void joinPeer() {
   directAttemptAt = millis();
+  peerRouter = Esg14Policy::PeerRouter::Unknown;
   currentMode = MODE_CONNECTING;
   EsgDirect::station(directKey, recovery);
 }
@@ -103,6 +107,10 @@ bool selectDirectPeer(const String &label) {
   if (directKey != key) { directKey = key; joinPeer(); return false; }
   return EsgDirect::linked(key);
 }
+bool onDirectLinkTo(const String &label) {
+  return EsgDirect::active() && !EsgDirect::probing() && directKey && keyForLabel(label.c_str()) == directKey && EsgDirect::linked(directKey);
+}
+void notePeerRouter(bool back) { peerRouter = back ? Esg14Policy::PeerRouter::Back : Esg14Policy::PeerRouter::Away; }
 // Returns true when the private link is in charge of the radio.
 static bool serviceDirectLink(const Settings &settings, bool idle, bool deliveryPending) {
   const uint32_t now = millis();
@@ -118,7 +126,7 @@ static bool serviceDirectLink(const Settings &settings, bool idle, bool delivery
     const bool lease = EsgConnectivity::hasLease() && WiFi.SSID() == settings.extra.wifiSSID;
     if (!routerLoss.due(now, lease) || EsgConnectivity::state().scanning) return false;
     EsgDirect::active() = true; EsgDirect::probing() = false;
-    routerProbeAt = now;
+    routerProbeAt = now; probeFailures = 0;
     joinPeer();
     Serial.println(F("[HANDOVER] Router unavailable; joining the linked Buzzer"));
     return true;
@@ -129,15 +137,16 @@ static bool serviceDirectLink(const Settings &settings, bool idle, bool delivery
       routerLoss = Esg14Policy::Loss();
       currentMode = MODE_STATION;
       Serial.println(F("[HANDOVER] Router is back"));
-    } else if (deliveryPending || (probeFromLinked && !idle) || Esg14Policy::elapsed(now, routerProbeAt, Esg14Policy::probeWindowMs)) {
+    } else if (((deliveryPending || (probeFromLinked && !idle)) && Esg14Policy::elapsed(now, routerProbeAt, 3000UL)) || (WiFi.status() == WL_NO_SSID_AVAIL && Esg14Policy::elapsed(now, routerProbeAt, 2500UL)) || Esg14Policy::elapsed(now, routerProbeAt, Esg14Policy::probeWindowMs)) {
       EsgDirect::probing() = false;
+      if (probeFromLinked && probeFailures < 255) ++probeFailures;
       joinPeer();
     }
     return true;
   }
   const bool linked = EsgDirect::linked(directKey);
   currentMode = linked ? MODE_STATION : MODE_CONNECTING;
-  if (!deliveryPending && Esg14Policy::probeAllowed(linked, idle, now, routerProbeAt)) {
+  if (!deliveryPending && Esg14Policy::probeAllowed(linked, idle && !device.movementWaiting(), peerRouter, probeFailures, uint32_t(now - routerProbeAt))) {
     routerProbeAt = now; probeFromLinked = linked;
     EsgDirect::probing() = true;
     attemptConnect(settings);

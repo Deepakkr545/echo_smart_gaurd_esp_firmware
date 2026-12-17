@@ -15,25 +15,37 @@ enum class Zone : uint8_t { Invalid, Clear, Edge, Inside };
 inline Zone zoneFor(float cm, float triggerCm, float releaseCm) {
   return !(cm > 0) ? Zone::Invalid : cm < triggerCm ? Zone::Inside : cm < releaseCm ? Zone::Edge : Zone::Clear;
 }
+// Works on single pings, so it decides as soon as enough of them agree instead
+// of waiting for whole groups of three. `agreeing` pings in a row that measure
+// nearly the same distance are enough (0 = not used); otherwise `required` pings
+// are. A quick ping follows sooner than the normal pace and counts only when it
+// agrees.
 struct Detection {
-  uint8_t count = 0, invalidStreak = 0, clearStreak = 0;
+  static constexpr uint8_t ClearPings = 7;      // this many free pings end an intrusion, about 0.4 s
+  static constexpr float AgreeCm = 15.0f;
+  uint8_t count = 0, agree = 0, invalidStreak = 0, clearStreak = 0;
+  float low = 0, high = 0;
   bool latched = false, sustained = false, tracking = false;
   uint32_t since = 0;
   void reset() { *this = Detection(); }
   // True once per new intrusion.
-  bool sample(bool enabled, Zone zone, uint8_t required) {
+  bool sample(bool enabled, Zone zone, uint8_t required, float cm = 0, uint8_t agreeing = 0, bool quick = false) {
     if (!enabled) { reset(); return false; }
-    if (zone == Zone::Invalid) { if (++invalidStreak >= 2) { invalidStreak = 2; count = 0; tracking = false; } return false; }
+    if (zone == Zone::Invalid) { if (++invalidStreak >= 3) { invalidStreak = 3; count = agree = 0; tracking = false; } return false; }
     invalidStreak = 0;
     if (zone == Zone::Clear) {
-      count = 0;
-      if (++clearStreak >= 2) reset();
+      if (count) --count; // one stray echo must not hide a person
+      if (agree) --agree;
+      if (++clearStreak >= ClearPings) reset();
       return false;
     }
     clearStreak = 0;
     if (zone == Zone::Edge) return false;
-    if (count < required) ++count;
-    if (latched || count < required) return false;
+    const float l = cm < low ? cm : low, h = cm > high ? cm : high;
+    if (!agree || h - l > AgreeCm) { agree = 0; low = high = cm; } else { low = l; high = h; }
+    if (agree < 255) ++agree;
+    if (!quick && count < required) ++count;
+    if (latched || (count < required && !(agreeing && agree >= agreeing))) return false;
     latched = true; return true;
   }
   bool sustainedTick(bool enabled, Zone zone, bool entryPending, uint32_t now, uint32_t duration) {
@@ -62,6 +74,15 @@ inline uint32_t preserveDuration(uint32_t elapsed, uint32_t previous, uint32_t r
 
 namespace Esg15 {
 inline bool usableTrigger(float cm) { return cm >= 20.1f && cm <= 450.0f; }
+// What the night schedule has to do now. A Sensor without a usable trigger
+// distance is never armed, because it could not detect anything. It is armed
+// as soon as a calibration succeeds during the night.
+enum class NightStep : uint8_t { None, Arm, Disarm, NotCalibrated };
+inline NightStep nightStep(bool night, bool armed, bool armedByNight, bool ownerDisarmed, bool calibrating, float triggerCm) {
+  if (!night) return armedByNight ? NightStep::Disarm : NightStep::None;
+  if (armed || ownerDisarmed || calibrating) return NightStep::None;
+  return usableTrigger(triggerCm) ? NightStep::Arm : NightStep::NotCalibrated;
+}
 // Sound travels faster in warm air. A wall at 3 m reads about 15 cm closer
 // when the air is 30 C warmer than at calibration, so the margin grows with distance.
 inline float safetyMargin(float wallCm) { const float m = wallCm * 0.055f; return m > 15.0f ? m : 15.0f; }
@@ -111,5 +132,5 @@ inline Decision decide(Kind active, Kind next) {
   return Decision::Start; // a real alarm replaces a test, and panic replaces both
 }
 constexpr uint32_t LifetimeMs = 30000UL;
-inline uint32_t retryDelay(uint8_t attempts) { return attempts < 3 ? 1000UL : 3000UL; }
+inline uint32_t retryDelay(uint8_t attempts) { return attempts < 2 ? 150UL : attempts < 4 ? 1000UL : 3000UL; }
 } // namespace EsgDeliveryPolicy

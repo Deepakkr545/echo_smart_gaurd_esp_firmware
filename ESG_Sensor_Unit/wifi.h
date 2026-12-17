@@ -23,6 +23,8 @@ namespace WiFiManager {
 
   bool markWifiPending(const char *previousSsid, const char *previousPassword);
   bool selectDirectPeer(const String &label);
+  bool onDirectLinkTo(const String &label); // without changing the link
+  void notePeerRouter(bool back);           // what the Buzzer on the private link says
 
   bool isConnected();
   Mode getMode();

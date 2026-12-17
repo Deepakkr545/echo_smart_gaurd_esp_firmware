@@ -40,8 +40,10 @@ static void applyMode() {
   if (!arming) device.exitUntil = 0;
   else if (!wasArmed && settings.exitDelaySec) device.exitUntil = Esg06::deadline(millis(), uint32_t(settings.exitDelaySec) * 1000UL);
   Notify::setTestMode(test);
+  if (arming || home) Alarm::announceNow(); // the Buzzers may just have been switched on
   okSaved(saved);
-  if (changed) Notify::sendTextMessage(String(F("🔁 ")) + String(mode == "off" ? "Off" : home ? "Home" : test ? "Test" : "Red Alert") + F(" mode is on"));
+  if (changed) Notify::sendTextMessage(String(F("🔁 ")) + String(mode == "off" ? "Off" : home ? "Home" : test ? "Test" : "Red Alert") + F(" mode is on") +
+      (home && !device.calibrated() ? F("\n\n⚠️ The Sensor is not calibrated. Until then it does not arm.") : F("")));
 }
 
 static void deliveryReply() {
@@ -77,7 +79,8 @@ static void nightMode(bool on) {
   ok();
   if (!changed || quietRequest()) return;
   Notify::sendTextMessage(!on ? String(F("🌙 Night Mode is off")) : "🌙 Night Mode is on\n\nThe Sensor arms itself from " +
-      hourText(settings.nightStartHour) + " to " + hourText(settings.nightEndHour) + ".");
+      hourText(settings.nightStartHour) + " to " + hourText(settings.nightEndHour) + "." +
+      (device.calibrated() ? F("") : F("\n\n⚠️ Calibrate it first. Until then it does not arm.")));
 }
 static void telegramAlerts(bool on) {
   const uint32_t pausedFor = device.mutedSince ? uint32_t(millis() - device.mutedSince) / 60000UL : 0;

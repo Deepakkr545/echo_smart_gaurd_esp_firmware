@@ -5,6 +5,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <string.h>
+#include "router_policy.h"
 
 namespace Esg07 {
 inline uint32_t elapsed(uint32_t now, uint32_t then) { return now - then; }
@@ -27,25 +28,6 @@ inline bool cacheFresh(bool valid, uint32_t now, uint32_t learned) {
   return valid && elapsed(now, learned) < 60000UL;
 }
 } // namespace Esg07
-
-namespace Esg14Policy {
-constexpr uint32_t outageMs = 8000UL, directRetryMs = 12000UL, routerProbeMs = 60000UL, probeWindowMs = 12000UL, stableMs = 15000UL;
-inline bool elapsed(uint32_t now, uint32_t then, uint32_t duration) { return uint32_t(now - then) >= duration; }
-struct Loss {
-  bool observing = false; uint32_t since = 0;
-  bool due(uint32_t now, bool lease) {
-    if (lease) { observing = false; return false; }
-    if (!observing) { observing = true; since = now; return false; }
-    return elapsed(now, since, outageMs);
-  }
-};
-inline bool probeAllowed(bool directLinked, bool safe, uint32_t now, uint32_t since) {
-  return (!directLinked || safe) && elapsed(now, since, routerProbeMs);
-}
-inline bool canDropAP(bool stable, bool busy, unsigned clients) {
-  return stable && !busy && clients == 0;
-}
-} // namespace Esg14Policy
 
 namespace EsgConnectivity {
 struct State {

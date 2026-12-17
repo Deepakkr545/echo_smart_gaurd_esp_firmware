@@ -89,6 +89,12 @@ inline void br_hmac_key_init(br_hmac_key_context *c, const br_hash_class *, cons
 inline void br_hmac_init(br_hmac_context *c, const br_hmac_key_context *k, size_t) { c->key = k->key; c->data.clear(); }
 inline void br_hmac_update(br_hmac_context *c, const void *d, size_t n) { const auto *p = static_cast<const uint8_t *>(d); c->data.insert(c->data.end(), p, p + n); }
 inline size_t br_hmac_out(const br_hmac_context *c, void *out) { const auto d = fakecrypto::hmac(c->key, c->data); memcpy(out, d.data(), 32); return 32; }
+struct br_sha256_context { fakecrypto::Bytes data; };
+inline void br_sha256_init(br_sha256_context *c) { c->data.clear(); }
+inline void br_sha256_update(br_sha256_context *c, const void *d, size_t n) { const auto *p = static_cast<const uint8_t *>(d); c->data.insert(c->data.end(), p, p + n); }
+inline void br_sha256_out(const br_sha256_context *c, void *out) { memcpy(out, fakecrypto::sha256(c->data).data(), 32); }
+inline const uint8_t br_no_salt = 0;
+#define BR_HKDF_NO_SALT (&br_no_salt)
 struct br_hkdf_context { fakecrypto::Bytes salt, input, prk; };
 inline void br_hkdf_init(br_hkdf_context *c, const br_hash_class *, const void *s, size_t n) { const auto *p = static_cast<const uint8_t *>(s); c->salt.assign(p, p + n); c->input.clear(); }
 inline void br_hkdf_inject(br_hkdf_context *c, const void *d, size_t n) { const auto *p = static_cast<const uint8_t *>(d); c->input.insert(c->input.end(), p, p + n); }

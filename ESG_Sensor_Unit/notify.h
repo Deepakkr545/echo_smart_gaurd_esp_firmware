@@ -6,10 +6,9 @@
 namespace Notify {
   void begin(Settings *settings, DeviceState *device);
 
-  // Call every loop() — internally rate-limited (polls Telegram every
-  // few seconds). Responds to the /status command with a full report.
-  void checkIncomingCommands();
-  void servicePending(bool priorityOnly = false);
+  // Call in every loop(). Sends queued messages and answers the /status command.
+  void service(bool priorityOnly);
+  void releaseMemory(); // closes the Telegram connection; it opens again later
   void expirePending();
   uint8_t pendingCount();
 

@@ -26,6 +26,8 @@ static void setTrigger() {
   float cm = 0;
   if (!onlyArgs({"value"}, 1)) return;
   if (Calibration::isRunning()) { reply(409, F("Calibration is running; wait")); return; }
+  // Only calibration shows that the Sensor gets steady echoes where it hangs.
+  if (!device.calibrated()) { reply(409, F("Calibrate the Sensor before changing the distance")); return; }
   if (!Esg15::distanceField(server.arg("value").c_str(), cm)) { reply(400, F("Value out of range")); return; }
   if (saveSettings([&]() { settings.triggerDistanceCm = cm; })) ok();
 }
