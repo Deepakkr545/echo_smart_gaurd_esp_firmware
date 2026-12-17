@@ -8,8 +8,8 @@ extern "C" {
 }
 
 // Recovery by switching the power, without a button or USB.
-//   3 short power cycles, then leave on: open owner recovery for 5 minutes.
-//   6 short power cycles, then leave on: erase the device for a new owner.
+//   3 short power cycles, then leave on: open pairing for 5 minutes.
+//   6 short power cycles, then leave on: erase the device.
 // A cycle counts only when the device was on for 3 to 12 seconds, so mains
 // flicker, crashes and software restarts are never mistaken for a request.
 namespace EsgBoot {
@@ -63,7 +63,7 @@ inline void tick() {
 }
 } // namespace EsgBoot
 
-// Removes everything that belongs to the owner. The request is stored first
+// Removes everything that was set up. The request is stored first
 // and finished at the next start, so a power cut cannot leave half a reset.
 // The setup label code and the update version floor stay.
 namespace EsgErase {

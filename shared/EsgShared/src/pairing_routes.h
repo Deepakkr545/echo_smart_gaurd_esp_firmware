@@ -7,27 +7,27 @@
 #include "setup_code.h"
 #include "web_security.h"
 
-// Routes that both units share: first setup, owner recovery, proof of
-// identity, linked units and the background alarm check.
+// Routes that both units share: setup, proof of identity, linked units and the
+// background alarm check.
 //
-// First setup of a new or erased unit:
-//   GET  /pair/info    role, whether it has an owner, whether it has a label code
-//   POST /pair/enroll  one phone takes the claim and gets the temporary key
-//   POST /pair/setup   Wi-Fi, login and name, signed with that key
-// The unit then makes its permanent key from the temporary key and the new
-// random login. Someone who read the temporary key earlier cannot follow.
-//
-// A unit that has an owner needs proof made with the permanent key instead.
-// Without it, only the deliberate erase pattern makes the unit claimable.
+// Setup is the same for a new unit and for one that is added again:
+//   GET  /pair/info    role, whether pairing is open, whether it has a label code
+//   POST /pair/setup   new login and device key, and Wi-Fi if it should change
+// It is accepted while pairing is open: no Wi-Fi is saved yet, or somebody at the
+// unit has just opened it (3 power cycles, or the Buzzer button for 5 seconds).
+// A unit with a label code always asks for that code and needs nothing else.
+// The last setup wins. It replaces the login and the key, and keeps calibration,
+// links and all other settings.
 namespace EsgPairing {
 using Server = BearSSL::ESP8266WebServerSecure;
 
 struct Host {
-  bool (*setupRequest)();   // arrived through the open setup hotspot
-  bool (*claimed)();
-  bool (*saveOwner)(const String &ssid, const String &wifiPassword, const String &user, const String &login, const String &name);
+  bool (*pairingOpen)();
+  bool (*hasWifi)();
+  // ssid is empty when the Wi-Fi stays as it is.
+  bool (*saveSetup)(const String &ssid, const String &wifiPassword, const String &user, const String &login, const String &name);
   size_t nameCapacity;
-  bool (*ownerAuthorized)(); // answers the request itself when refused
+  bool (*authorized)(); // answers the request itself when refused
   bool (*linkingAllowed)();
   bool (*unlinkingAllowed)();
   void (*peerRemoved)(size_t index);
@@ -51,75 +51,37 @@ inline bool trustedOrigin() { return Esg06::mutationAllowed(*server, server->cli
 inline String role() { return String(EsgRuntime::roleName()); }
 
 inline void info() {
-  if (!host.setupRequest()) { reply(403, F("Setup is not open")); return; }
   EsgSetup::touch();
   const String epoch = EsgIdentity::bootEpoch();
   const bool code = EsgSetupCode::required();
-  reply(200, "ESG2|" + role() + "|" + (host.claimed() ? "1" : "0") + "|" + (code ? "1" : "0") + "|" + epoch + "|" +
-      (code ? EsgSetupCode::proof("device", epoch) : String("-")));
-}
-inline void epoch() {
-  if (!host.setupRequest()) { reply(403, F("Setup is not open")); return; }
-  EsgSetup::touch();
-  const String value = EsgIdentity::bootEpoch();
-  reply(value.length() == 32 ? 200 : 503, value);
-}
-inline void scan() {
-  if (!host.setupRequest()) { reply(403, F("Setup is not open")); return; }
-  EsgSetup::touch();
-  if (!EsgConnectivity::requestSetupScan()) { reply(202, F("pending")); return; }
-  reply(200, EsgConnectivity::setupScanText());
-}
-inline void enroll() {
-  const IPAddress phone = server->client().remoteIP();
-  if (!host.setupRequest() || server->arg("code") != "auto" || !trustedOrigin()) { reply(403, F("Setup is not open")); return; }
-  const String epoch = EsgIdentity::bootEpoch();
-  if (host.claimed()) {
-    if (!EsgIdentity::equalMac(server->arg("owner"), EsgIdentity::sign("esg-owner-v1:" + role() + ":" + epoch))) {
-      reply(403, F("OWNER_PROOF_REQUIRED")); return;
-    }
-  } else if (EsgSetupCode::required() &&
-      !EsgIdentity::equalMac(server->arg("label"), EsgSetupCode::proof("phone", epoch))) {
-    reply(403, F("SETUP_CODE_REQUIRED")); return;
-  }
-  if (!EsgSetup::claim(phone)) { reply(403, F("Another phone is setting up this device")); return; }
-  reply(200, role() + ":" + EsgIdentity::toHex(EsgRuntime::identityKey, sizeof(EsgRuntime::identityKey)));
+  reply(200, "ESG3|" + role() + "|" + (host.pairingOpen() ? "1" : "0") + "|" + (code ? "1" : "0") + "|" + (host.hasWifi() ? "1" : "0") + "|" +
+      epoch + "|" + (code ? EsgSetupCode::proof("device", epoch) : String("-")));
 }
 inline void setup() {
-  static bool done = false;
-  if (done || !host.setupRequest() || !trustedOrigin() || !EsgSetup::claimActive(server->client().remoteIP())) {
-    reply(403, F("Setup is not open")); return;
+  if (!trustedOrigin()) { reply(403, F("Request blocked")); return; }
+  const bool code = EsgSetupCode::required();
+  if (code ? !EsgIdentity::equalMac(server->arg("label"), EsgSetupCode::proof("phone", EsgIdentity::bootEpoch())) : !host.pairingOpen()) {
+    reply(403, code ? F("SETUP_CODE_REQUIRED") : F("PAIRING_CLOSED")); return;
   }
-  for (const char *name : {"ssid", "wifiPassword", "username", "loginPassword", "name", "epoch", "mac"})
-    if (!server->hasArg(name)) { reply(400, F("Invalid setup fields")); return; }
-  if (server->args() != 7) { reply(400, F("Invalid setup fields")); return; }
+  if (host.alarmActive()) { reply(409, F("Stop the alarm first")); return; }
+  const bool wifi = server->hasArg("ssid");
   const String ssid = server->arg("ssid"), wifiPassword = server->arg("wifiPassword"), user = server->arg("username"),
-      login = server->arg("loginPassword"), name = server->arg("name"), epoch = server->arg("epoch");
-  for (const String *value : {&ssid, &wifiPassword, &user, &login, &name})
-    if (!Esg17::cleanText(*value)) { reply(400, F("Invalid setup values")); return; }
-  if (!ssid.length() || ssid.length() > 32 || wifiPassword.length() > 63 || !user.length() || user.length() > 19 ||
-      user.indexOf(':') >= 0 || user == "esg-family" || login.length() < 12 || login.length() > 23 ||
-      !name.length() || name.length() >= host.nameCapacity) { reply(400, F("Invalid setup values")); return; }
-  auto field = [](const String &value) { return String(value.length()) + ":" + value; };
-  if (epoch != EsgIdentity::bootEpoch() || !EsgIdentity::equalMac(server->arg("mac"), EsgIdentity::sign(
-      "esg-setup-v2:" + role() + ":" + epoch + field(ssid) + field(wifiPassword) + field(user) + field(login) + field(name)))) {
-    reply(403, F("Setup authentication failed")); return;
-  }
-  // The owner keeps the same key when only changing Wi-Fi, so links stay valid.
-  // The key is stored before the settings: if power fails in between, the unit
-  // is still unclaimed and setup can simply be repeated.
-  if (!host.claimed()) {
-    uint8_t next[32];
-    const bool ok = EsgIdentity::fromHex(EsgIdentity::sign("esg-claim-key-v2:" + role() + ":" + epoch + ":" + login), next, sizeof(next)) &&
-        EsgRuntime::replaceIdentityKey(next);
-    memset(next, 0, sizeof(next));
-    if (!ok) { reply(503, F("The device key could not be saved")); return; }
-  }
-  if (!host.saveOwner(ssid, wifiPassword, user, login, name)) { reply(503, F("Setup could not be saved")); return; }
-  done = true;
+      login = server->arg("loginPassword"), name = server->arg("name");
+  uint8_t key[32];
+  bool valid = server->args() == 4 + (wifi ? 2 : 0) + (code ? 1 : 0) && EsgIdentity::fromHex(server->arg("key"), key, sizeof(key)) &&
+      (wifi ? ssid.length() > 0 && ssid.length() <= 32 && wifiPassword.length() <= 63 : host.hasWifi()) &&
+      user.length() > 0 && user.length() <= 19 && user.indexOf(':') < 0 && login.length() >= 12 && login.length() <= 23 &&
+      name.length() > 0 && name.length() < host.nameCapacity;
+  for (const String *value : {&ssid, &wifiPassword, &user, &login, &name}) valid = valid && Esg17::cleanText(*value);
+  if (!valid) { reply(400, F("Invalid setup values")); return; }
+  // The phone has stored the same values already. If power fails in between or
+  // the answer gets lost, it simply sends them again.
+  const bool saved = EsgRuntime::replaceIdentityKey(key) && host.saveSetup(ssid, wifiPassword, user, login, name);
+  memset(key, 0, sizeof(key));
+  if (!saved) { reply(503, F("Setup could not be saved")); return; }
   EsgSetup::close();
-  reply(200, F("Setup persisted; restarting"));
-  restartSoon();
+  reply(200, wifi ? F("SETUP_SAVED_RESTARTING") : F("SETUP_SAVED"));
+  if (wifi) restartSoon();
 }
 
 inline void proof() {
@@ -142,13 +104,13 @@ inline void alarm() {
 // The phone stores this while the router works and can then join the Buzzer's
 // private network when it does not.
 inline void offline() {
-  if (!host.ownerAuthorized()) return;
+  if (!host.authorized()) return;
   const auto *first = EsgRuntime::peer(0);
   if (!first) { reply(404, F("No linked device")); return; }
   reply(200, EsgDirect::ssid(first->key) + "|" + EsgDirect::passphrase(first->key));
 }
 inline void addPeer() {
-  if (!host.ownerAuthorized()) return;
+  if (!host.authorized()) return;
   if (!host.linkingAllowed()) { reply(409, F("Disarm or pause before linking")); return; }
   const String key = server->arg("key"), publicKey = server->arg("publicKey");
   uint8_t secret[32], spki[512];
@@ -162,7 +124,7 @@ inline void addPeer() {
 }
 // index is the position in the "peers" list of /status or /info, from 1.
 inline void removePeer() {
-  if (!host.ownerAuthorized()) return;
+  if (!host.authorized()) return;
   const String text = server->arg("index");
   if (server->args() != 1 || text.length() != 1 || text[0] < '1' || size_t(text[0] - '0') > EsgRuntime::peerCount()) {
     reply(400, F("Unknown link")); return;
@@ -178,9 +140,6 @@ inline void removePeer() {
 inline void registerRoutes(Server &s, const Host &h) {
   server = &s; host = h;
   s.on(F("/pair/info"), HTTP_GET, info);
-  s.on(F("/pair/setup"), HTTP_GET, epoch);
-  s.on(F("/pair/wifi-scan"), HTTP_GET, scan);
-  s.on(F("/pair/enroll"), HTTP_POST, enroll);
   s.on(F("/pair/setup"), HTTP_POST, setup);
   s.on(F("/pair/proof"), HTTP_GET, proof);
   s.on(F("/pair/alarm/v2"), HTTP_GET, alarm);

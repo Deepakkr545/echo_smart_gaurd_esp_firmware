@@ -20,9 +20,7 @@ static const uint8_t *directKey = nullptr;
 
 bool inSetupMode() { return currentMode == MODE_ACCESS_POINT; }
 bool recoveryOpen() { return recovery; }
-bool isSetupRequest(const IPAddress &local) {
-  return (inSetupMode() || recovery) && local == WiFi.softAPIP() && EsgSetup::withinWindow();
-}
+bool pairingOpen() { return (inSetupMode() || recovery) && EsgSetup::withinWindow(); }
 
 static void attemptConnect(const Settings &settings) {
   Serial.print(F("[WIFI] Connecting to ")); Serial.println(settings.extra.wifiSSID);
@@ -48,12 +46,11 @@ static bool startHotspot(WiFiMode_t mode) {
   return false;
 }
 
-static void enterSetupMode(bool claimed) {
+static void enterSetupMode() {
   EsgDirect::active() = EsgDirect::probing() = false;
   recovery = verifyingNewWifi = false;
   currentMode = startHotspot(WIFI_AP) ? MODE_ACCESS_POINT : MODE_CONNECTING;
-  // A claimed unit accepts only its owner, so it does not need a time limit.
-  EsgSetup::begin(claimed ? 0x7fffffffUL : EsgSetup::FreshWindowMs);
+  EsgSetup::begin(true);
 }
 
 void openRecovery() {
@@ -61,7 +58,7 @@ void openRecovery() {
   if (EsgDirect::active()) WiFi.disconnect(false);
   if (!startHotspot(WIFI_AP_STA)) { WiFi.mode(WIFI_STA); return; }
   recovery = true;
-  EsgSetup::begin(EsgSetup::RecoveryWindowMs);
+  EsgSetup::begin(false);
 }
 static void serviceRecovery() {
   if (!recovery || EsgSetup::withinWindow()) return;
@@ -72,7 +69,7 @@ static void serviceRecovery() {
 }
 
 void begin(Settings &settings) {
-  if (!settings.extra.wifiSSID[0]) { enterSetupMode(settings.extra.claimed || Storage::needsRecovery()); return; }
+  if (!settings.extra.wifiSSID[0]) { enterSetupMode(); return; }
   verifyingNewWifi = Esg18::flagExists("/esg-wifi-pending");
   verifyStartedAt = millis();
   attemptConnect(settings);
@@ -169,7 +166,7 @@ static void rollbackNewWifi(Settings &settings) {
     attemptConnect(settings);
   } else {
     Serial.println(F("[WIFI] New Wi-Fi did not work; returning to setup"));
-    enterSetupMode(settings.extra.claimed);
+    enterSetupMode();
   }
 }
 

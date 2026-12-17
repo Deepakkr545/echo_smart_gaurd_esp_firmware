@@ -4,49 +4,30 @@
 #include "esg_identity_protocol.h"
 #include "storage_atomic.h"
 
-// The time-limited permission to claim a device over its setup Wi-Fi.
-// One phone holds the claim. An idle phone releases it after 30 seconds.
+// The time during which a device accepts setup.
 namespace EsgSetup {
-constexpr uint32_t FreshWindowMs = 10UL * 60UL * 1000UL;
-constexpr uint32_t RecoveryWindowMs = 5UL * 60UL * 1000UL;
+constexpr uint32_t WindowMs = 5UL * 60UL * 1000UL;
 constexpr uint32_t ActiveGraceMs = 2UL * 60UL * 1000UL;
-constexpr uint32_t MaximumExtraMs = 5UL * 60UL * 1000UL;
 
-struct State {
-  uint32_t openedAt = 0, limit = 0, lastActivity = 0, client = 0;
-  bool open = false;
-};
+struct State { uint32_t openedAt = 0, lastActivity = 0; bool open = false, unlimited = false; };
 inline State &state() { static State value; return value; }
-inline void begin(uint32_t limitMs) {
+// unlimited: no Wi-Fi is saved, so the device can do nothing but wait for setup.
+inline void begin(bool unlimited) {
   State &s = state();
   s.openedAt = s.lastActivity = millis();
-  s.limit = limitMs; s.client = 0; s.open = true;
+  s.unlimited = unlimited; s.open = true;
 }
-inline void close() { State &s = state(); s.open = false; s.client = 0; }
+inline void close() { state().open = false; }
 inline bool withinWindow() {
   State &s = state();
-  if (!s.open) return false;
+  if (!s.open || s.unlimited) return s.open;
   const uint32_t now = millis(), age = uint32_t(now - s.openedAt);
-  if (age < s.limit) return true;
   // Let a phone that is in the middle of setup finish.
-  if (s.client && uint32_t(now - s.lastActivity) < ActiveGraceMs && age < s.limit + MaximumExtraMs) return true;
+  if (age < WindowMs || (uint32_t(now - s.lastActivity) < ActiveGraceMs && age < 2 * WindowMs)) return true;
   close();
   return false;
 }
 inline void touch() { if (withinWindow()) state().lastActivity = millis(); }
-inline bool claim(IPAddress ip) {
-  State &s = state();
-  const uint32_t c = static_cast<uint32_t>(ip);
-  if (!c || !withinWindow()) return false;
-  const uint32_t now = millis();
-  if (s.client && s.client != c && uint32_t(now - s.lastActivity) < 30000UL) return false;
-  s.client = c; s.lastActivity = now;
-  return true;
-}
-inline bool claimActive(IPAddress ip) {
-  const uint32_t c = static_cast<uint32_t>(ip);
-  return c && withinWindow() && state().client == c;
-}
 } // namespace EsgSetup
 
 // Optional code printed on a label. It proves that the phone and the real

@@ -38,7 +38,7 @@ static void defaultsInto(Settings &s) {
   s.sustainedThresholdSec = DEFAULT_SUSTAINED_THRESHOLD_SEC;
   strncpy(s.deviceName, DEFAULT_DEVICE_NAME, sizeof(s.deviceName) - 1);
   snprintf(s.deviceId, sizeof(s.deviceId), "S%06lX", static_cast<unsigned long>(ESP.getChipId()));
-  // Nobody knows this login. Setup replaces it with the owner's.
+  // Nobody knows this login. Setup replaces it.
   strncpy(s.dashboardUsername, "admin", sizeof(s.dashboardUsername) - 1);
   uint8_t random[10]; ESP.random(random, sizeof(random));
   EsgIdentity::toHex(random, sizeof(random)).toCharArray(s.dashboardPassword, sizeof(s.dashboardPassword));
@@ -62,7 +62,7 @@ static void upgrade(Settings &s) {
     memset(&s.extra, 0, sizeof(s.extra));
     s.extra.version = 1;
     memcpy(s.extra.wifiSSID, s.legacyWifiSSID, sizeof(s.legacyWifiSSID));
-    s.extra.claimed = s.legacyWifiSSID[0] != 0;
+    s.extra.configured = s.legacyWifiSSID[0] != 0;
     s.extra.telegramCommands = 1;
   }
   s.extra.wifiSSID[sizeof(s.extra.wifiSSID) - 1] = 0;
@@ -86,7 +86,7 @@ void loadInto(Settings &s) {
   if (result == Esg18::ReadResult::Valid && valid(s)) { upgrade(s); return; }
   if (result != Esg18::ReadResult::Missing) {
     recoveryRequired = true;
-    Serial.println(F("[STORAGE] Settings unreadable; waiting for the owner to set up again"));
+    Serial.println(F("[STORAGE] Settings unreadable; waiting for a new setup"));
     defaultsInto(s);
     return;
   }

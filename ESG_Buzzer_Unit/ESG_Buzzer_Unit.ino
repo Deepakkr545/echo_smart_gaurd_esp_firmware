@@ -164,7 +164,7 @@ void serviceSerial() {
     if (line == F("STATUS")) { EsgRuntime::printStatus(); Serial.printf_P(PSTR("[STATUS] heap %lu, lowest %lu\n"), static_cast<unsigned long>(ESP.getFreeHeap()), static_cast<unsigned long>(EsgHealth::state().minHeap)); }
     else if (line == F("OTAIDENTITY")) Serial.println(FPSTR(EsgMaintenance::imageIdentity));
     // Printed only before the first setup, while the unit is being prepared.
-    else if (line == F("SETUPCODE") && !cfg.extra.claimed) Serial.println("[SETUPCODE] " + EsgSetupCode::createOrRead());
+    else if (line == F("SETUPCODE") && !cfg.extra.configured) Serial.println("[SETUPCODE] " + EsgSetupCode::createOrRead());
     else Serial.println(F("Commands: STATUS, OTAIDENTITY, SETUPCODE"));
     line = "";
   }

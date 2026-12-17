@@ -1,6 +1,6 @@
 # Echo Smart Guard firmware
 
-Firmware 1.5.0 for two ESP8266 units (NodeMCU 1.0, 4 MB flash):
+Firmware 1.5.1 for two ESP8266 units (NodeMCU 1.0, 4 MB flash):
 - `ESG_Sensor_Unit`: measures distance, decides about alarms, tells the Buzzers and Telegram.
 - `ESG_Buzzer_Unit`: makes the sound.
 - `shared/EsgShared`: code both units use. Change it here only.
@@ -39,7 +39,7 @@ The app does not offer 1.6.0 to a unit while a unit of the other kind has older 
 ## Recovery on the device
 | Action | Result |
 |---|---|
-| On for 3 to 12 seconds, off; 3 times; then leave on | The owner can enter a new Wi-Fi for 5 minutes. Nothing is erased |
+| On for 3 to 12 seconds, off; 3 times; then leave on | Pairing is open for 5 minutes: add the unit to the app or give it a new Wi-Fi. Nothing is erased |
 | The same 6 times | Erases everything |
 | Buzzer button, short press | Silence |
 | Buzzer button, 5 seconds | Same as 3 power cycles |
@@ -47,9 +47,12 @@ The app does not offer 1.6.0 to a unit while a unit of the other kind has older 
 
 After 4 crashes in a row a unit starts in safe mode. It then only accepts a signed update and does not protect.
 
+## Adding a unit to the app
+There is no permanent owner. `/pair/setup` gives a unit its login and key while pairing is open; the last setup wins. `pairing_routes.h` explains it. Units with 1.5.0 or older need this firmware before an app of the same age can add them; units that are already in the app keep working.
+
 ## Label codes (optional, for units you sell)
 Open the serial monitor at 115200 baud on a new unit, send `SETUPCODE`, and print the 12 characters on its label.
-From then on, setup asks for this code.
+From then on, setup always asks for this code and needs no power cycles.
 
 ## Release
 1. Raise `FIRMWARE_VERSION` in `shared/EsgShared/src/esg_version.h` and build both units.

@@ -104,35 +104,35 @@ static void factoryReset() {
 }
 
 bool handleControl(const String &path) {
-  struct Route { char path[16]; uint32_t ownerOnly; void (*run)(); };
+  struct Route { char path[16]; void (*run)(); };
   static constexpr Route routes[] PROGMEM = {
-    {"/arm", 0, []() { if (!refuseArm(Control::arm(quietRequest()))) ok(); }},
-    {"/disarm", 0, []() { okSaved(Control::disarm(quietRequest())); }},
-    {"/applymode", 0, applyMode},
-    {"/stop", 0, []() { Alarm::stop(settings); deliveryReply(); }},
-    {"/panic", 0, startPanic},
-    {"/test", 0, []() {
+    {"/arm", []() { if (!refuseArm(Control::arm(quietRequest()))) ok(); }},
+    {"/disarm", []() { okSaved(Control::disarm(quietRequest())); }},
+    {"/applymode", applyMode},
+    {"/stop", []() { Alarm::stop(settings); deliveryReply(); }},
+    {"/panic", startPanic},
+    {"/test", []() {
       if (Alarm::deliveryPending() || Alarm::isActive()) { reply(409, F("An alarm is in progress")); return; }
       Alarm::testBuzzer(settings); deliveryReply();
     }},
-    {"/estop/on", 0, []() { Control::setEmergencyStop(true); ok(); }},
-    {"/estop/off", 0, []() { Control::setEmergencyStop(false); ok(); }},
-    {"/nightmode/on", 0, []() { nightMode(true); }},
-    {"/nightmode/off", 0, []() { nightMode(false); }},
-    {"/mute", 0, []() { telegramAlerts(false); }},
-    {"/unmute", 0, []() { telegramAlerts(true); }},
-    {"/testmode/on", 0, []() { Notify::setTestMode(true); ok(); }},
-    {"/testmode/off", 0, []() { Notify::setTestMode(false); ok(); }},
-    {"/buzzer/on", 0, []() { if (saveSettings([]() { settings.buzzerMasterEnabled = true; })) ok(); }},
-    {"/buzzer/off", 0, []() { if (saveSettings([]() { settings.buzzerMasterEnabled = false; })) ok(); }},
-    {"/calibrate", 1, calibrate},
-    {"/restart", 1, restart},
-    {"/factoryreset", 1, factoryReset},
+    {"/estop/on", []() { Control::setEmergencyStop(true); ok(); }},
+    {"/estop/off", []() { Control::setEmergencyStop(false); ok(); }},
+    {"/nightmode/on", []() { nightMode(true); }},
+    {"/nightmode/off", []() { nightMode(false); }},
+    {"/mute", []() { telegramAlerts(false); }},
+    {"/unmute", []() { telegramAlerts(true); }},
+    {"/testmode/on", []() { Notify::setTestMode(true); ok(); }},
+    {"/testmode/off", []() { Notify::setTestMode(false); ok(); }},
+    {"/buzzer/on", []() { if (saveSettings([]() { settings.buzzerMasterEnabled = true; })) ok(); }},
+    {"/buzzer/off", []() { if (saveSettings([]() { settings.buzzerMasterEnabled = false; })) ok(); }},
+    {"/calibrate", calibrate},
+    {"/restart", restart},
+    {"/factoryreset", factoryReset},
   };
   for (const Route &entry : routes) {
     Route r; memcpy_P(&r, &entry, sizeof(r));
     if (path != r.path) continue;
-    if (!(r.ownerOnly ? ownerAllowed() : memberAllowed())) return true;
+    if (!allowed()) return true;
     r.run();
     Esg06::broadcastStateHint();
     return true;

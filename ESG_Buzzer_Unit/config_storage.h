@@ -10,7 +10,7 @@
 struct ConfigExtra {
   uint8_t version;       // 1 once this area has been initialized
   char    wifiSSID[33];  // full 32-byte Wi-Fi name
-  uint8_t claimed;       // an owner has completed setup
+  uint8_t configured;    // setup was completed once
   uint8_t reserved[265];
 };
 struct BuzzerConfig {
@@ -44,7 +44,7 @@ extern BuzzerConfig cfg;
 
 void loadConfig();
 bool saveConfig();
-// The stored settings are unreadable; the siren stays off until the owner sets
+// The stored settings are unreadable; the siren stays off until somebody sets
 // the Buzzer up again. Nothing is overwritten before that.
 bool configNeedsRecovery();
 bool saveRecoveredConfig();

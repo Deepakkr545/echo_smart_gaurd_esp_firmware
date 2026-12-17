@@ -1,6 +1,6 @@
 #include "web_internal.h"
 
-// Owner-only configuration.
+// Settings.
 namespace Web {
 static void setNightSchedule() {
   unsigned start = 0, end = 0;
@@ -48,18 +48,6 @@ static void setDeviceInfo() {
         name.toCharArray(settings.deviceName, sizeof(settings.deviceName));
         id.toCharArray(settings.deviceId, sizeof(settings.deviceId));
       })) ok();
-}
-static void setAuth() {
-  String user, password;
-  if (!onlyArgs({"username", "password"}, 2) || !textArg("username", 1, sizeof(settings.dashboardUsername), user) ||
-      !textArg("password", 12, sizeof(settings.dashboardPassword), password)) return;
-  if (user == "esg-family" || user.indexOf(':') >= 0) { reply(400, F("This user name is not allowed")); return; }
-  if (!saveSettings([&]() {
-        user.toCharArray(settings.dashboardUsername, sizeof(settings.dashboardUsername));
-        password.toCharArray(settings.dashboardPassword, sizeof(settings.dashboardPassword));
-      })) return;
-  ok();
-  Notify::sendTextMessage(F("🔐 The Sensor login was changed"));
 }
 static void setTelegram() {
   String token, chat;
@@ -130,14 +118,14 @@ bool handleSettings(const String &path) {
   static constexpr Route routes[] PROGMEM = {
     {"/setnightschedule", setNightSchedule}, {"/setdelays", setDelays}, {"/setsensitivity", setSensitivity},
     {"/setnotifyother", setNotifyOther}, {"/settrigger", setTrigger}, {"/setbuzzertimes", setBuzzerTimes},
-    {"/setdeviceinfo", setDeviceInfo}, {"/setauth", setAuth}, {"/settelegram", setTelegram},
+    {"/setdeviceinfo", setDeviceInfo}, {"/settelegram", setTelegram},
     {"/removetelegram", removeTelegram}, {"/setextrarecipients", setExtraRecipients},
     {"/setbuzzerips", setBuzzers}, {"/setwifi", setWifi},
   };
   for (const Route &entry : routes) {
     Route r; memcpy_P(&r, &entry, sizeof(r));
     if (path != r.path) continue;
-    if (!ownerAllowed()) return true;
+    if (!allowed()) return true;
     r.run();
     Esg06::broadcastStateHint();
     return true;

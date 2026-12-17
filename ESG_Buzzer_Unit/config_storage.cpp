@@ -31,7 +31,7 @@ static void setDefaults() {
   snprintf(cfg.id, sizeof(cfg.id), "B%06lX", static_cast<unsigned long>(ESP.getChipId()));
   cfg.telegramEnabled = true;
   strncpy(cfg.currentMode, "home", sizeof(cfg.currentMode) - 1);
-  // Nobody knows this login. Setup replaces it with the owner's.
+  // Nobody knows this login. Setup replaces it.
   strncpy(cfg.dashUsername, "admin", sizeof(cfg.dashUsername) - 1);
   uint8_t random[10]; ESP.random(random, sizeof(random));
   EsgIdentity::toHex(random, sizeof(random)).toCharArray(cfg.dashPassword, sizeof(cfg.dashPassword));
@@ -44,7 +44,7 @@ static void upgrade() {
     memset(&cfg.extra, 0, sizeof(cfg.extra));
     cfg.extra.version = 1;
     memcpy(cfg.extra.wifiSSID, cfg.legacyWifiSSID, sizeof(cfg.legacyWifiSSID));
-    cfg.extra.claimed = cfg.legacyWifiSSID[0] != 0;
+    cfg.extra.configured = cfg.legacyWifiSSID[0] != 0;
   }
   cfg.extra.wifiSSID[sizeof(cfg.extra.wifiSSID) - 1] = 0;
 }
@@ -58,7 +58,7 @@ void loadConfig() {
   if (result == Esg18::ReadResult::Valid && valid()) { upgrade(); return; }
   if (result != Esg18::ReadResult::Missing) {
     recoveryRequired = true;
-    Serial.println(F("[CONFIG] Settings unreadable; waiting for the owner to set up again"));
+    Serial.println(F("[CONFIG] Settings unreadable; waiting for a new setup"));
     setDefaults();
     return;
   }

@@ -15,9 +15,8 @@
 namespace Web {
 extern BearSSL::ESP8266WebServerSecure server;
 
-bool ownerAllowed();  // owner login; answers the request itself when refused
-bool memberAllowed();
-bool isOwner();
+bool allowed();  // checks the login; answers the request itself when refused
+bool loginValid();
 
 void reply(int code, const __FlashStringHelper *text);
 inline void ok() { reply(200, F("OK")); }

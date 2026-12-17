@@ -24,12 +24,11 @@ static bool originAllowed() {
   reply(403, F("Request blocked"));
   return false;
 }
-bool isOwner() {
+bool loginValid() {
   return settings.dashboardUsername[0] && settings.dashboardPassword[0] &&
       server.authenticate(settings.dashboardUsername, settings.dashboardPassword);
 }
-bool ownerAllowed() { return originAllowed() && EsgAuth::require(server, isOwner); }
-bool memberAllowed() { return originAllowed() && EsgAuth::require(server, []() { return isOwner(); }); }
+bool allowed() { return originAllowed() && EsgAuth::require(server, loginValid); }
 
 bool onlyArgs(std::initializer_list<const char *> names, size_t required) {
   for (int i = 0; i < server.args(); ++i) {
@@ -64,10 +63,10 @@ void saveShutdownTime() {
 }
 
 static void handleRoot() {
-  if (WiFiManager::inSetupMode() || WiFiManager::isSetupRequest(server.client().localIP())) {
+  if (WiFiManager::inSetupMode()) {
     server.send_P(200, PSTR("text/html; charset=utf-8"), SETUP_HTML); return;
   }
-  if (!memberAllowed()) return;
+  if (!allowed()) return;
   server.sendHeader(F("X-Frame-Options"), F("DENY"));
   server.sendHeader(F("Cache-Control"), F("no-store"));
   server.send_P(200, PSTR("text/html; charset=utf-8"), EMERGENCY_HTML);
@@ -90,16 +89,19 @@ static bool maintenanceAllowed() {
 }
 static bool quiet() { return !device.armed && !Alarm::isActive() && !Alarm::deliveryPending() && !Calibration::isRunning(); }
 
-static bool saveOwner(const String &ssid, const String &wifiPassword, const String &user, const String &login, const String &name) {
-  if (!WiFiManager::markWifiPending(settings.extra.claimed ? settings.extra.wifiSSID : "", settings.extra.claimed ? settings.wifiPassword : "")) return false;
+static bool saveSetup(const String &ssid, const String &wifiPassword, const String &user, const String &login, const String &name) {
+  const bool configured = settings.extra.configured != 0, wifi = ssid.length() > 0;
+  if (wifi && !WiFiManager::markWifiPending(configured ? settings.extra.wifiSSID : "", configured ? settings.wifiPassword : "")) return false;
   Esg17::LiveConfigGuard<Settings> guard(settings);
   if (!guard.ready()) return false;
-  ssid.toCharArray(settings.extra.wifiSSID, sizeof(settings.extra.wifiSSID));
-  wifiPassword.toCharArray(settings.wifiPassword, sizeof(settings.wifiPassword));
+  if (wifi) {
+    ssid.toCharArray(settings.extra.wifiSSID, sizeof(settings.extra.wifiSSID));
+    wifiPassword.toCharArray(settings.wifiPassword, sizeof(settings.wifiPassword));
+  }
   user.toCharArray(settings.dashboardUsername, sizeof(settings.dashboardUsername));
   login.toCharArray(settings.dashboardPassword, sizeof(settings.dashboardPassword));
   name.toCharArray(settings.deviceName, sizeof(settings.deviceName));
-  settings.extra.claimed = 1;
+  settings.extra.configured = 1;
   if (!Storage::saveRecovered(settings)) return false;
   guard.commit();
   return true;
@@ -124,11 +126,11 @@ namespace DashboardServer {
 void begin() {
   using namespace Web;
   EsgPairing::Host host{};
-  host.setupRequest = []() { return WiFiManager::isSetupRequest(server.client().localIP()); };
-  host.claimed = []() { return settings.extra.claimed != 0 || Storage::needsRecovery(); };
-  host.saveOwner = saveOwner;
+  host.pairingOpen = WiFiManager::pairingOpen;
+  host.hasWifi = []() { return settings.extra.wifiSSID[0] != 0; };
+  host.saveSetup = saveSetup;
   host.nameCapacity = sizeof(settings.deviceName);
-  host.ownerAuthorized = ownerAllowed;
+  host.authorized = allowed;
   host.linkingAllowed = []() { return quiet() && WiFiManager::isConnected() && !EsgDirect::active(); };
   host.unlinkingAllowed = quiet;
   host.peerRemoved = peerRemoved;
@@ -136,7 +138,7 @@ void begin() {
   host.alarmCount = Alarm::reportedAlarmCount;
   EsgPairing::registerRoutes(server, host);
   EsgMaintenance::registerRoute(server, maintenanceAllowed, []() {
-    return (server.method() == HTTP_GET || Esg06::mutationAllowed(server, server.client().localIP().toString())) && isOwner();
+    return (server.method() == HTTP_GET || Esg06::mutationAllowed(server, server.client().localIP().toString())) && loginValid();
   });
   server.onNotFound(route); // one dispatcher uses far less memory than a handler object per route
   server.collectHeaders("Origin", "Referer", "Sec-Fetch-Site", "X-ESG-Intent");
@@ -150,7 +152,6 @@ void handleClient() {
       EsgConnectivity::hasLease() ? static_cast<uint32_t>(WiFi.localIP()) : 0,
       setupOpen ? static_cast<uint32_t>(WiFi.softAPIP()) : 0);
   EsgConnectivity::poll(setupOpen);
-  EsgConnectivity::pollSetupScan(setupOpen);
   EsgPairing::sizeBuffers(Web::server, EsgMaintenance::uploadExpected());
   Web::server.handleClient();
   if (!EsgDirect::active()) Esg06::announceOnLan();

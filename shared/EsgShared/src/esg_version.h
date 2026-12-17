@@ -1,6 +1,6 @@
 #pragma once
 // One release number for both units. Raise it for every signed release.
-#define FIRMWARE_VERSION "1.5.0"
+#define FIRMWARE_VERSION "1.5.1"
 
 // Sensors and Buzzers up to 1.4.0 exchange alarm messages over HTTPS. While this
 // is 1, new units still understand them, so units can be updated in any order.

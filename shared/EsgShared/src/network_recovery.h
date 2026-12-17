@@ -120,64 +120,6 @@ inline void poll(bool paused) {
   const int result = WiFi.scanNetworks(true, true);
   s.scanning = result == WIFI_SCAN_RUNNING || result >= 0;
 }
-struct RecoveryState {
-  bool requested = false, running = false, ready = false, keepStation = false;
-  unsigned long scanAt = 0, finishedAt = 0;
-  String result;
-};
-inline RecoveryState &recovery() { static RecoveryState r; return r; }
-inline bool requestSetupScan() {
-  RecoveryState &r = recovery();
-  if (r.ready && millis() - r.finishedAt < 45000UL) return true;
-  if (!r.running) { r.ready = false; r.requested = true; }
-  return false;
-}
-inline String setupScanText() { return recovery().result; }
-inline void pollSetupScan(bool ap) {
-  RecoveryState &r = recovery();
-  if (!ap) { r.requested = false; r.ready = false; r.result = ""; return; }
-  if (r.running) {
-    const int n = WiFi.scanComplete();
-    if (n == WIFI_SCAN_RUNNING && millis() - r.scanAt < 12000UL) return;
-    r.running = false;
-    r.result = "ESGSCAN1\n";
-    if (n >= 0) {
-      static const char digits[] = "0123456789abcdef";
-      unsigned emitted = 0;
-      for (int i = 0; i < n && emitted < 24; ++i) {
-        const String ssid = WiFi.SSID(i);
-        if (!ssid.length() || ssid.length() > 32) continue;
-        String row; row.reserve(ssid.length() * 2 + 1);
-        for (unsigned j = 0; j < ssid.length(); ++j) {
-          const uint8_t c = static_cast<uint8_t>(ssid[j]);
-          row += digits[c >> 4]; row += digits[c & 15];
-        }
-        row += '\n';
-        if (r.result.indexOf(String("\n") + row) >= 0) continue;
-        r.result += row; ++emitted;
-      }
-    } else { r.result = "ESGSCAN1\nERROR\n"; }
-    WiFi.scanDelete();
-    if (!r.keepStation) WiFi.mode(WIFI_AP);
-    r.finishedAt = millis(); r.ready = true;
-    return;
-  }
-  if (!r.requested || state().scanning) return;
-  r.requested = false;
-  if (ESP.getFreeHeap() < 14000UL || ESP.getMaxFreeBlockSize() < 8000UL) {
-    r.result = "ESGSCAN1\nERROR\n"; r.ready = true; r.finishedAt = millis(); return;
-  }
-  r.keepStation = hasLease();
-  if (!r.keepStation) {
-    WiFi.setAutoReconnect(false);
-    WiFi.mode(WIFI_AP_STA);
-    WiFi.disconnect(false);
-  }
-  r.scanAt = millis();
-  const int n = WiFi.scanNetworks(true, false);
-  r.running = n == WIFI_SCAN_RUNNING || n >= 0;
-  if (!r.running) { if (!r.keepStation) WiFi.mode(WIFI_AP); r.result = "ESGSCAN1\nERROR\n"; r.ready = true; r.finishedAt = millis(); }
-}
 } // namespace EsgConnectivity
 
 // Private Sensor-to-Buzzer link used while the router is down. The network name
@@ -223,7 +165,7 @@ inline bool station(const uint8_t *key, bool keepSetupAp) {
   WiFi.setSleepMode(WIFI_NONE_SLEEP); WiFi.begin(name.c_str(), pw.c_str());
   return true;
 }
-// One Sensor plus up to two owner phones.
+// One Sensor plus up to two phones.
 inline bool startAP(const uint8_t *key) {
   const String name = ssid(key), pw = passphrase(key);
   if (name.length() != 29 || pw.length() != 48) return false;

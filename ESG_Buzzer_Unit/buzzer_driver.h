@@ -43,8 +43,8 @@ struct PatternClock {
 // slow network call can never delay silence or keep the siren on too long.
 //
 // Button:  short press          silence the siren now
-//          hold 5 s, release    open setup for the owner
-//          hold 15 s            erase the Buzzer for a new owner
+//          hold 5 s, release    open pairing for 5 minutes
+//          hold 15 s            erase the Buzzer
 namespace Esg12Buzzer {
 enum class Button : uint8_t { None, Silence, Setup, Erase };
 static constexpr uint16_t DebounceTicks = 6, ShortTicks = 400, SetupTicks = 1000, EraseTicks = 3000;

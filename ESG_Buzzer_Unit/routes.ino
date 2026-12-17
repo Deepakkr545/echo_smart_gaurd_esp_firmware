@@ -13,9 +13,8 @@ bool originAllowed() {
   reply(403, F("Request blocked"));
   return false;
 }
-bool isOwner() { return cfg.dashUsername[0] && cfg.dashPassword[0] && server.authenticate(cfg.dashUsername, cfg.dashPassword); }
-bool ownerAllowed() { return originAllowed() && EsgAuth::require(server, isOwner); }
-bool memberAllowed() { return originAllowed() && EsgAuth::require(server, []() { return isOwner(); }); }
+bool loginValid() { return cfg.dashUsername[0] && cfg.dashPassword[0] && server.authenticate(cfg.dashUsername, cfg.dashPassword); }
+bool allowed() { return originAllowed() && EsgAuth::require(server, loginValid); }
 
 // Every listed argument may appear once; the first `required` must be present.
 bool onlyArgs(std::initializer_list<const char *> names, size_t required) {
@@ -134,14 +133,14 @@ void handleInfo() {
     server.send(200, F("application/json"), F("{\"deviceType\":\"buzzer\",\"authenticationRequired\":true}"));
     return;
   }
-  if (!memberAllowed()) return;
+  if (!allowed()) return;
   JsonStream j(server);
   writeInfo(j);
   writeSensors(j);
 }
 void handleRoot() {
-  if (setupMode || isSetupRequest()) { server.send_P(200, PSTR("text/html; charset=utf-8"), SETUP_HTML); return; }
-  if (!memberAllowed()) return;
+  if (setupMode) { server.send_P(200, PSTR("text/html; charset=utf-8"), SETUP_HTML); return; }
+  if (!allowed()) return;
   server.sendHeader(F("X-Frame-Options"), F("DENY"));
   server.sendHeader(F("Cache-Control"), F("no-store"));
   server.send_P(200, PSTR("text/html; charset=utf-8"), EMERGENCY_HTML);
@@ -199,13 +198,13 @@ bool handleControl(const String &path) {
   for (const Route &entry : routes) {
     Route r; memcpy_P(&r, &entry, sizeof(r));
     if (path != r.path) continue;
-    if (memberAllowed()) { r.run(); Esg06::broadcastStateHint(); }
+    if (allowed()) { r.run(); Esg06::broadcastStateHint(); }
     return true;
   }
   return false;
 }
 
-// ---- Owner settings --------------------------------------------------------------------------
+// ---- Settings --------------------------------------------------------------------------
 void saveShutdownTime() {
   const time_t now = time(nullptr);
   if (now <= 100000 || !cfg.sessionStartEpoch) return;
@@ -216,12 +215,6 @@ void handleSetInfo() {
   String name, id;
   if (!onlyArgs({"name", "id"}, 2) || !textArg("name", 1, sizeof(cfg.name), name) || !textArg("id", 1, sizeof(cfg.id), id)) return;
   if (saveSettings([&]() { name.toCharArray(cfg.name, sizeof(cfg.name)); id.toCharArray(cfg.id, sizeof(cfg.id)); })) ok();
-}
-void handleSetAuth() {
-  String user, password;
-  if (!onlyArgs({"username", "password"}, 2) || !textArg("username", 1, sizeof(cfg.dashUsername), user) || !textArg("password", 12, sizeof(cfg.dashPassword), password)) return;
-  if (user == "esg-family" || user.indexOf(':') >= 0) { reply(400, F("This user name is not allowed")); return; }
-  if (saveSettings([&]() { user.toCharArray(cfg.dashUsername, sizeof(cfg.dashUsername)); password.toCharArray(cfg.dashPassword, sizeof(cfg.dashPassword)); })) ok();
 }
 void handleSetTelegram() {
   String token, chat;
@@ -266,14 +259,14 @@ void handleFactoryReset() {
 bool handleSettings(const String &path) {
   struct Route { char path[20]; void (*run)(); };
   static constexpr Route routes[] PROGMEM = {
-    {"/setinfo", handleSetInfo}, {"/setauth", handleSetAuth}, {"/settelegram", handleSetTelegram},
+    {"/setinfo", handleSetInfo}, {"/settelegram", handleSetTelegram},
     {"/removetelegram", handleRemoveTelegram}, {"/setextrarecipients", handleSetExtraRecipients},
     {"/setwifi", handleSetWifi}, {"/restart", handleRestart}, {"/factoryreset", handleFactoryReset},
   };
   for (const Route &entry : routes) {
     Route r; memcpy_P(&r, &entry, sizeof(r));
     if (path != r.path) continue;
-    if (ownerAllowed()) { r.run(); Esg06::broadcastStateHint(); }
+    if (allowed()) { r.run(); Esg06::broadcastStateHint(); }
     return true;
   }
   return false;
@@ -299,27 +292,30 @@ bool maintenanceAllowed() {
   // In safe mode nothing else runs, so "not paused" must not block a repair.
   return (EsgHealth::safeMode() || cfg.buzzerPaused) && !siren.active && !setupMode && !EsgDirect::active() && WiFi.status() == WL_CONNECTED;
 }
-bool saveOwner(const String &ssid, const String &wifiPassword, const String &user, const String &login, const String &name) {
-  if (!Esg18::stageWifi(cfg.extra.claimed ? cfg.extra.wifiSSID : "", cfg.extra.claimed ? cfg.wifiPassword : "")) return false;
+bool saveSetup(const String &ssid, const String &wifiPassword, const String &user, const String &login, const String &name) {
+  const bool configured = cfg.extra.configured != 0, wifi = ssid.length() > 0;
+  if (wifi && !Esg18::stageWifi(configured ? cfg.extra.wifiSSID : "", configured ? cfg.wifiPassword : "")) return false;
   Esg17::LiveConfigGuard<BuzzerConfig> guard(cfg);
   if (!guard.ready()) return false;
-  ssid.toCharArray(cfg.extra.wifiSSID, sizeof(cfg.extra.wifiSSID));
-  wifiPassword.toCharArray(cfg.wifiPassword, sizeof(cfg.wifiPassword));
+  if (wifi) {
+    ssid.toCharArray(cfg.extra.wifiSSID, sizeof(cfg.extra.wifiSSID));
+    wifiPassword.toCharArray(cfg.wifiPassword, sizeof(cfg.wifiPassword));
+  }
   user.toCharArray(cfg.dashUsername, sizeof(cfg.dashUsername));
   login.toCharArray(cfg.dashPassword, sizeof(cfg.dashPassword));
   name.toCharArray(cfg.name, sizeof(cfg.name));
-  cfg.extra.claimed = 1;
+  cfg.extra.configured = 1;
   if (!saveRecoveredConfig()) return false;
   guard.commit();
   return true;
 }
 void registerRoutes() {
   EsgPairing::Host host{};
-  host.setupRequest = isSetupRequest;
-  host.claimed = []() { return cfg.extra.claimed != 0 || configNeedsRecovery(); };
-  host.saveOwner = saveOwner;
+  host.pairingOpen = pairingOpen;
+  host.hasWifi = []() { return cfg.extra.wifiSSID[0] != 0; };
+  host.saveSetup = saveSetup;
   host.nameCapacity = sizeof(cfg.name);
-  host.ownerAuthorized = ownerAllowed;
+  host.authorized = allowed;
   host.linkingAllowed = []() { return cfg.buzzerPaused && !siren.active && !setupMode && !EsgDirect::active() && WiFi.status() == WL_CONNECTED; };
   host.unlinkingAllowed = []() { return !siren.active; };
   host.peerRemoved = [](size_t) {};
@@ -327,7 +323,7 @@ void registerRoutes() {
   host.alarmCount = []() { return siren.alarms; };
   EsgPairing::registerRoutes(server, host);
   EsgMaintenance::registerRoute(server, maintenanceAllowed, []() {
-    return (server.method() == HTTP_GET || Esg06::mutationAllowed(server, server.client().localIP().toString())) && isOwner();
+    return (server.method() == HTTP_GET || Esg06::mutationAllowed(server, server.client().localIP().toString())) && loginValid();
   });
   server.onNotFound(dispatch); // one dispatcher uses far less memory than a handler object per route
   server.collectHeaders("X-ESG-Nonce", "X-ESG-Mac", "Origin", "Referer", "Sec-Fetch-Site", "X-ESG-Intent");

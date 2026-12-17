@@ -76,7 +76,7 @@ static void writeSensor(JsonStream &j) {
   j.decimal(F("avgDistToday"), Stats::getAvgDistanceToday(), 1);
   j.number(F("sensorDropped"), Sensor::droppedSamples());
 }
-static void writeNetwork(JsonStream &j, bool owner) {
+static void writeNetwork(JsonStream &j) {
   j.text(F("ipAddress"), WiFiManager::getIPAddress());
   j.text(F("ssid"), settings.extra.wifiSSID);
   j.number(F("rssi"), WiFiManager::getRSSI());
@@ -88,8 +88,8 @@ static void writeNetwork(JsonStream &j, bool owner) {
   j.number(F("telegramPending"), Notify::pendingCount());
   j.number(F("todayAlerts"), Stats::getTodayAlerts());
   j.number(F("totalAlertsSent"), Notify::getTotalSent());
-  j.text(F("telegramChatId2"), owner ? settings.telegramChatId2 : "");
-  j.text(F("telegramChatId3"), owner ? settings.telegramChatId3 : "");
+  j.text(F("telegramChatId2"), settings.telegramChatId2);
+  j.text(F("telegramChatId3"), settings.telegramChatId3);
 }
 static void writeBuzzers(JsonStream &j) {
   j.flag(F("buzzerMasterEnabled"), settings.buzzerMasterEnabled);
@@ -141,13 +141,12 @@ static void writeHistory(JsonStream &j) {
 }
 
 bool handleStatus() {
-  if (!memberAllowed()) return true;
-  const bool owner = isOwner();
+  if (!allowed()) return true;
   JsonStream j(server);
   writeDevice(j);
   writeProtection(j);
   writeSensor(j);
-  writeNetwork(j, owner);
+  writeNetwork(j);
   writeBuzzers(j);
   writeHistory(j);
   return true;

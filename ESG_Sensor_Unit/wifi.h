@@ -13,14 +13,13 @@ namespace WiFiManager {
   void begin(Settings &settings);
   void retry(Settings &settings, bool idle, bool deliveryPending);
 
-  // Opens setup for the owner without stopping protection.
+  // Opens pairing for a few minutes without stopping protection.
   void openRecovery();
   bool recoveryOpen();
 
   // No Wi-Fi is saved; only the setup hotspot runs.
   bool inSetupMode();
-  // The request came in through the setup hotspot and setup is allowed.
-  bool isSetupRequest(const IPAddress &local);
+  bool pairingOpen();
 
   bool markWifiPending(const char *previousSsid, const char *previousPassword);
   bool selectDirectPeer(const String &label);

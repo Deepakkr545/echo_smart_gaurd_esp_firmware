@@ -34,21 +34,18 @@ void enterSetupMode() {
   EsgDirect::active() = false;
   recovery = verifyingNewWifi = false;
   setupMode = startHotspot(false);
-  // A claimed unit accepts only its owner, so it does not need a time limit.
-  EsgSetup::begin(cfg.extra.claimed || configNeedsRecovery() ? 0x7fffffffUL : EsgSetup::FreshWindowMs);
+  EsgSetup::begin(true);
 }
-// Opens setup for the owner for a few minutes. The router connection, and with
+// Opens pairing for a few minutes. The router connection, and with
 // it the alarm link, stays up.
 void openRecovery() {
   if (setupMode || recovery || !EsgRuntime::ready()) return;
   if (EsgDirect::active()) { WiFi.softAPdisconnect(true); EsgDirect::active() = false; }
   if (!startHotspot(true)) { WiFi.mode(WIFI_STA); return; }
   recovery = true;
-  EsgSetup::begin(EsgSetup::RecoveryWindowMs);
+  EsgSetup::begin(false);
 }
-bool isSetupRequest() {
-  return (setupMode || recovery) && server.client().localIP() == WiFi.softAPIP() && EsgSetup::withinWindow();
-}
+bool pairingOpen() { return (setupMode || recovery) && EsgSetup::withinWindow(); }
 void beginWifi() {
   if (!cfg.extra.wifiSSID[0]) { enterSetupMode(); return; }
   verifyingNewWifi = Esg18::flagExists("/esg-wifi-pending");
@@ -105,7 +102,6 @@ void serviceWifi() {
   EsgPairing::rebindOnChange(server, EsgConnectivity::hasLease() ? static_cast<uint32_t>(WiFi.localIP()) : 0,
       hotspot || EsgDirect::active() ? static_cast<uint32_t>(WiFi.softAPIP()) : 0);
   EsgConnectivity::poll(hotspot || EsgDirect::active());
-  EsgConnectivity::pollSetupScan(hotspot);
   if (EsgConnectivity::hasLease()) Esg06::announceOnLan();
   if (setupMode || !cfg.extra.wifiSSID[0]) return;
 

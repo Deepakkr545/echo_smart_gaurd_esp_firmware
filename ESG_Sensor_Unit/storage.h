@@ -7,7 +7,7 @@
 struct SettingsExtra {
   uint8_t version;          // 1 once this area has been initialized
   char    wifiSSID[33];     // full 32-byte Wi-Fi name
-  uint8_t claimed;          // an owner has completed setup
+  uint8_t configured;       // setup was completed once
   uint8_t telegramCommands; // this Sensor answers /status for its bot
   uint8_t reserved[184];
 };
@@ -75,9 +75,9 @@ namespace Storage {
   bool save(Settings &settings);
 
   // The stored settings are unreadable. The unit runs on defaults and is not
-  // protecting. Nothing is overwritten until an owner sets it up again.
+  // protecting. Nothing is overwritten until it is set up again.
   bool needsRecovery();
-  // Stores the owner's new settings in place of the unreadable ones.
+  // Stores the new settings in place of the unreadable ones.
   bool saveRecovered(Settings &settings);
 
   // The last save failed. service() keeps trying, so a short problem clears itself.

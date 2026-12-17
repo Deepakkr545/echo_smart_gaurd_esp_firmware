@@ -46,7 +46,7 @@ inline void announceOnLan() {
 } // namespace Esg06
 
 // Slows password guessing. Only the address that guessed wrong has to wait,
-// so the owner's phone can always send STOP.
+// so your phone can always send STOP.
 namespace EsgAuth {
 struct Slot { uint32_t ip = 0, lockedAt = 0, lockMs = 0; uint8_t fails = 0; };
 inline Slot *slotFor(uint32_t ip, bool create) {
