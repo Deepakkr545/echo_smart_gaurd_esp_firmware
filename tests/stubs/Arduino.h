@@ -38,7 +38,7 @@ struct String : std::string {
   String substring(size_t a, size_t b) const { return a > size() ? String() : String(substr(a, b - a)); }
   bool startsWith(const String &s) const { return compare(0, s.size(), s) == 0; }
 };
-struct FakeSerial { template<class... A> void printf(const char *, A...) {} template<class T> void println(T) {} template<class T> void print(T) {} };
+struct FakeSerial { template<class... A> void printf(const char *, A...) {} template<class... A> void printf_P(const char *, A...) {} template<class T> void println(T) {} template<class T> void print(T) {} };
 inline FakeSerial Serial;
 struct rst_info { uint32_t reason; };
 enum { REASON_DEFAULT_RST = 0, REASON_WDT_RST, REASON_EXCEPTION_RST, REASON_SOFT_WDT_RST, REASON_SOFT_RESTART, REASON_DEEP_SLEEP_AWAKE, REASON_EXT_SYS_RST };

@@ -10,10 +10,11 @@
 
 namespace Web {
 BearSSL::ESP8266WebServerSecure server(443);
-static BearSSL::ServerSessions sessions(6);
+static BearSSL::ServerSessions sessions(4); // two phones, each with the app and its background check
 
-static const char SETUP_HTML[] PROGMEM = R"HTML(<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>Echo Smart Guard setup</title></head><body style="font:16px system-ui;padding:24px;background:#10191b;color:#e3eeeb"><h1>Echo Smart Guard</h1><p>Open the Echo Smart Guard app and choose Add device. This page does not accept passwords.</p></body></html>)HTML";
-static const char EMERGENCY_HTML[] PROGMEM = R"HTML(<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>ESG Sensor</title><style>body{font:16px system-ui;margin:0;padding:20px;background:#0b1412;color:#e3eeeb}main{max-width:460px;margin:auto}h1{font-size:22px;color:#34d399}p,span{color:#b3c7c1}div{display:flex;justify-content:space-between;padding:10px 0;border-bottom:1px solid #1c2e2a}button{width:100%;min-height:48px;margin-top:12px;border:0;border-radius:10px;font:700 16px system-ui;background:#1f2f2c;color:#e3eeeb}.s{background:#dc2626;color:#fff}</style></head><body><main><h1>Sensor</h1><p>For emergencies. Use the Echo Smart Guard app for everything else.</p><div><span>State</span><b id="s">--</b></div><div><span>Distance</span><b id="d">--</b></div><button class="s" onclick="a('/stop')">Silence siren</button><button class="s" onclick="a('/estop/on')">Emergency Stop</button><button onclick="a('/estop/off')">End Emergency Stop</button><button onclick="a('/restart')">Restart</button></main><script>const h={'X-ESG-Intent':'1'},g=i=>document.getElementById(i);function r(){fetch('/status',{headers:h}).then(x=>x.json()).then(d=>{g('s').textContent=d.estopActive?'Emergency Stop':d.alarmActive?'ALARM':d.armed?'Armed':'Disarmed';g('d').textContent=d.distanceValid?d.distanceCm.toFixed(1)+' cm':'--'}).catch(()=>{g('s').textContent='No connection'})}function a(u){fetch(u,{method:'POST',headers:h}).then(()=>setTimeout(r,400)).catch(r)}r();setInterval(r,5000)</script></body></html>)HTML";
+#define ESG_EMERGENCY_STATUS "/status"
+#include "emergency_dashboard.h"
+#undef ESG_EMERGENCY_STATUS
 
 void reply(int code, const __FlashStringHelper *text) { server.send(code, F("text/plain"), text); }
 
@@ -27,12 +28,8 @@ bool isOwner() {
   return settings.dashboardUsername[0] && settings.dashboardPassword[0] &&
       server.authenticate(settings.dashboardUsername, settings.dashboardPassword);
 }
-static bool isMember() {
-  return !WiFiManager::inSetupMode() && !EsgDirect::active() && EsgFamily::allowed(server.uri()) &&
-      EsgFamily::homeLan(server) && EsgFamily::authenticated(server);
-}
 bool ownerAllowed() { return originAllowed() && EsgAuth::require(server, isOwner); }
-bool memberAllowed() { return originAllowed() && EsgAuth::require(server, []() { return isOwner() || isMember(); }); }
+bool memberAllowed() { return originAllowed() && EsgAuth::require(server, []() { return isOwner(); }); }
 
 bool onlyArgs(std::initializer_list<const char *> names, size_t required) {
   for (int i = 0; i < server.args(); ++i) {
@@ -144,7 +141,7 @@ void begin() {
   server.onNotFound(route); // one dispatcher uses far less memory than a handler object per route
   server.collectHeaders("Origin", "Referer", "Sec-Fetch-Site", "X-ESG-Intent");
   EsgPairing::startTls(server, sessions);
-  Serial.printf("[WEB] Secure server ready, heap %lu\n", static_cast<unsigned long>(ESP.getFreeHeap()));
+  Serial.printf_P(PSTR("[WEB] Secure server ready, heap %lu\n"), static_cast<unsigned long>(ESP.getFreeHeap()));
 }
 
 void handleClient() {
@@ -154,6 +151,7 @@ void handleClient() {
       setupOpen ? static_cast<uint32_t>(WiFi.softAPIP()) : 0);
   EsgConnectivity::poll(setupOpen);
   EsgConnectivity::pollSetupScan(setupOpen);
+  EsgPairing::sizeBuffers(Web::server, EsgMaintenance::uploadExpected());
   Web::server.handleClient();
   if (!EsgDirect::active()) Esg06::announceOnLan();
   EsgMaintenance::tick(Web::maintenanceAllowed());

@@ -2,14 +2,13 @@
 #include <Arduino.h>
 #include <ESP8266WebServerSecure.h>
 #include "esg_identity_protocol.h"
-#include "family_access.h"
 #include "live_config_guard.h"
 #include "network_recovery.h"
 #include "setup_code.h"
 #include "web_security.h"
 
 // Routes that both units share: first setup, owner recovery, proof of
-// identity, family access, linked units and the background alarm check.
+// identity, linked units and the background alarm check.
 //
 // First setup of a new or erased unit:
 //   GET  /pair/info    role, whether it has an owner, whether it has a label code
@@ -131,20 +130,14 @@ inline void proof() {
 // Read-only alarm state for the app's background check.
 inline void alarm() {
   const String nonce = server->arg("nonce"), query = "esg-alarm-query-v2:" + role() + ":" + nonce;
-  uint8_t key[32];
-  const bool owner = EsgIdentity::equalMac(server->arg("proof"), EsgIdentity::sign(query));
-  if (server->args() != 2 || !EsgIdentity::validNonce(nonce) || (!owner && !EsgFamily::alarmSigner(query, server->arg("proof"), key))) {
+  if (server->args() != 2 || !EsgIdentity::validNonce(nonce) ||
+      !EsgIdentity::equalMac(server->arg("proof"), EsgIdentity::sign(query))) {
     reply(403, F("Authentication required")); return;
   }
   const String state = EsgIdentity::bootEpoch() + "|" + (host.alarmActive() ? "1" : "0") + "|" + String(host.alarmCount());
   String text = "esg-alarm-v2:" + role() + ":" + nonce + ":" + state;
   text.replace("|", ":");
-  reply(200, state + "|" + (owner ? EsgIdentity::sign(text) : EsgIdentity::signWith(key, sizeof(key), text)));
-}
-inline void family() {
-  if (!host.ownerAuthorized()) return;
-  if (EsgDirect::active() || !EsgFamily::homeLan(*server)) { reply(403, F("Home LAN required")); return; }
-  EsgFamily::manage(*server);
+  reply(200, state + "|" + EsgIdentity::sign(text));
 }
 // The phone stores this while the router works and can then join the Buzzer's
 // private network when it does not.
@@ -184,26 +177,30 @@ inline void removePeer() {
 
 inline void registerRoutes(Server &s, const Host &h) {
   server = &s; host = h;
-  s.on("/pair/info", HTTP_GET, info);
-  s.on("/pair/setup", HTTP_GET, epoch);
-  s.on("/pair/wifi-scan", HTTP_GET, scan);
-  s.on("/pair/enroll", HTTP_POST, enroll);
-  s.on("/pair/setup", HTTP_POST, setup);
-  s.on("/pair/proof", HTTP_GET, proof);
-  s.on("/pair/alarm/v2", HTTP_GET, alarm);
-  s.on("/pair/family/issue", HTTP_POST, family);
-  s.on("/pair/family/revoke", HTTP_POST, family);
-  s.on("/pair/offline", HTTP_GET, offline);
-  s.on("/pair/peer", HTTP_POST, addPeer);
-  s.on("/pair/peer/remove", HTTP_POST, removePeer);
+  s.on(F("/pair/info"), HTTP_GET, info);
+  s.on(F("/pair/setup"), HTTP_GET, epoch);
+  s.on(F("/pair/wifi-scan"), HTTP_GET, scan);
+  s.on(F("/pair/enroll"), HTTP_POST, enroll);
+  s.on(F("/pair/setup"), HTTP_POST, setup);
+  s.on(F("/pair/proof"), HTTP_GET, proof);
+  s.on(F("/pair/alarm/v2"), HTTP_GET, alarm);
+  s.on(F("/pair/offline"), HTTP_GET, offline);
+  s.on(F("/pair/peer"), HTTP_POST, addPeer);
+  s.on(F("/pair/peer/remove"), HTTP_POST, removePeer);
 }
 
+// Memory of each secure connection. Only a firmware upload arrives in large
+// records; every other request fits in one small record. Takes effect for the
+// next connection, and the app opens a new one for the upload.
+inline void sizeBuffers(Server &s, bool upload) {
+  s.getServer().setBufferSizes((upload ? 4096 : 2560) + 325, 1024 + 85);
+}
 // Certificate, session cache and memory profile of the secure server.
 inline void startTls(Server &s, BearSSL::ServerSessions &cache) {
   if (EsgRuntime::privateKey()->isEC()) s.getServer().setECCert(EsgRuntime::certificate(), BR_KEYTYPE_EC, EsgRuntime::privateKey());
   else s.getServer().setRSACert(EsgRuntime::certificate(), EsgRuntime::privateKey());
   s.getServer().setCache(&cache);
-  s.getServer().setBufferSizes(4096 + 325, 1024 + 85);
+  sizeBuffers(s, false);
   s.begin();
 }
 // Reopens the listener when the device gets a different address.
@@ -216,7 +213,7 @@ inline void rebindOnChange(Server &s, uint32_t station, uint32_t accessPoint) {
   if (first) return;
   s.stop();
   if (station || accessPoint) s.begin();
-  Serial.printf("[NET] address %s, hotspot %s, heap %lu\n", IPAddress(station).toString().c_str(),
+  Serial.printf_P(PSTR("[NET] address %s, hotspot %s, heap %lu\n"), IPAddress(station).toString().c_str(),
       IPAddress(accessPoint).toString().c_str(), static_cast<unsigned long>(ESP.getFreeHeap()));
 }
 } // namespace EsgPairing

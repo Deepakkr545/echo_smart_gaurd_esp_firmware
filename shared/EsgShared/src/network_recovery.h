@@ -64,15 +64,15 @@ inline void prepare(const char *ssid) {
   if (!s.installed) {
     s.connected = WiFi.onStationModeConnected([](const WiFiEventStationModeConnected &e) {
       State &t = state(); t.associated = true; t.associatedAt = millis(); t.reason = 0; t.dhcpFailed = false;
-      Serial.printf("[ESG-CONNECT] Associated ch=%u\n", static_cast<unsigned>(e.channel));
+      Serial.printf_P(PSTR("[ESG-CONNECT] Associated ch=%u\n"), static_cast<unsigned>(e.channel));
     });
     s.disconnected = WiFi.onStationModeDisconnected([](const WiFiEventStationModeDisconnected &e) {
       State &t = state(); t.associated = false; t.reason = static_cast<unsigned>(e.reason);
-      Serial.printf("[ESG-CONNECT] Disconnected reason=%u\n", t.reason);
+      Serial.printf_P(PSTR("[ESG-CONNECT] Disconnected reason=%u\n"), t.reason);
     });
     s.gotIp = WiFi.onStationModeGotIP([](const WiFiEventStationModeGotIP &e) {
       State &t = state(); t.dhcpFailed = false; t.reason = 0;
-      Serial.printf("[ESG-CONNECT] IP=%s gw=%s\n", e.ip.toString().c_str(), e.gw.toString().c_str());
+      Serial.printf_P(PSTR("[ESG-CONNECT] IP=%s gw=%s\n"), e.ip.toString().c_str(), e.gw.toString().c_str());
     });
     s.dhcpTimeout = WiFi.onStationModeDHCPTimeout([]() {
       state().dhcpFailed = true;
@@ -199,7 +199,7 @@ inline String derive(const uint8_t *secret, const char *domain, size_t count) {
 // The domain strings are part of the protocol with units already in use.
 inline String ssid(const uint8_t *key) {
   const String suffix = derive(key, "ESG13/direct/ssid/v1", 20);
-  return suffix.length() == 20 ? String("ESG-Peer-") + suffix : String();
+  return suffix.length() == 20 ? String(F("ESG-Peer-")) + suffix : String();
 }
 inline String passphrase(const uint8_t *key) { return derive(key, "ESG13/direct/wpa2/v1", 48); }
 inline bool linked(const uint8_t *key) {

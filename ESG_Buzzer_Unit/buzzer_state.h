@@ -27,6 +27,7 @@ struct SensorInfo {
   int shortPattern = 0, shortSec = 0, longPattern = 0, longSec = 0, thresholdSec = 0;
   uint32_t seenAt = 0, ttlMs = 400000UL;
   bool seen = false;
+  bool oldLink = false; // last heard over HTTPS, so its firmware is 1.4.0 or older
 };
 
 struct CallerInfo { uint8_t sensor = 0; uint32_t epoch = 0; bool used = false; };

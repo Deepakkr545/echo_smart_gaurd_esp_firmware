@@ -64,15 +64,10 @@ static bool load(const char *path,bool activate){
     const auto *sk=k->getEC();uint8_t pub[65];const auto *ec=br_ec_get_default();
     if(!sk||!ec||sk->curve!=BR_EC_secp256r1||anchor->pkey.key_type!=BR_KEYTYPE_EC||anchor->pkey.key.ec.curve!=BR_EC_secp256r1||anchor->pkey.key.ec.qlen!=sizeof(pub)||esgIdentityOnCryptoStack([&]()->size_t{return ec->mulgen(pub,sk->x,sk->xlen,sk->curve);})!=sizeof(pub)||memcmp(pub,anchor->pkey.key.ec.q,sizeof(pub)))return false;
   } else return false;
-  std::unique_ptr<BearSSL::PublicKey> publicKeys[5];
-  if(role==RoleSensor){for(size_t i=0;i<v.count;++i){
-    publicKeys[i].reset(new(std::nothrow) BearSSL::PublicKey());
-    if(!publicKeys[i]||!publicKeys[i]->parse(v.peers[i].publicKey.data,v.peers[i].publicKey.size)||!((publicKeys[i]->isRSA()&&publicKeys[i]->getRSA()->nlen==256)||(publicKeys[i]->isEC()&&publicKeys[i]->getEC()->curve==BR_EC_secp256r1)))return false;
-  }}
   if(activate){
     if(ready())return false;
     cert=c.release();key=k.release();count=v.count;memcpy(identityKey,v.identity.data,32);
-    for(size_t i=0;i<count;++i){snprintf(peers[i].label,sizeof(peers[i].label),"192.0.2.%u",unsigned(i+1));memcpy(peers[i].key,v.peers[i].key.data,32);peers[i].tlsKey=publicKeys[i].release();}
+    for(size_t i=0;i<count;++i){snprintf(peers[i].label,sizeof(peers[i].label),"192.0.2.%u",unsigned(i+1));memcpy(peers[i].key,v.peers[i].key.data,32);}
     br_sha256_context ctx;uint8_t hash[32];br_sha256_init(&ctx);br_sha256_update(&ctx,v.cert.data,v.cert.size);br_sha256_out(&ctx,hash);
     const char hex[]="0123456789abcdef";for(size_t i=0;i<32;++i){fingerprint[2*i]=hex[hash[i]>>4];fingerprint[2*i+1]=hex[hash[i]&15];}
     fingerprint[64]=0;
@@ -147,6 +142,16 @@ static bool writeRecord(const EsgProvisionRecord::View &v){
 }
 struct MountScope{bool ok=mount();~MountScope(){if(ok)LittleFS.end();}};
 
+std::unique_ptr<BearSSL::PublicKey> peerPublicKey(size_t i) {
+  std::unique_ptr<BearSSL::PublicKey> out;
+  MountScope fs;if(!ready()||!fs.ok)return out;
+  std::unique_ptr<uint8_t[]> buf;EsgProvisionRecord::View v;
+  if(!readRecord(buf,v)||i>=v.count||!v.peers[i].publicKey.size)return out;
+  out.reset(new(std::nothrow) BearSSL::PublicKey());
+  if(out&&!out->parse(v.peers[i].publicKey.data,v.peers[i].publicKey.size))out.reset();
+  return out;
+}
+
 int appendPeer(const uint8_t *peerKey,const uint8_t *spki,size_t spkiLen) {
   if(!ready()||!peerKey||!EsgProvisionRecord::nonzero(peerKey,32)||!memcmp(peerKey,identityKey,32)||
      (role==RoleSensor&&(!spki||spkiLen<64||spkiLen>512))||(role==RoleBuzzer&&spkiLen))return -1;
@@ -182,7 +187,7 @@ bool replaceIdentityKey(const uint8_t *nextKey) {
 }
 
 const char *certificateFingerprint(){return fingerprint;}
-void printStatus(){Serial.printf("[IDENTITY] %s %s\n",roleName(),state);}
+void printStatus(){Serial.printf_P(PSTR("[IDENTITY] %s %s\n"),roleName(),state);}
 static bool erasedFilesystem(){
   if(!flashMap()||FS_PHYS_SIZE==0||FS_PHYS_ADDR>ESP.getFlashChipSize()||FS_PHYS_SIZE>ESP.getFlashChipSize()-FS_PHYS_ADDR||(FS_PHYS_SIZE%4))return false;
   uint32_t words[64];for(uint32_t off=0;off<FS_PHYS_SIZE;){

@@ -1,6 +1,6 @@
 # Echo Smart Guard firmware
 
-Firmware 1.4.0 for two ESP8266 units (NodeMCU 1.0, 4 MB flash):
+Firmware 1.5.0 for two ESP8266 units (NodeMCU 1.0, 4 MB flash):
 - `ESG_Sensor_Unit`: measures distance, decides about alarms, tells the Buzzers and Telegram.
 - `ESG_Buzzer_Unit`: makes the sound.
 - `shared/EsgShared`: code both units use. Change it here only.
@@ -20,6 +20,21 @@ Then open a unit and choose: NodeMCU 1.0, CPU 160 MHz, Flash 4MB (FS:2MB OTA:~10
 ## Update from older firmware
 Settings of the last released version are taken over. Older ones are not: the unit keeps them untouched and asks for a new setup.
 The first update from 1.3.x works over Wi-Fi with a signed image, or with a cable.
+
+Units with 1.5.x understand the alarm link of 1.3.0 to 1.4.0 as well, so a Sensor and its Buzzers can be updated in any order.
+
+## Sensor to Buzzer messages
+One encrypted UDP packet each way on port 5683: CoAP with OSCORE (RFC 8613). `shared/EsgShared/src/esg_oscore.h` explains it; `tests/run.sh` checks it against the RFC's own examples, old packets, restarts and changed bytes.
+A lost packet is repeated after 150 ms, then less often. The router must let devices on the Wi-Fi talk to each other, as before.
+A new Sensor tries the packet first. A Buzzer that does not know it gets the same command over HTTPS. The event ID makes a Buzzer sound only once.
+
+## Old alarm link: how to retire it
+The HTTPS link is kept by `ESG_LEGACY_PEER_HTTPS` in `esg_version.h`. Set it to 0 and the version to 1.6.0 only when all of this is true:
+1. On real units with 1.5.x: alarm, long alarm, panic, STOP, test, a restart of each unit, router off, and 72 hours armed without a missed check.
+2. Mixed pairs were tested both ways: a 1.4.0 Sensor with a 1.5.x Buzzer, and a 1.5.x Sensor with a 1.4.0 Buzzer.
+3. Every unit in use has 1.5.0 or newer. Device diagnostics in the app then shows "Alarm link: new". Units report it as `buzzerLinks` (Sensor) and `peers[].link` (Buzzer).
+
+The app does not offer 1.6.0 to a unit while a unit of the other kind has older firmware than 1.5.0.
 
 ## Recovery on the device
 | Action | Result |

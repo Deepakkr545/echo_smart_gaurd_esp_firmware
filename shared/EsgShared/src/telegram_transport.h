@@ -223,7 +223,7 @@ inline EsgDelivery::Outcome sendOne(const String &token, const String &chat, con
   client.setTrustAnchors(&trustAnchors()); client.setBufferSizes(512, 512); client.setTimeout(900);
   if (!client.connect("api.telegram.org", 443)) { client.stop(); return Outcome::NotSent; }
   client.setTimeout(900);
-  const String path = String("/bot") + token + "/sendMessage?chat_id=" + encode(chat) + "&text=" + encode(text);
+  const String path = String(F("/bot")) + token + "/sendMessage?chat_id=" + encode(chat) + "&text=" + encode(text);
   constexpr size_t cap = 1536;
   if (ESP.getFreeHeap() < cap + 1800) { client.stop(); return Outcome::NotSent; }
   std::unique_ptr<char[]> buffer(new(std::nothrow) char[cap]);
@@ -295,7 +295,7 @@ public:
     attempted = true;
     const uint32_t age = uint32_t(now - jobs[0].queuedAt);
     String message = jobs[0].text;
-    if (age >= 15000UL) message += String("\n\nDelayed notification: queued ") + String(age / 1000UL) + " seconds ago.";
+    if (age >= 15000UL) message += String(F("\n\nDelayed notification: queued ")) + String(age / 1000UL) + " seconds ago.";
     const bool wasPriority = jobs[0].priority;
     const auto outcome = sendOne(token, chats[jobs[0].next], message);
     lastAttempt = millis();

@@ -1,7 +1,8 @@
 // The app's controls and settings, and a small emergency page for a browser.
 
-static const char SETUP_HTML[] PROGMEM = R"HTML(<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>Echo Smart Guard setup</title></head><body style="font:16px system-ui;padding:24px;background:#10191b;color:#e3eeeb"><h1>Echo Smart Guard</h1><p>Open the Echo Smart Guard app and choose Add device. This page does not accept passwords.</p></body></html>)HTML";
-static const char EMERGENCY_HTML[] PROGMEM = R"HTML(<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><title>ESG Buzzer</title><style>body{font:16px system-ui;margin:0;padding:20px;background:#0b1412;color:#e3eeeb}main{max-width:460px;margin:auto}h1{font-size:22px;color:#34d399}p,span{color:#b3c7c1}div{display:flex;justify-content:space-between;padding:10px 0;border-bottom:1px solid #1c2e2a}button{width:100%;min-height:48px;margin-top:12px;border:0;border-radius:10px;font:700 16px system-ui;background:#1f2f2c;color:#e3eeeb}.s{background:#dc2626;color:#fff}</style></head><body><main><h1>Buzzer</h1><p>For emergencies. Use the Echo Smart Guard app for everything else.</p><div><span>State</span><b id="s">--</b></div><button class="s" onclick="a('/stop')">Silence siren</button><button class="s" onclick="a('/estop/on')">Emergency Stop</button><button onclick="a('/estop/off')">End Emergency Stop</button><button onclick="a('/restart')">Restart</button></main><script>const h={'X-ESG-Intent':'1'},g=i=>document.getElementById(i);function r(){fetch('/info',{headers:h}).then(x=>x.json()).then(d=>{g('s').textContent=d.estopActive?'Emergency Stop':d.buzzActive?'SOUNDING':d.buzzerPaused?'Paused':'Ready'}).catch(()=>{g('s').textContent='No connection'})}function a(u){fetch(u,{method:'POST',headers:h}).then(()=>setTimeout(r,400)).catch(r)}r();setInterval(r,5000)</script></body></html>)HTML";
+#define ESG_EMERGENCY_STATUS "/info"
+#include "emergency_dashboard.h"
+#undef ESG_EMERGENCY_STATUS
 
 // ---- Access --------------------------------------------------------------------------
 void reply(int code, const __FlashStringHelper *text) { server.send(code, F("text/plain"), text); }
@@ -13,11 +14,8 @@ bool originAllowed() {
   return false;
 }
 bool isOwner() { return cfg.dashUsername[0] && cfg.dashPassword[0] && server.authenticate(cfg.dashUsername, cfg.dashPassword); }
-bool isMember() {
-  return !setupMode && !EsgDirect::active() && EsgFamily::allowed(server.uri()) && EsgFamily::homeLan(server) && EsgFamily::authenticated(server);
-}
 bool ownerAllowed() { return originAllowed() && EsgAuth::require(server, isOwner); }
-bool memberAllowed() { return originAllowed() && EsgAuth::require(server, []() { return isOwner() || isMember(); }); }
+bool memberAllowed() { return originAllowed() && EsgAuth::require(server, []() { return isOwner(); }); }
 
 // Every listed argument may appear once; the first `required` must be present.
 bool onlyArgs(std::initializer_list<const char *> names, size_t required) {
@@ -76,6 +74,7 @@ void writeSensors(JsonStream &j) {
     j.text(F("ip"), sensors[i].seen ? sensors[i].address.toString() : String());
     j.text(F("name"), sensors[i].name);
     j.flag(F("active"), sensorOnline(i));
+    j.text(F("link"), String(!sensors[i].seen ? F("unknown") : sensors[i].oldLink ? F("https") : F("packet")));
     j.closeObject();
   }
   j.closeArray();
@@ -165,7 +164,8 @@ void handleResume() {
 void handleTest() {
   if (siren.active && siren.real) { reply(409, F("An alarm is in progress")); return; }
   if (sirenBlocked()) { reply(409, siren.estop ? F("Emergency Stop is on") : F("Buzzer is paused")); return; }
-  startTest();
+  const long pattern = server.arg("pattern").toInt(), duration = server.arg("duration").toInt();
+  startTest(pattern >= 1 && pattern <= 4 ? int(pattern) : 1, duration > 0 && duration <= 5000 ? uint32_t(duration) : 5000UL);
   ok();
 }
 void handleApplyMode() {
@@ -285,12 +285,13 @@ void dispatch() {
   if (server.method() == HTTP_GET) {
     if (path == "/") { handleRoot(); return; }
     if (path == "/info") { handleInfo(); return; }
+#if ESG_LEGACY_PEER_HTTPS
     if (path == "/peer/challenge") { peerChallenge(); return; }
-    if (path == "/trigger") { peerTrigger(); return; }
-    if (path == "/pulse") { peerPulse(); return; }
-    if (path == "/test") { peerTest(); return; }
-    if (path == "/stop") { peerStop(); return; }
-    if (path == "/announce") { peerAnnounce(); return; }
+    if (path == "/trigger" || path == "/pulse" || path == "/test" || path == "/stop" || path == "/announce") {
+      if (peerCommandAllowed()) runPeerCommand(path.substring(1));
+      return;
+    }
+#endif
   } else if (server.method() == HTTP_POST && (handleControl(path) || handleSettings(path))) return;
   reply(404, F("Not found"));
 }

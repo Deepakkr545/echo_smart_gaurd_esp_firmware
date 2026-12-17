@@ -38,7 +38,10 @@ namespace Alarm {
   bool isBuzzerReachable();
   bool isBuzzerSlotReachable(int slot);
   uint32_t getBuzzerConnectedSince(int slot);
-  void getBuzzerHistory(int slot, int n, uint32_t &connectEpoch, uint32_t &disconnectEpoch);
+
+  // Packet: the encrypted UDP link. Https: a Buzzer up to firmware 1.4.0.
+  enum class Link : uint8_t { Unknown, Packet, Https };
+  Link linkOf(const String &label);
 
   // Linked Buzzers are stored by label; the app works with their LAN address.
   String peerLabelForAddress(const String &value);

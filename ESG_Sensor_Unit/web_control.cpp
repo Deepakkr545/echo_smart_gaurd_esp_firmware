@@ -41,13 +41,13 @@ static void applyMode() {
   else if (!wasArmed && settings.exitDelaySec) device.exitUntil = Esg06::deadline(millis(), uint32_t(settings.exitDelaySec) * 1000UL);
   Notify::setTestMode(test);
   okSaved(saved);
-  if (changed) Notify::sendTextMessage(String(F("🔁 ")) + String(mode == "off" ? "Off" : home ? "Home" : test ? "Test" : "Red Alert") + " mode is on");
+  if (changed) Notify::sendTextMessage(String(F("🔁 ")) + String(mode == "off" ? "Off" : home ? "Home" : test ? "Test" : "Red Alert") + F(" mode is on"));
 }
 
 static void deliveryReply() {
   const bool pending = Alarm::deliveryPending();
-  const String text = String(pending ? "Delivery queued; check status; " : "") + "Peer acknowledgements: " +
-      String(Alarm::deliveryAcknowledged()) + "/" + String(Alarm::deliveryTargets()) + "; physical output not verified";
+  const String text = String(pending ? "Delivery queued; check status; " : "") + F("Peer acknowledgements: ") +
+      String(Alarm::deliveryAcknowledged()) + "/" + String(Alarm::deliveryTargets()) + F("; physical output not verified");
   server.send(Alarm::deliveryComplete() ? 200 : pending ? 202 : 503, F("text/plain"), text);
 }
 static void startPanic() {
@@ -61,7 +61,7 @@ static void calibrate() {
   if (!Calibration::start(settings, [](bool done) {
         Esg06::broadcastStateHint();
         Notify::sendTextMessage(done
-            ? "📐 Calibration complete\n\nWall: " + String(settings.wallDistanceCm, 1) + " cm\nTrigger: " + String(settings.triggerDistanceCm, 1) + " cm"
+            ? "📐 Calibration complete\n\nWall: " + String(settings.wallDistanceCm, 1) + F(" cm\nTrigger: ") + String(settings.triggerDistanceCm, 1) + " cm"
             : "📐 Calibration failed\n\n" + String(Calibration::resultText()));
       })) { reply(409, F("Calibration is already running")); return; }
   reply(202, F("Calibration started"));
@@ -76,7 +76,7 @@ static void nightMode(bool on) {
   device.nightDisarmed = false;
   ok();
   if (!changed || quietRequest()) return;
-  Notify::sendTextMessage(!on ? String("🌙 Night Mode is off") : "🌙 Night Mode is on\n\nThe Sensor arms itself from " +
+  Notify::sendTextMessage(!on ? String(F("🌙 Night Mode is off")) : "🌙 Night Mode is on\n\nThe Sensor arms itself from " +
       hourText(settings.nightStartHour) + " to " + hourText(settings.nightEndHour) + ".");
 }
 static void telegramAlerts(bool on) {

@@ -23,7 +23,6 @@ static DeviceState *gDevice = nullptr;
 static EsgP01Notify::Queue esgNotifyQueue;
 static uint32_t totalSent = 0;
 static uint32_t failedCount = 0;
-static unsigned long lastAlertMillis = 0;
 static uint32_t lastAlertEpoch = 0;
 
 static int32_t lastUpdateId = 0;
@@ -125,7 +124,6 @@ void servicePending(bool priorityOnly) {
 }
 
 void sendIntruderAlert(uint32_t triggerCount) {
-  lastAlertMillis = millis();
   time_t t = time(nullptr);
   if (t > 100000) lastAlertEpoch = (uint32_t)t;
   String msg = "🚨 Possible Intruder Detected\n\n";
@@ -246,7 +244,6 @@ void checkIncomingCommands() {
 }
 
 uint32_t getTotalSent() { return totalSent; }
-unsigned long getLastAlertMillis() { return lastAlertMillis; }
 uint32_t getLastAlertEpoch() { return lastAlertEpoch; }
 
 } // namespace Notify

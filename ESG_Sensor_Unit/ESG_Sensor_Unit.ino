@@ -103,7 +103,7 @@ void setup() {
   Update.installSignature(&otaHash, &otaVerifier);
   Serial.begin(SERIAL_BAUD_RATE);
   delay(200);
-  Serial.printf("\n[BOOT] %s Sensor %s at %u MHz, %s\n", FIRMWARE_NAME, FIRMWARE_VERSION, ESP.getCpuFreqMHz(), ESP.getResetReason().c_str());
+  Serial.printf_P(PSTR("\n[BOOT] %s Sensor %s at %u MHz, %s\n"), FIRMWARE_NAME, FIRMWARE_VERSION, ESP.getCpuFreqMHz(), ESP.getResetReason().c_str());
 
   const EsgBoot::Action request = EsgBoot::begin();
   if (request == EsgBoot::Action::Erase) EsgErase::request();
@@ -239,7 +239,7 @@ static void serviceSerial() {
     const char c = char(Serial.read());
     if (c != '\n') { if (line.length() < 32) line += c; continue; }
     line.trim();
-    if (line == F("STATUS")) { EsgRuntime::printStatus(); Serial.printf("[STATUS] heap %lu, lowest %lu\n", static_cast<unsigned long>(ESP.getFreeHeap()), static_cast<unsigned long>(EsgHealth::state().minHeap)); }
+    if (line == F("STATUS")) { EsgRuntime::printStatus(); Serial.printf_P(PSTR("[STATUS] heap %lu, lowest %lu\n"), static_cast<unsigned long>(ESP.getFreeHeap()), static_cast<unsigned long>(EsgHealth::state().minHeap)); }
     else if (line == F("OTAIDENTITY")) DashboardServer::printImageIdentity();
     // Printed only before the first setup, while the unit is being prepared.
     else if (line == F("SETUPCODE") && !settings.extra.claimed) Serial.println("[SETUPCODE] " + EsgSetupCode::createOrRead());

@@ -2,6 +2,7 @@
 #include "alarm_policy.h"
 #include "device_health.h"
 #include "esg_identity_record.h"
+#include "esg_oscore.h"
 #include "storage_atomic.h"
 #include <set>
 
@@ -162,8 +163,119 @@ static void identityRecord() {
   for (int i = 0; i < 20000; ++i) { for (auto &b : junk) b = uint8_t(rand()); if (i % 2) memcpy(junk, "ESP2", 4); CHECK(!EsgProvisionRecord::parse(junk, rand() % sizeof(junk), 1, 1, v)); }
 }
 
+// ---- Sensor to Buzzer packets -----------------------------------------------------
+static std::vector<uint8_t> bytes(const char *hex) {
+  std::vector<uint8_t> out;
+  for (; *hex; hex += 2) { unsigned v = 0; sscanf(hex, "%2x", &v); out.push_back(uint8_t(v)); }
+  return out;
+}
+static void oscoreVectors() {
+  // RFC 8613, appendix C.1 (keys), C.4 (request) and C.7 (answer).
+  using namespace EsgOscore;
+  const auto secret = bytes("0102030405060708090a0b0c0d0e0f10"), salt = bytes("9e7ca92223786340");
+  const uint8_t server[] = {1}, none[1] = {};
+  uint8_t sender[KeySize], recipient[KeySize], iv[IvSize], nonce[IvSize];
+  expand(secret.data(), secret.size(), salt.data(), salt.size(), none, 0, nullptr, 0, true, sender);
+  expand(secret.data(), secret.size(), salt.data(), salt.size(), server, 1, nullptr, 0, true, recipient);
+  expand(secret.data(), secret.size(), salt.data(), salt.size(), none, 0, nullptr, 0, false, iv);
+  CHECK(!memcmp(sender, bytes("f0910ed7295e6ad4b54fc793154302ff").data(), KeySize));
+  CHECK(!memcmp(recipient, bytes("ffb14e093c94c9cac9471648b4f98710").data(), KeySize));
+  CHECK(!memcmp(iv, bytes("4622d4dd6d944168eefb54987c").data(), IvSize));
+  uint8_t piv[4]; const size_t n = encodePiv(20, piv);
+  nonceFor(iv, none, 0, piv, n, nonce);
+  auto request = bytes("01b3747631"); request.resize(5 + TagSize);
+  CHECK(crypt(true, sender, nonce, none, 0, piv, n, request.data(), 5));
+  CHECK(request == bytes("612f1092f1776f1c1668b3825e"));
+  auto answer = bytes("45ff48656c6c6f20576f726c6421"); answer.resize(14 + TagSize);
+  CHECK(crypt(true, recipient, nonce, none, 0, piv, n, answer.data(), 14));
+  CHECK(answer == bytes("dbaad1e9a7e7b2a813d3c31524378303cdafae119106"));
+  CHECK(crypt(false, recipient, nonce, none, 0, piv, n, answer.data(), 14) && answer[0] == 0x45);
+}
+static void oscoreCommands() {
+  using namespace EsgOscore;
+  uint8_t pair[32], other[32], boot1[ContextSize], boot2[ContextSize];
+  for (int i = 0; i < 32; ++i) { pair[i] = uint8_t(i + 1); other[i] = uint8_t(i + 2); }
+  memset(boot1, 1, sizeof(boot1)); memset(boot2, 2, sizeof(boot2));
+  struct Wire { uint8_t data[MaxPacket]; size_t size = 0; };
+  uint32_t now = 1000;
+  int carriedOut = 0;
+  // Hands a copy to the Buzzer and returns its answer, if any.
+  auto buzzer = [&](Session &s, const Wire &in, const uint8_t *key, const char *expectPath = "trigger") {
+    Wire copy = in, out; String path, query;
+    const auto r = s.receive(key, copy.data, copy.size, now, path, query, out.data, out.size);
+    if (r == Session::Result::Command) { ++carriedOut; CHECK(path == expectPath && query == "duration=5000&event=intrusion"); out.size = s.finish(Changed, "online", out.data); CHECK(out.size); }
+    return out;
+  };
+  uint8_t echo[EchoSize], code = 0; char text[16] = "";
+  auto sensor = [&](Client &c, Wire reply) { return c.receive(reply.data, reply.size, echo, code, text, sizeof(text)); };
+  auto build = [&](Client &c, const uint8_t *e) { Wire w; w.size = c.build("trigger", "duration=5000&event=intrusion", e, w.data, sizeof(w.data)); CHECK(w.size); return w; };
+
+  Client c; c.begin(pair, boot1);
+  Session s;
+  const Wire first = build(c, nullptr);
+  CHECK(Session::addressedTo(pair, first.data, first.size) && !Session::addressedTo(other, first.data, first.size));
+  CHECK(std::string(reinterpret_cast<const char *>(first.data), first.size).find("intrusion") == std::string::npos);
+  // A Sensor the Buzzer has not heard since its start must prove that it is live.
+  const Wire challenge = buzzer(s, first, pair);
+  CHECK(carriedOut == 0 && sensor(c, challenge) == Client::Result::Resend);
+  const Wire second = build(c, echo);
+  const Wire answer = buzzer(s, second, pair);
+  CHECK(carriedOut == 1 && sensor(c, answer) == Client::Result::Done && code == Changed && !strcmp(text, "online"));
+  // The answer was lost: the same packet gets the same answer and does nothing new.
+  const Wire again = buzzer(s, second, pair);
+  CHECK(carriedOut == 1 && again.size == answer.size && !memcmp(again.data, answer.data, answer.size));
+  // From now on one packet is enough.
+  const Wire third = build(c, nullptr);
+  CHECK(sensor(c, buzzer(s, third, pair)) == Client::Result::Done && carriedOut == 2);
+  // Recorded packets do nothing later.
+  CHECK(!buzzer(s, second, pair).size && carriedOut == 2);
+  CHECK(sensor(c, answer) == Client::Result::Ignore);
+  // Nor after the Buzzer has restarted, with or without the old Echo value.
+  Session restarted;
+  for (const Wire &w : {first, second, third}) CHECK(buzzer(restarted, w, pair).size && carriedOut == 2);
+  const Wire fourth = build(c, nullptr);
+  CHECK(sensor(c, buzzer(restarted, fourth, pair)) == Client::Result::Resend);
+  CHECK(sensor(c, buzzer(restarted, build(c, echo), pair)) == Client::Result::Done && carriedOut == 3);
+  CHECK(buzzer(restarted, third, pair).size == 0 && carriedOut == 3);
+  // A restarted Sensor uses new keys; its old packets stay worthless.
+  Client reborn; reborn.begin(pair, boot2);
+  CHECK(sensor(reborn, buzzer(restarted, build(reborn, nullptr), pair)) == Client::Result::Resend);
+  const Wire late = build(reborn, echo);
+  now += EchoLifeMs;                                  // too late: a new value is needed
+  CHECK(sensor(reborn, buzzer(restarted, late, pair)) == Client::Result::Resend && carriedOut == 3);
+  CHECK(sensor(reborn, buzzer(restarted, build(reborn, echo), pair)) == Client::Result::Done && carriedOut == 4);
+  CHECK(buzzer(restarted, fourth, pair).size && carriedOut == 4); // only a challenge
+  // Every changed byte is noticed, on both sides.
+  const Wire good = build(reborn, nullptr);
+  for (size_t i = 0; i < good.size; ++i) {
+    Wire bad = good; bad.data[i] ^= 1;
+    Session probe = restarted;
+    const int before = carriedOut;
+    buzzer(probe, bad, pair);
+    CHECK(carriedOut == before || (i >= 2 && i < 8));   // message ID and token only match answers
+    carriedOut = before;
+  }
+  const Wire proof = buzzer(restarted, good, pair);
+  CHECK(carriedOut == 5);
+  for (size_t i = 0; i < proof.size; ++i) { if (i == 1) continue; Wire bad = proof; bad.data[i] ^= 1; CHECK(sensor(reborn, bad) != Client::Result::Done); }
+  CHECK(sensor(reborn, proof) == Client::Result::Done);
+  // Another pair key, noise and cut packets.
+  Session stranger;
+  CHECK(!buzzer(stranger, good, other).size);
+  for (size_t n = 0; n < good.size; ++n) { Wire cut = good; cut.size = n; Session probe = stranger; buzzer(probe, cut, pair); }
+  for (int i = 0; i < 20000; ++i) {
+    Wire noise = good; noise.size = size_t(rand()) % 80;
+    for (int k = 0; k < 4; ++k) noise.data[rand() % 80] = uint8_t(rand());
+    Wire copy = noise; buzzer(stranger, noise, pair); sensor(reborn, copy);
+  }
+  CHECK(carriedOut == 5);
+  // The longest names still fit.
+  String query("duration=300000&pattern=4&sensorName="); query.append(96, 'x'); query += "&sensorId="; query.append(72, 'x'); query += "&event=intrusion&eid=ffffff-ffffffff-4294967295";
+  Wire big; CHECK(reborn.build("trigger", query.c_str(), echo, big.data, sizeof(big.data)) > 0);
+}
+
 int main() {
-  detection(); distances(); delivery(); storagePowerLoss(); bootPattern(); erase(); safeMode(); identityRecord();
+  detection(); distances(); delivery(); storagePowerLoss(); bootPattern(); erase(); safeMode(); identityRecord(); oscoreVectors(); oscoreCommands();
   printf("%d checks, %d failed\n", checks, failures);
   return failures ? 1 : 0;
 }

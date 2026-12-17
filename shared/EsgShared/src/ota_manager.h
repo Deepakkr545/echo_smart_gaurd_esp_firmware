@@ -62,6 +62,8 @@ struct VersionFloor { char text[24]; };
 static Esg18::AtomicRecord<VersionFloor, 0x45534656UL> versionFloor(
     "/esg-ota-floor", "/esg-ota-floor-stage");
 
+// True from the approval until the upload has ended.
+static bool uploadExpected() { return armed || active; }
 static bool hex64(const String &s) {
   if (s.length() != 64) return false;
   for (unsigned i = 0; i < 64; i++) if (!((s[i] >= '0' && s[i] <= '9') || (s[i] >= 'a' && s[i] <= 'f'))) return false;
@@ -106,45 +108,45 @@ static String hashHex() {
 }
 template<class Server, class Safe, class Auth>
 static void registerRoute(Server &server, Safe safe, Auth auth) {
-  server.on("/esg/maintenance/approval", HTTP_POST, [&server, safe, auth]() {
-    if (!auth() || !safe() || server.args() != 3 || !server.hasArg("sha256") || !server.hasArg("size") || !server.hasArg("version")) { server.send(403, "text/plain", "Maintenance unavailable"); return; }
-    const String command = String("OTAARM:") + server.arg("sha256") + ":" + server.arg("size") + ":" + server.arg("version");
-    if (!authorize(command, FIRMWARE_VERSION, true)) { server.send(400, "text/plain", "Image approval rejected"); return; }
-    server.send(200, "text/plain", "OTA_ARMED");
+  server.on(F("/esg/maintenance/approval"), HTTP_POST, [&server, safe, auth]() {
+    if (!auth() || !safe() || server.args() != 3 || !server.hasArg("sha256") || !server.hasArg("size") || !server.hasArg("version")) { server.send(403, F("text/plain"), F("Maintenance unavailable")); return; }
+    const String command = String(F("OTAARM:")) + server.arg("sha256") + ":" + server.arg("size") + ":" + server.arg("version");
+    if (!authorize(command, FIRMWARE_VERSION, true)) { server.send(400, F("text/plain"), F("Image approval rejected")); return; }
+    server.send(200, F("text/plain"), F("OTA_ARMED"));
   });
-  server.on("/esg/maintenance/reboot", HTTP_POST, [&server, safe, auth]() {
-    if (!auth() || !safe() || !staged) { server.send(403, "text/plain", "Reboot unavailable"); return; }
-    server.send(200, "text/plain", "SIGNED_IMAGE_REBOOTING"); delay(150); ESP.restart();
+  server.on(F("/esg/maintenance/reboot"), HTTP_POST, [&server, safe, auth]() {
+    if (!auth() || !safe() || !staged) { server.send(403, F("text/plain"), F("Reboot unavailable")); return; }
+    server.send(200, F("text/plain"), F("SIGNED_IMAGE_REBOOTING")); delay(150); ESP.restart();
   });
-  server.on("/esg/maintenance/approval", HTTP_GET, [&server, safe, auth]() {
+  server.on(F("/esg/maintenance/approval"), HTTP_GET, [&server, safe, auth]() {
     if (!auth() || !safe() || !armed || active || staged || millis() - opened > 120000UL ||
         server.arg("sha256") != expectedHash || server.arg("size") != String(expectedSize)) {
-      server.send(403, "text/plain", "Wireless approval required"); return;
+      server.send(403, F("text/plain"), F("Wireless approval required")); return;
     }
-    server.send(200, "text/plain", "OTA_ARMED");
+    server.send(200, F("text/plain"), F("OTA_ARMED"));
   });
-  server.on("/esg/maintenance/update", HTTP_POST, [&server, safe, auth]() {
+  server.on(F("/esg/maintenance/update"), HTTP_POST, [&server, safe, auth]() {
     if (!auth() || !safe() || !active || !complete || failed || written != expectedSize ||
         millis() - started > 180000UL || hashHex() != expectedHash ||
         !markerScan.valid() || !Esg09::rsa2048Trailer(imageTail)) {
-      abortUpload(); server.send(403, "text/plain", "Maintenance upload rejected"); return;
+      abortUpload(); server.send(403, F("text/plain"), F("Maintenance upload rejected")); return;
     }
     if (Update.write(imageTail, tailSize) != tailSize) {
-      abortUpload(); server.send(422, "text/plain", "Final image write failed"); return;
+      abortUpload(); server.send(422, F("text/plain"), F("Final image write failed")); return;
     }
     active = false; complete = false;
-    if (!Update.end(false)) { failed = true; server.send(422, "text/plain", "Signed image verification failed"); return; }
+    if (!Update.end(false)) { failed = true; server.send(422, F("text/plain"), F("Signed image verification failed")); return; }
     staged = true;
     EsgHealth::markUpdateInstalled();
     VersionFloor accepted{};
     if (expectedVersion.length() >= sizeof(accepted.text)) {
-      server.send(500, "text/plain", "Image staged; version record invalid"); return;
+      server.send(500, F("text/plain"), F("Image staged; version record invalid")); return;
     }
     expectedVersion.toCharArray(accepted.text, sizeof(accepted.text));
     if (!versionFloor.commit(accepted)) {
-      server.send(500, "text/plain", "Image staged; version record could not be persisted"); return;
+      server.send(500, F("text/plain"), F("Image staged; version record could not be persisted")); return;
     }
-    server.send(200, "text/plain", "SIGNED_IMAGE_STAGED_REBOOT_REQUIRED");
+    server.send(200, F("text/plain"), F("SIGNED_IMAGE_STAGED_REBOOT_REQUIRED"));
   }, [&server, safe, auth]() {
     auto &upload = server.upload();
     if (upload.status == UPLOAD_FILE_START) {

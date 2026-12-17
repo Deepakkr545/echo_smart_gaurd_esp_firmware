@@ -17,9 +17,9 @@
 #include "device_health.h"
 #include "esg_identity_protocol.h"
 #include "esg_identity_store.h"
+#include "esg_oscore.h"
 #include "esg_ota_public_key.h"
 #include "esg_peer_protocol.h"
-#include "family_access.h"
 #include "json_stream.h"
 #include "live_config_guard.h"
 #include "network_recovery.h"
@@ -35,6 +35,8 @@
 #include <Updater.h>
 #include <WiFiClientSecureBearSSL.h>
 #include <WiFiUdp.h>
+#include <memory>
+#include <new>
 #include <time.h>
 
 #define AP_SSID     "ESG-Buzzer"
@@ -43,7 +45,7 @@ constexpr uint32_t ALIVE_SAVE_INTERVAL_MS = 21600000UL; // 6 hours, to limit fla
 constexpr uint32_t BUTTON_QUIET_MS = 60000UL;
 
 static BearSSL::ESP8266WebServerSecure server(443);
-static BearSSL::ServerSessions tlsSessions(6);
+static BearSSL::ServerSessions tlsSessions(4); // two phones, each with the app and its background check
 static BearSSL::PublicKey otaKey;
 static BearSSL::HashSHA256 otaHash;
 static BearSSL::SigningVerifier otaVerifier(&otaKey);
@@ -159,7 +161,7 @@ void serviceSerial() {
     const char c = char(Serial.read());
     if (c != '\n') { if (line.length() < 32) line += c; continue; }
     line.trim();
-    if (line == F("STATUS")) { EsgRuntime::printStatus(); Serial.printf("[STATUS] heap %lu, lowest %lu\n", static_cast<unsigned long>(ESP.getFreeHeap()), static_cast<unsigned long>(EsgHealth::state().minHeap)); }
+    if (line == F("STATUS")) { EsgRuntime::printStatus(); Serial.printf_P(PSTR("[STATUS] heap %lu, lowest %lu\n"), static_cast<unsigned long>(ESP.getFreeHeap()), static_cast<unsigned long>(EsgHealth::state().minHeap)); }
     else if (line == F("OTAIDENTITY")) Serial.println(FPSTR(EsgMaintenance::imageIdentity));
     // Printed only before the first setup, while the unit is being prepared.
     else if (line == F("SETUPCODE") && !cfg.extra.claimed) Serial.println("[SETUPCODE] " + EsgSetupCode::createOrRead());
@@ -177,7 +179,7 @@ void setup() {
   Update.installSignature(&otaHash, &otaVerifier);
   Serial.begin(115200);
   delay(200);
-  Serial.printf("\n[BOOT] Echo Smart Guard Buzzer %s at %u MHz, %s\n", FIRMWARE_VERSION, ESP.getCpuFreqMHz(), ESP.getResetReason().c_str());
+  Serial.printf_P(PSTR("\n[BOOT] Echo Smart Guard Buzzer %s at %u MHz, %s\n"), FIRMWARE_VERSION, ESP.getCpuFreqMHz(), ESP.getResetReason().c_str());
 
   const EsgBoot::Action request = EsgBoot::begin();
   if (request == EsgBoot::Action::Erase) EsgErase::request();
@@ -193,7 +195,7 @@ void setup() {
   registerRoutes();
   EsgPairing::startTls(server, tlsSessions);
   configTime(ESG_GMT_OFFSET_SEC, 0, "pool.ntp.org", "time.nist.gov");
-  Serial.printf("[WEB] Secure server ready, heap %lu\n", static_cast<unsigned long>(ESP.getFreeHeap()));
+  Serial.printf_P(PSTR("[WEB] Secure server ready, heap %lu\n"), static_cast<unsigned long>(ESP.getFreeHeap()));
 }
 
 void loop() {
@@ -203,10 +205,12 @@ void loop() {
   EsgHealth::tick();
   serviceSiren();
   serviceWifi();
+  EsgPairing::sizeBuffers(server, EsgMaintenance::uploadExpected());
   server.handleClient();
   serviceSiren();
   serviceButton();
   answerPeerDiscovery();
+  servicePeerPackets();
   EsgMaintenance::tick(maintenanceAllowed());
   serviceSerial();
   if (EsgHealth::safeMode() || configNeedsRecovery()) { delay(1); return; }

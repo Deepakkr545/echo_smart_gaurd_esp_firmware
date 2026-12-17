@@ -2,16 +2,21 @@
 #include "alarm_policy.h"
 #include "config.h"
 #include "esg_identity_store.h"
+#include "esg_oscore.h"
 #include "esg_peer_protocol.h"
 #include "event_log.h"
 #include "network_recovery.h"
 #include "notify.h"
 #include "web_security.h"
 #include "wifi.h"
-#include <ESP8266HTTPClient.h>
 #include <ESP8266WiFi.h>
-#include <WiFiClientSecureBearSSL.h>
 #include <WiFiUdp.h>
+#if ESG_LEGACY_PEER_HTTPS
+#include <ESP8266HTTPClient.h>
+#include <WiFiClientSecureBearSSL.h>
+#endif
+#include <memory>
+#include <new>
 #include <time.h>
 
 namespace Alarm {
@@ -59,7 +64,7 @@ static void receivePeerAddress() {
         peerRound && Esg07::elapsed(now,peerRoundAt)<4500UL) {
       buffer[count]=0;
       const String packet(buffer);
-      const String message=String("esg-peer-found-v2:")+peerRoundNonce+":"+own.toString()+":"+source.toString();
+      const String message=String(F("esg-peer-found-v2:"))+peerRoundNonce+":"+own.toString()+":"+source.toString();
       int match=-1;
       if (packet.length()==message.length()+65 && packet.startsWith(message+"|")) {
         const String proof=packet.substring(message.length()+1);
@@ -91,7 +96,7 @@ static void receivePeerAddress() {
   if (!EsgPeer::isHex(peerRoundNonce,32)) return;
   peerRound=true; peerRoundAt=now;
   const IPAddress broadcast(addr|~netmask);
-  const String query=String("esg-peer-find-v2:")+peerRoundNonce+":"+own.toString();
+  const String query=String(F("esg-peer-find-v2:"))+peerRoundNonce+":"+own.toString();
   for (size_t i=0;i<EsgRuntime::peerCount();++i) {
     peerHints[i].accepted=false;
     const String proof=EsgPeer::macFor(int(i),query);
@@ -127,7 +132,7 @@ String peerDisplayAddress(const String &value) {
 }
 
 // ---- One authenticated exchange with a Buzzer --------------------------------
-enum class Reply : uint8_t { NoAnswer, Ok, Paused, Stopped, Refused };
+enum class Reply : uint8_t { NoAnswer, Ok, Busy, Paused, Stopped, Refused }; // Busy: a test during an alarm
 static BuzzerState lastPeerState = BuzzerState::Unknown; // from the last Ok reply
 
 static String urlEncode(const String &value) {
@@ -141,24 +146,73 @@ static String urlEncode(const String &value) {
   return out;
 }
 
-static Reply sendRemote(const String &target, const String &path, uint32_t timeoutMs) {
-  receivePeerAddress();
-  const int index = peerIndex(peerLabelForAddress(target));
-  if (index < 0 || index >= MAX_BUZZER_UNITS) return Reply::NoAnswer;
-  const auto *peer = EsgRuntime::peer(index);
-  if (!peer->tlsKey || !EsgConnectivity::hasLease() || EsgDirect::probing()) return Reply::NoAnswer;
-
-  IPAddress destination;
-  if (EsgDirect::active()) {
-    if (!EsgDirect::linked(peer->key)) return Reply::NoAnswer;
-    destination = WiFi.gatewayIP();
-  } else {
-    // An address that answered in the last five minutes is still worth trying:
-    // the pinned key below rejects any other device.
-    const auto &hint = peerHints[index];
-    if (!hint.valid || Esg07::elapsed(millis(), hint.learned) >= 300000UL) return Reply::NoAnswer;
-    destination = hint.address;
+// Waits for the answer and repeats the same packet while it is missing. The
+// Buzzer carries a repeated packet out only once.
+static Reply sendPacket(int index, const IPAddress &destination, const String &path, uint32_t timeoutMs) {
+  static std::unique_ptr<EsgOscore::Client> clients[MAX_BUZZER_UNITS]; // only for linked Buzzers
+  static uint8_t context[EsgOscore::ContextSize]; // random for each start; the radio is on by now
+  static bool haveContext = false;
+  if (!haveContext) { ESP.random(context, sizeof(context)); haveContext = true; }
+  if (!clients[index]) {
+    clients[index].reset(new (std::nothrow) EsgOscore::Client());
+    if (!clients[index]) return Reply::NoAnswer;
+    clients[index]->begin(EsgRuntime::peer(index)->key, context);
   }
+  EsgOscore::Client &client = *clients[index];
+
+  const int question = path.indexOf('?');
+  const String name = path.substring(1, question < 0 ? path.length() : question);
+  const String query = question < 0 ? String() : path.substring(question + 1);
+  uint8_t packet[EsgOscore::MaxPacket];
+  size_t size = client.build(name.c_str(), query.c_str(), nullptr, packet, sizeof(packet));
+  WiFiUDP link;
+  if (!size || !link.begin(42176)) return Reply::NoAnswer;
+
+  const uint32_t started = millis();
+  uint32_t sentAt = started, gap = 0; // gap 0: send now
+  uint8_t challenges = 0, code = 0;
+  char text[16];
+  bool answered = false;
+  while (!answered && uint32_t(millis() - started) < timeoutMs) {
+    if (!gap || uint32_t(millis() - sentAt) >= gap) {
+      if (link.beginPacket(destination, EsgOscore::Port)) { link.write(packet, size); link.endPacket(); }
+      sentAt = millis();
+      gap = !gap ? 150 : gap < 800 ? gap * 2 : gap;
+    }
+    delay(2);
+    const int received = link.parsePacket();
+    if (received <= 0) continue;
+    uint8_t reply[EsgOscore::MaxReply], echo[EsgOscore::EchoSize];
+    if (received > int(sizeof(reply)) || link.remoteIP() != destination || link.remotePort() != EsgOscore::Port) {
+      while (link.available()) link.read();
+      continue;
+    }
+    if (link.read(reply, received) != received) continue;
+    switch (client.receive(reply, size_t(received), echo, code, text, sizeof(text))) {
+      case EsgOscore::Client::Result::Done: answered = true; break;
+      case EsgOscore::Client::Result::Resend:
+        // The Buzzer asks for proof that this command is new.
+        if (++challenges > 3) break;
+        size = client.build(name.c_str(), query.c_str(), echo, packet, sizeof(packet));
+        if (!size) { link.stop(); return Reply::NoAnswer; }
+        gap = 0;
+        break;
+      default: break;
+    }
+  }
+  link.stop();
+  if (!answered) return Reply::NoAnswer;
+  if (code == EsgOscore::Changed) {
+    lastPeerState = !strcmp(text, "paused") ? BuzzerState::Paused : !strcmp(text, "stopped") ? BuzzerState::Stopped : BuzzerState::Online;
+    return Reply::Ok;
+  }
+  if (code != EsgOscore::Conflict) return Reply::Refused;
+  return !strcmp(text, "stopped") ? Reply::Stopped : !strcmp(text, "paused") ? Reply::Paused : Reply::Busy;
+}
+
+#if ESG_LEGACY_PEER_HTTPS
+// The same command for a Buzzer up to firmware 1.4.0.
+static Reply sendHttps(int index, const IPAddress &destination, const String &path, uint32_t timeoutMs) {
   const String request = EsgPeer::canonical(path), clientNonce = EsgPeer::nonce();
   const String proof = EsgPeer::macFor(index, "challenge:" + clientNonce);
   if (!request.length() || request.length() > 768 || !EsgPeer::isHex(proof, 64)) return Reply::NoAnswer;
@@ -166,12 +220,12 @@ static Reply sendRemote(const String &target, const String &path, uint32_t timeo
     Serial.println(F("[ALARM] Waiting for free memory")); return Reply::NoAnswer;
   }
 
-  static BearSSL::Session sessions[MAX_BUZZER_UNITS]; // makes the next connection much faster
+  const auto key = EsgRuntime::peerPublicKey(size_t(index));
+  if (!key) return Reply::NoAnswer;
   BearSSL::WiFiClientSecure client;
-  client.setSession(&sessions[index]);
   client.setBufferSizes(2048, 1024); // a Buzzer sends records of at most 1 KB
   if (!client.setSSLVersion(BR_TLS12, BR_TLS12)) return Reply::NoAnswer;
-  client.setKnownKey(peer->tlsKey);
+  client.setKnownKey(key.get());
   client.setTimeout(timeoutMs);
   HTTPClient http;
   http.setReuse(true);
@@ -205,15 +259,54 @@ static Reply sendRemote(const String &target, const String &path, uint32_t timeo
   // The connection is pinned to this Buzzer, so its refusal can be believed.
   return code == 423 ? Reply::Stopped : code == 409 ? Reply::Paused : code > 0 ? Reply::Refused : Reply::NoAnswer;
 }
+#endif
+
+static Link links[MAX_BUZZER_UNITS]; // how each linked Buzzer answered last
+Link linkOf(const String &label) { const int i = peerIndex(label); return i < 0 || i >= MAX_BUZZER_UNITS ? Link::Unknown : links[i]; }
+
+// check: the regular check, which also finds out that an old Buzzer was updated.
+static Reply sendRemote(const String &target, const String &path, uint32_t timeoutMs, bool check) {
+  receivePeerAddress();
+  const int index = peerIndex(peerLabelForAddress(target));
+  if (index < 0 || index >= MAX_BUZZER_UNITS) return Reply::NoAnswer;
+  if (!EsgConnectivity::hasLease() || EsgDirect::probing()) return Reply::NoAnswer;
+  IPAddress destination;
+  if (EsgDirect::active()) {
+    if (!EsgDirect::linked(EsgRuntime::peer(index)->key)) return Reply::NoAnswer;
+    destination = WiFi.gatewayIP();
+  } else {
+    // An address that answered in the last five minutes is still worth trying:
+    // no other device has the pair key.
+    const auto &hint = peerHints[index];
+    if (!hint.valid || Esg07::elapsed(millis(), hint.learned) >= 300000UL) return Reply::NoAnswer;
+    destination = hint.address;
+  }
+#if ESG_LEGACY_PEER_HTTPS
+  // A Buzzer that has answered a packet since the start never needs HTTPS.
+  // Sending both ways is safe: the event ID makes it sound only once.
+  const bool oldFirst = links[index] == Link::Https && !check;
+  if (oldFirst) { const Reply r = sendHttps(index, destination, path, timeoutMs); if (r != Reply::NoAnswer) return r; }
+  const uint32_t wait = links[index] == Link::Packet ? timeoutMs : links[index] == Link::Https ? 500UL : 1000UL;
+#else
+  (void)check;
+  const uint32_t wait = timeoutMs;
+#endif
+  Reply r = sendPacket(index, destination, path, wait);
+  if (r != Reply::NoAnswer) { links[index] = Link::Packet; return r; }
+#if ESG_LEGACY_PEER_HTTPS
+  if (links[index] != Link::Packet && !oldFirst) {
+    r = sendHttps(index, destination, path, timeoutMs);
+    if (r != Reply::NoAnswer) links[index] = Link::Https;
+  }
+#endif
+  return r;
+}
 
 // ---- State of each linked Buzzer ---------------------------------------------
-struct Session { uint32_t from, to; };
 struct SlotInfo {
   String label;
   BuzzerState state = BuzzerState::Unknown;
   uint32_t seenAt = 0, connectedSince = 0;
-  Session history[2] = {};
-  uint8_t sessions = 0;
 };
 static SlotInfo slots[MAX_BUZZER_UNITS];
 static bool reachable(BuzzerState s) { return s == BuzzerState::Online || s == BuzzerState::Paused || s == BuzzerState::Stopped; }
@@ -225,7 +318,6 @@ static void setState(int i, BuzzerState next) {
   const uint32_t epoch = now > 100000 ? uint32_t(now) : 0;
   if (is && !was) s.connectedSince = epoch;
   if (!is && was) {
-    if (s.connectedSince && epoch) { s.history[s.sessions % 2] = {s.connectedSince, epoch}; s.sessions = s.sessions < 250 ? s.sessions + 1 : 2 + (s.sessions + 1) % 2; }
     s.connectedSince = 0;
   }
   if (is) s.seenAt = millis();
@@ -255,7 +347,7 @@ static void refreshSlots(const Settings &settings) {
   }
 }
 static void learn(int i, Reply reply) {
-  setState(i, reply == Reply::Ok ? lastPeerState : reply == Reply::Paused ? BuzzerState::Paused :
+  setState(i, reply == Reply::Ok ? lastPeerState : reply == Reply::Busy ? BuzzerState::Online : reply == Reply::Paused ? BuzzerState::Paused :
       reply == Reply::Stopped ? BuzzerState::Stopped : BuzzerState::Offline);
 }
 
@@ -275,12 +367,6 @@ bool isBuzzerReachable() {
   return false;
 }
 uint32_t getBuzzerConnectedSince(int i) { return i < 0 || i >= MAX_BUZZER_UNITS ? 0 : slots[i].connectedSince; }
-void getBuzzerHistory(int i, int n, uint32_t &connectEpoch, uint32_t &disconnectEpoch) {
-  connectEpoch = disconnectEpoch = 0;
-  if (i < 0 || i >= MAX_BUZZER_UNITS || n < 0 || n >= 2 || n >= slots[i].sessions) return;
-  const Session &s = slots[i].history[(slots[i].sessions - 1 - n) % 2];
-  connectEpoch = s.from; disconnectEpoch = s.to;
-}
 
 // ---- Delivery ----------------------------------------------------------------
 enum class Progress : uint8_t { Waiting, Done, Blocked };
@@ -345,7 +431,7 @@ static void finishDelivery() {
     Notify::sendTextMessage(String("⚠️ ") + String(blocked) + " Buzzer(s) did not sound because they are paused or in Emergency Stop.", true, true);
   else if (!acknowledged && (current.kind == Kind::Intrusion || current.kind == Kind::Panic))
     Notify::sendTextMessage(F("⚠️ The alarm was raised but no Buzzer confirmed it. Check the Buzzer now."), true, true);
-  Serial.printf("[ALARM] %d of %d Buzzers confirmed\n", acknowledged, targets);
+  Serial.printf_P(PSTR("[ALARM] %d of %d Buzzers confirmed\n"), acknowledged, targets);
   current = Delivery();
   Esg06::broadcastStateHint();
 }
@@ -393,11 +479,11 @@ void update(const Settings &settings, bool automaticAllowed) {
     }
     directWaiting = false;
   }
-  const Reply reply = sendRemote(String(settings.buzzerIps[i]), current.path, 3500);
+  const Reply reply = sendRemote(String(settings.buzzerIps[i]), current.path, 3000, false);
   cursor = i + 1;
   learn(i, reply);
   if (reply == Reply::Ok) { progress[i] = Progress::Done; ++acknowledged; }
-  else if (reply == Reply::Paused || reply == Reply::Stopped) progress[i] = Progress::Blocked;
+  else if (reply == Reply::Busy || reply == Reply::Paused || reply == Reply::Stopped) progress[i] = Progress::Blocked;
   else nextAttemptAt[i] = millis() + EsgDeliveryPolicy::retryDelay(++attempts[i]);
 }
 
@@ -459,7 +545,7 @@ void checkHeartbeat(const Settings &settings) {
       "&longPattern=" + String(settings.longTermBuzzerPattern) + "&longSec=" + String(settings.longTermBuzzerDurationSec) +
       "&thresholdSec=" + String(settings.sustainedThresholdSec) + "&ttl=" + String(stateLifetime(count) / 1000UL);
   const bool wasReachable = reachable(slots[i].state), known = slots[i].state != BuzzerState::Unknown;
-  const Reply reply = sendRemote(label, path, 2500);
+  const Reply reply = sendRemote(label, path, 2000, true);
   // One missed check is not an outage; refreshSlots() decides after three.
   if (reply == Reply::NoAnswer || reply == Reply::Refused) {
     if (!known) setState(i, BuzzerState::Offline);

@@ -2,6 +2,7 @@
 #include <Arduino.h>
 #include <bearssl/bearssl.h>
 #include "esg_identity_store.h"
+#include "esg_version.h"
 
 namespace EsgPeer {
 inline String hex(const uint8_t *bytes, size_t size) {
@@ -77,6 +78,20 @@ inline bool decode(const String &s, String &out) {
   }
   return true;
 }
+// Value of one argument in "a=1&b=2"; empty when it is missing.
+inline String queryValue(const String &query, const char *name) {
+  const String wanted = String(name) + "=";
+  for (size_t start = 0; start < query.length();) {
+    int end = query.indexOf('&', start);
+    if (end < 0) end = query.length();
+    String value;
+    if (query.substring(start, end).startsWith(wanted))
+      return decode(query.substring(start + wanted.length(), end), value) ? value : String();
+    start = end + 1;
+  }
+  return String();
+}
+#if ESG_LEGACY_PEER_HTTPS
 inline String canonical(const String &path) {
   int question = path.indexOf('?');
   String out = field(question < 0 ? path : path.substring(0, question));
@@ -94,4 +109,5 @@ inline String canonical(const String &path) {
   }
   return out;
 }
+#endif
 } // namespace EsgPeer

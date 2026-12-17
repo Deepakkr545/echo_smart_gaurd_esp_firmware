@@ -107,6 +107,10 @@ static void writeBuzzers(JsonStream &j) {
   list(F("buzzerIps"), [](JsonStream &o, int i) { o.text(nullptr, Alarm::peerDisplayAddress(String(settings.buzzerIps[i]))); });
   list(F("buzzerReachableList"), [](JsonStream &o, int i) { o.flag(nullptr, Alarm::isBuzzerSlotReachable(i)); });
   list(F("buzzerStates"), [](JsonStream &o, int i) { o.text(nullptr, String(Alarm::buzzerStateName(i))); });
+  list(F("buzzerLinks"), [](JsonStream &o, int i) {
+    const auto link = Alarm::linkOf(String(settings.buzzerIps[i]));
+    o.text(nullptr, String(link == Alarm::Link::Packet ? F("packet") : link == Alarm::Link::Https ? F("https") : F("unknown")));
+  });
   list(F("buzzerConnectedSince"), [](JsonStream &o, int i) { o.number(nullptr, Alarm::getBuzzerConnectedSince(i)); });
   j.openArray(F("peers"));
   for (size_t i = 0; i < EsgRuntime::peerCount(); ++i) {

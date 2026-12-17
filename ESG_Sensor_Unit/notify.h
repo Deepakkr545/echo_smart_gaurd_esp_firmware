@@ -27,7 +27,6 @@ namespace Notify {
 
   bool isConfigured();
   uint32_t getTotalSent();
-  unsigned long getLastAlertMillis();     // 0 if none this session
   uint32_t getLastAlertEpoch();           // real NTP timestamp, 0 if unknown
 }
 #endif

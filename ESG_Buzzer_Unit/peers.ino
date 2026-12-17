@@ -1,12 +1,30 @@
 // Commands from linked Sensors.
 //
-// A Sensor first asks for a one-time challenge and then signs its command with
-// the pair key. The answer is signed too, so both sides know who they talk to
-// and an old command cannot be repeated.
+// They arrive as one small encrypted packet (esg_oscore.h) and are answered the
+// same way. Sensors up to firmware 1.4.0 use HTTPS with a one-time challenge. That
+// part is inside ESG_LEGACY_PEER_HTTPS (esg_version.h).
 
+struct PeerCommand {
+  int key = -1;          // which Sensor sent it
+  IPAddress from;
+  bool packet = false;   // false: HTTPS from an older Sensor
+  String query;          // arguments of a packet
+  uint8_t code = 0;      // answer to a packet
+  const char *text = "";
+};
+static PeerCommand command;
+
+String peerArg(const char *name) {
+#if ESG_LEGACY_PEER_HTTPS
+  if (!command.packet) return server.arg(name);
+#endif
+  return EsgPeer::queryValue(command.query, name);
+}
+
+#if ESG_LEGACY_PEER_HTTPS
+// ---- Older Sensors: HTTPS ----------------------------------------------------------
 struct ChallengeSlot { String nonce; uint32_t issued = 0; int key = -1; };
 static ChallengeSlot challenges[MAX_SENSORS];
-static int commandKey = -1; // which Sensor sent the command being handled
 static String commandAck;
 
 void peerChallenge() {
@@ -20,7 +38,7 @@ void peerChallenge() {
 
 bool peerCommandAllowed() {
   commandAck = "";
-  commandKey = -1;
+  command = PeerCommand();
   const String nonce = server.header("X-ESG-Nonce");
   ChallengeSlot *slot = nullptr;
   for (auto &c : challenges) if (c.nonce.length() == 32 && uint32_t(millis() - c.issued) <= 8000UL && EsgPeer::equal(nonce, c.nonce, 32)) slot = &c;
@@ -31,45 +49,65 @@ bool peerCommandAllowed() {
     server.send(403, F("text/plain"), F("Peer command authentication failed")); return false;
   }
   slot->nonce = ""; // used up before anything happens
-  commandKey = slot->key;
-  commandAck = EsgPeer::macFor(commandKey, "ack:" + nonce + ":" + request + ":200");
+  command.key = slot->key;
+  command.from = server.client().remoteIP();
+  commandAck = EsgPeer::macFor(command.key, "ack:" + nonce + ":" + request + ":200");
   return true;
 }
+#endif
+
+// ---- Answers ---------------------------------------------------------------------------
 // The state lets the Sensor tell "paused" from "switched off".
 void peerOk() {
+  if (command.packet) {
+    command.code = EsgOscore::Changed;
+    command.text = siren.estop ? "stopped" : cfg.buzzerPaused ? "paused" : "online";
+    return;
+  }
+#if ESG_LEGACY_PEER_HTTPS
   server.sendHeader(F("X-ESG-Ack"), commandAck);
   server.sendHeader(F("X-ESG-State"), siren.estop ? F("stopped") : cfg.buzzerPaused ? F("paused") : F("online"));
   server.send(200, F("text/plain"), F("OK"));
+#endif
+}
+void peerRefuse(const char *state, int httpCode) {
+  if (command.packet) { command.code = EsgOscore::Conflict; command.text = state; return; }
+#if ESG_LEGACY_PEER_HTTPS
+  server.send(httpCode, F("text/plain"), state);
+#endif
 }
 bool peerBlocked(bool panic) {
-  if (siren.estop) { server.send(423, F("text/plain"), F("Emergency Stop is on")); return true; }
-  if (cfg.buzzerPaused) { server.send(409, F("text/plain"), F("Buzzer is paused")); return true; }
-  if (siren.quietUntil && !panic) { server.send(423, F("text/plain"), F("Silenced with the button")); return true; }
+  if (siren.estop) { peerRefuse("stopped", 423); return true; }
+  if (cfg.buzzerPaused) { peerRefuse("paused", 409); return true; }
+  if (siren.quietUntil && !panic) { peerRefuse("stopped", 423); return true; } // silenced with the button
   return false;
 }
+
+// ---- Commands --------------------------------------------------------------------------
 void noteSensor() {
-  SensorInfo &s = sensors[commandKey];
-  s.address = server.client().remoteIP();
+  SensorInfo &s = sensors[command.key];
+  s.address = command.from;
   s.seen = true; s.seenAt = millis();
-  const bool announce = server.hasArg("name");
-  const String name = server.arg(announce ? "name" : "sensorName"), id = server.arg(announce ? "id" : "sensorId");
+  s.oldLink = !command.packet;
+  String name = peerArg("name"), id = peerArg("id"); // in the regular check
+  if (!name.length()) { name = peerArg("sensorName"); id = peerArg("sensorId"); } // in an alarm
   if (name.length()) s.name = name.substring(0, 48);
   if (id.length()) s.id = id.substring(0, 32);
 }
 bool sensorOnline(int i) { return sensors[i].seen && uint32_t(millis() - sensors[i].seenAt) < sensors[i].ttlMs; }
 uint32_t durationArg(uint32_t fallback, uint32_t maximum) {
-  const long v = server.arg("duration").toInt();
+  const long v = peerArg("duration").toInt();
   return v > 0 && uint32_t(v) <= maximum ? uint32_t(v) : fallback;
 }
-int patternArg(int fallback) { const long v = server.arg("pattern").toInt(); return v >= 1 && v <= 4 ? int(v) : fallback; }
+int patternArg(int fallback) { const long v = peerArg("pattern").toInt(); return v >= 1 && v <= 4 ? int(v) : fallback; }
 
 // The Sensor repeats a command when the answer was lost. Sound it only once.
 bool alreadyHandled() {
   static String recent[6];
   static uint8_t next = 0;
-  const String id = server.arg("eid");
+  const String id = peerArg("eid");
   if (!id.length()) return false;
-  const String key = String(commandKey) + ":" + id;
+  const String key = String(command.key) + ":" + id;
   for (const auto &r : recent) if (r == key) return true;
   recent[next] = key;
   next = (next + 1) % 6;
@@ -77,9 +115,9 @@ bool alreadyHandled() {
 }
 
 void soundFor(uint32_t fallbackMs, int fallbackPattern) {
-  const String kind = server.arg("event");
+  const String kind = peerArg("event");
   const bool panic = kind == "panic", test = kind == "test";
-  if (test && siren.active && siren.real) { server.send(409, F("text/plain"), F("An alarm is in progress")); return; }
+  if (test && siren.active && siren.real) { peerRefuse("busy", 409); return; }
   if (peerBlocked(panic)) return;
   noteSensor();
   if (alreadyHandled()) { peerOk(); return; }
@@ -99,43 +137,79 @@ void soundFor(uint32_t fallbackMs, int fallbackPattern) {
   Esg06::broadcastStateHint();
   if (test) return;
   const time_t now = time(nullptr);
-  callers[nextCaller] = CallerInfo{uint8_t(commandKey), now > 100000 ? uint32_t(now) : 0, true};
+  callers[nextCaller] = CallerInfo{uint8_t(command.key), now > 100000 ? uint32_t(now) : 0, true};
   nextCaller = (nextCaller + 1) % 5;
-  const SensorInfo &s = sensors[commandKey];
+  const SensorInfo &s = sensors[command.key];
   sendTelegram((panic ? String(F("🆘 Panic siren\n\nFrom: ")) : String(F("🚨 The siren is sounding\n\nFrom: "))) + (s.name.length() ? s.name : String(F("a linked Sensor"))));
 }
-void peerTrigger() { if (peerCommandAllowed()) soundFor(5000, 1); }
-void peerPulse() { if (peerCommandAllowed()) soundFor(10000, 2); }
-
-void startTest() {
-  startSiren(patternArg(1), durationArg(5000, 5000), "test");
+void startTest(int pattern, uint32_t durationMs) {
+  startSiren(pattern, durationMs, "test");
   Esg06::broadcastStateHint();
 }
 void peerTest() {
-  if (!peerCommandAllowed()) return;
-  if (siren.active && siren.real) { server.send(409, F("text/plain"), F("An alarm is in progress")); return; }
+  if (siren.active && siren.real) { peerRefuse("busy", 409); return; }
   if (peerBlocked(false)) return;
   noteSensor();
-  if (!alreadyHandled()) startTest();
+  if (!alreadyHandled()) startTest(patternArg(1), durationArg(5000, 5000));
   peerOk();
 }
 void peerStop() {
-  if (!peerCommandAllowed()) return;
   noteSensor();
   stopSiren();
   peerOk();
   Esg06::broadcastStateHint();
 }
 void peerAnnounce() {
-  if (!peerCommandAllowed()) return;
   noteSensor();
-  SensorInfo &s = sensors[commandKey];
-  s.shortPattern = server.arg("shortPattern").toInt();
-  s.shortSec = server.arg("shortSec").toInt();
-  s.longPattern = server.arg("longPattern").toInt();
-  s.longSec = server.arg("longSec").toInt();
-  s.thresholdSec = server.arg("thresholdSec").toInt();
-  const long ttl = server.arg("ttl").toInt(); // the Sensor knows how often it calls
+  SensorInfo &s = sensors[command.key];
+  s.shortPattern = peerArg("shortPattern").toInt();
+  s.shortSec = peerArg("shortSec").toInt();
+  s.longPattern = peerArg("longPattern").toInt();
+  s.longSec = peerArg("longSec").toInt();
+  s.thresholdSec = peerArg("thresholdSec").toInt();
+  const long ttl = peerArg("ttl").toInt(); // the Sensor knows how often it calls
   s.ttlMs = ttl >= 60 && ttl <= 1800 ? uint32_t(ttl) * 1000UL : 400000UL;
   peerOk();
+}
+bool runPeerCommand(const String &path) {
+  if (path == "trigger") soundFor(5000, 1);
+  else if (path == "pulse") soundFor(10000, 2);
+  else if (path == "test") peerTest();
+  else if (path == "stop") peerStop();
+  else if (path == "announce") peerAnnounce();
+  else return false;
+  return true;
+}
+
+void servicePeerPackets() {
+  static WiFiUDP link;
+  static bool open = false;
+  static std::unique_ptr<EsgOscore::Session> sessions[MAX_SENSORS];
+  if (setupMode) { if (open) link.stop(); open = false; return; }
+  if (!open && !(open = link.begin(EsgOscore::Port) != 0)) return;
+  for (uint8_t n = 0; n < 4; ++n) { // a flood must not hold up the siren or the app
+    const int size = link.parsePacket();
+    if (size <= 0) return;
+    uint8_t packet[EsgOscore::MaxPacket];
+    if (size > int(sizeof(packet)) || link.read(packet, size) != size) { while (link.available()) link.read(); continue; }
+    for (int key = 0; key < int(EsgPeer::keyCount()) && key < MAX_SENSORS; ++key) {
+      const uint8_t *secret = EsgPeer::keyAt(key);
+      if (!EsgOscore::Session::addressedTo(secret, packet, size_t(size))) continue;
+      if (!sessions[key]) sessions[key].reset(new (std::nothrow) EsgOscore::Session());
+      if (!sessions[key]) break;
+      command = PeerCommand();
+      command.key = key; command.packet = true; command.from = link.remoteIP();
+      const uint16_t port = link.remotePort();
+      String path;
+      uint8_t reply[EsgOscore::MaxReply];
+      size_t replySize = 0;
+      const auto result = sessions[key]->receive(secret, packet, size_t(size), millis(), path, command.query, reply, replySize);
+      if (result == EsgOscore::Session::Result::Command) {
+        if (!runPeerCommand(path)) command.code = 0x84; // 4.04
+        replySize = sessions[key]->finish(command.code, command.text, reply);
+      }
+      if (replySize && link.beginPacket(command.from, port)) { link.write(reply, replySize); link.endPacket(); }
+      break;
+    }
+  }
 }

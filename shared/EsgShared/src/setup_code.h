@@ -68,7 +68,7 @@ inline String proof(const char *side, const String &epoch) {
   Record r{};
   if (!read(r) || !EsgRuntime::ready()) return String();
   return EsgIdentity::signWith(reinterpret_cast<const uint8_t *>(r.code), Length,
-      String("esg-setup-code-v1:") + side + ":" + epoch + ":" + EsgRuntime::certificateFingerprint());
+      String(F("esg-setup-code-v1:")) + side + ":" + epoch + ":" + EsgRuntime::certificateFingerprint());
 }
 // USB only, while the maker prepares the unit. Prints the existing code if there is one.
 inline String createOrRead() {

@@ -3,7 +3,6 @@
 #include "alarm_policy.h"
 #include "calibration.h"
 #include "config.h"
-#include "family_access.h"
 #include "live_config_guard.h"
 #include "notify.h"
 #include "state.h"
@@ -17,7 +16,7 @@ namespace Web {
 extern BearSSL::ESP8266WebServerSecure server;
 
 bool ownerAllowed();  // owner login; answers the request itself when refused
-bool memberAllowed(); // owner, or a family phone on the home network
+bool memberAllowed();
 bool isOwner();
 
 void reply(int code, const __FlashStringHelper *text);

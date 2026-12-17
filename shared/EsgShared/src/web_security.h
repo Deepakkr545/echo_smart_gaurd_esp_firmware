@@ -1,5 +1,6 @@
 #pragma once
 #include <Arduino.h>
+#include <ESP8266WebServer.h>
 #include <ESP8266WiFi.h>
 #include <WiFiUdp.h>
 
@@ -77,6 +78,9 @@ inline void passed(uint32_t ip) { if (Slot *s = slotFor(ip, false)) *s = Slot();
 template<class Server, class Check> bool require(Server &server, Check valid) {
   const uint32_t ip = static_cast<uint32_t>(server.client().remoteIP());
   if (blocked(ip)) {
+    const bool emergency = server.method() == HTTP_POST &&
+        (server.uri() == "/stop" || server.uri() == "/estop/on");
+    if (emergency && valid()) { passed(ip); return true; }
     server.sendHeader(F("Retry-After"), F("60"));
     server.send(429, F("text/plain"), F("Too many wrong logins; wait and try again"));
     return false;
