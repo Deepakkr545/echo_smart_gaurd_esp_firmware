@@ -1,4 +1,5 @@
 #include "device_health.h"
+#include "mode_sync.h"
 #include "esg_identity_protocol.h"
 #include "event_log.h"
 #include "json_stream.h"
@@ -25,6 +26,8 @@ static void writeDevice(JsonStream &j) {
   j.number(F("freeHeapBytes"), ESP.getFreeHeap());
   j.number(F("minFreeHeapBytes"), EsgHealth::state().minHeap);
   j.number(F("minMaxBlockBytes"), EsgHealth::state().minBlock);
+  j.number(F("restartsSincePowerOn"), EsgHealth::restartsSincePowerOn());
+  j.text(F("lastCrash"), EsgHealth::lastCrash());
 }
 static void writeProtection(JsonStream &j) {
   j.flag(F("armed"), device.armed);
@@ -32,6 +35,7 @@ static void writeProtection(JsonStream &j) {
   j.flag(F("watching"), device.watching());
   j.number(F("exitRemainingSec"), device.exitRemainingSec());
   j.text(F("currentMode"), settings.currentMode);
+  j.number(F("modeRev"), EsgMode::current().rev); // mode sync (mode_sync.h)
   j.flag(F("testMode"), Notify::isTestMode());
   j.flag(F("nightMode"), settings.nightMode);
   j.number(F("nightStartHour"), settings.nightStartHour);

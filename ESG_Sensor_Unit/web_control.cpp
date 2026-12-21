@@ -1,5 +1,6 @@
 #include "device_health.h"
 #include "web_internal.h"
+#include "mode_sync.h"
 #include <time.h>
 
 // Everyday actions: arm, modes, alarm, calibration, restart and erase.
@@ -17,23 +18,27 @@ static void okSaved(bool saved) {
   saved ? ok() : reply(200, F("OK; not saved yet, the old state may return after a restart"));
 }
 
-static void applyMode() {
-  if (!onlyArgs({"value"}, 1)) return;
-  const String mode = server.arg("value");
+// Puts a mode in force. Returns 0, or the HTTP code of a refusal with its text.
+static int setMode(const String &mode, const __FlashStringHelper *&refusal, bool &saved) {
   const bool home = mode == "home", test = mode == "test", arming = mode == "red_alert" || test;
-  if (!arming && !home && mode != "off") { reply(400, F("Unknown mode")); return; }
+  if (!arming && !home && mode != "off") { refusal = F("Unknown mode"); return 400; }
+  if (arming && Calibration::isRunning()) { refusal = F("Calibration is running; wait before arming"); return 409; }
+  if (arming && !device.calibrated()) { refusal = F("Calibrate the Sensor before arming"); return 409; }
   const bool changed = mode != settings.currentMode;
-  if (arming && Calibration::isRunning()) { reply(409, F("Calibration is running; wait before arming")); return; }
-  if (arming && !device.calibrated()) { reply(409, F("Calibrate the Sensor before arming")); return; }
   auto edit = [&]() {
     settings.armed = arming;
     settings.nightMode = home;
     if (mode != "off") settings.alarmEnabled = true;
     mode.toCharArray(settings.currentMode, sizeof(settings.currentMode));
   };
-  bool saved = true;
-  if (arming || home) { if (!saveSettings(edit)) return; }
-  else { edit(); saved = Storage::save(settings); } // switching off must always work
+  saved = true;
+  if (arming || home) { // as saveSettings(), without its reply
+    Esg17::LiveConfigGuard<Settings> guard(settings);
+    if (!guard.ready()) { refusal = F("Not enough memory; nothing changed"); return 503; }
+    edit();
+    if (!Storage::save(settings)) { refusal = F("Could not save; nothing changed"); return 503; }
+    guard.commit();
+  } else { edit(); saved = Storage::save(settings); } // switching off must always work
   const bool wasArmed = device.armed;
   device.armed = arming; device.armedByNightMode = device.nightGuess = device.nightDisarmed = false;
   device.entryUntil = 0; device.announceExitEnd = false;
@@ -41,9 +46,33 @@ static void applyMode() {
   else if (!wasArmed && settings.exitDelaySec) device.exitUntil = Esg06::deadline(millis(), uint32_t(settings.exitDelaySec) * 1000UL);
   Notify::setTestMode(test);
   if (arming || home) Alarm::announceNow(); // the Buzzers may just have been switched on
-  okSaved(saved);
   if (changed) Notify::sendTextMessage(String(F("🔁 ")) + String(mode == "off" ? "Off" : home ? "Home" : test ? "Test" : "Red Alert") + F(" mode is on") +
       (home && !device.calibrated() ? F("\n\n⚠️ The Sensor is not calibrated. Until then it does not arm.") : F("")));
+  return 0;
+}
+
+static void applyMode() {
+  if (!onlyArgs({"value", "rev"}, 1)) return;
+  const String mode = server.arg("value");
+  // "rev": the app repeats an earlier change for a unit that missed it. Refused
+  // when a newer mode is in force, which then stays.
+  const uint32_t rev = server.hasArg("rev") ? uint32_t(strtoul(server.arg("rev").c_str(), nullptr, 10)) : 0;
+  if (server.hasArg("rev") && (!rev || rev < EsgMode::current().rev)) { reply(409, F("A newer mode is in force")); return; }
+  const __FlashStringHelper *refusal = nullptr;
+  bool saved = true;
+  if (const int code = setMode(mode, refusal, saved)) { reply(code, refusal); return; }
+  EsgMode::stampLocal(settings.currentMode, rev, settings.deviceId);
+  okSaved(saved);
+}
+
+void Control::applyPeerMode(const char *mode) {
+  const __FlashStringHelper *refusal = nullptr;
+  bool saved = true;
+  if (setMode(String(mode), refusal, saved)) {
+    Serial.print(F("[MODE] Linked unit chose ")); Serial.print(mode); Serial.print(F("; not applied: ")); Serial.println(refusal);
+  } else {
+    Serial.print(F("[MODE] Took mode from a linked unit: ")); Serial.println(mode);
+  }
 }
 
 static void deliveryReply() {
@@ -94,7 +123,7 @@ static void restart() {
   saveShutdownTime();
   reply(200, F("Restarting"));
   delay(300);
-  ESP.restart();
+  EsgHealth::restart("restart request");
 }
 static void factoryReset() {
   if (device.armed || Alarm::isActive() || Alarm::deliveryPending() || Calibration::isRunning()) {
@@ -103,7 +132,7 @@ static void factoryReset() {
   if (!EsgErase::request()) { reply(503, F("Reset could not be stored")); return; }
   reply(200, F("Reset persisted; restarting"));
   delay(500);
-  ESP.restart();
+  EsgHealth::restart("factory reset");
 }
 
 bool handleControl(const String &path) {

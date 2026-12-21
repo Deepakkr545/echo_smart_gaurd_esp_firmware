@@ -78,6 +78,7 @@ inline bool runIfRequested() {
     "/esg-family-grants", "/esg-family-grants-stage",
     "/esg-wifi-backup", "/esg-wifi-backup-stage", "/esg-wifi-backup2", "/esg-wifi-backup2-stage", "/esg-wifi-pending",
     "/esg-events", "/esg-events-stage", "/esg-p06-a.bin", "/esg-p06-b.bin", "/esg-boot-streak",
+    "/esg-mode-sync", "/esg-mode-sync-stage", "/esg-mode-sync-bak",
   };
   // Settings from before LittleFS must not come back after an erase.
   EEPROM.begin(1024);
@@ -101,12 +102,71 @@ inline State &state() { static State s; return s; }
 inline const char *crashPath() { return "/esg-crashes"; }
 inline const char *updatePath() { return "/esg-update-check"; }
 inline bool safeMode() { return state().safe; }
+
+// Restart evidence. RTC memory survives restarts but not a power cut; the
+// last crash text is also kept in flash. Block 160 stays clear of the area
+// the core uses for update commands.
+struct RtcLog { uint32_t magic, restarts, uptimeSec; char why[28]; };
+constexpr uint32_t RtcBlock = 160, RtcMagic = 0xE5C0B007UL;
+inline RtcLog &rtc() { static RtcLog r{}; return r; }
+inline String &lastCrash() { static String s; return s; }
+inline const char *crashTextPath() { return "/esg-last-crash"; }
+inline void saveRtc() { system_rtc_mem_write(RtcBlock, &rtc(), sizeof(RtcLog)); }
+inline String ranFor(uint32_t sec) {
+  char b[24];
+  if (sec >= 3600) snprintf_P(b, sizeof(b), PSTR("%luh %lum"), (unsigned long)(sec / 3600), (unsigned long)(sec % 3600 / 60));
+  else snprintf_P(b, sizeof(b), PSTR("%lum %lus"), (unsigned long)(sec / 60), (unsigned long)(sec % 60));
+  return String(b);
+}
+// Use instead of ESP.restart(), so the next start can say why it happened.
+inline void restart(const char *why) {
+  RtcLog &r = rtc();
+  r.magic = RtcMagic; r.uptimeSec = millis() / 1000UL;
+  strncpy(r.why, why, sizeof(r.why) - 1); r.why[sizeof(r.why) - 1] = 0;
+  saveRtc();
+  ESP.restart();
+}
+// Reads what ended the previous run. Call once, early in setup().
+inline void recordRestart(const rst_info *info) {
+  RtcLog &r = rtc();
+  RtcLog old{};
+  system_rtc_mem_read(RtcBlock, &old, sizeof(RtcLog));
+  const uint32_t reason = info ? info->reason : uint32_t(REASON_DEFAULT_RST);
+  const bool known = old.magic == RtcMagic && reason != REASON_DEFAULT_RST;
+  r = known ? old : RtcLog{};
+  r.magic = RtcMagic;
+  if (known) ++r.restarts;
+  const String after = known ? String(String(F(", after ")) + ranFor(old.uptimeSec)) : String();
+  char b[96]; b[0] = 0;
+  switch (reason) {
+    case REASON_EXCEPTION_RST:
+      snprintf_P(b, sizeof(b), PSTR("Exception %lu at 0x%08lx, address 0x%08lx"), (unsigned long)info->exccause,
+                 (unsigned long)info->epc1, (unsigned long)info->excvaddr); break;
+    case REASON_WDT_RST: snprintf_P(b, sizeof(b), PSTR("Hardware watchdog at 0x%08lx"), (unsigned long)info->epc1); break;
+    case REASON_SOFT_WDT_RST: snprintf_P(b, sizeof(b), PSTR("Software watchdog at 0x%08lx"), (unsigned long)info->epc1); break;
+    case REASON_SOFT_RESTART: snprintf_P(b, sizeof(b), PSTR("Restart by firmware: %s"), known && old.why[0] ? old.why : "reason not recorded"); break;
+    case REASON_EXT_SYS_RST: snprintf_P(b, sizeof(b), PSTR("Reset pin (button, programmer or supply dip)")); break;
+    default: break; // power on: nothing ended in a fault
+  }
+  r.why[0] = 0;
+  saveRtc();
+  Esg18::FsMount m; if (!m.ok) return;
+  if (b[0]) {
+    lastCrash() = String(b) + after;
+    File f = LittleFS.open(crashTextPath(), "w"); if (f) { f.print(lastCrash()); f.close(); }
+  } else if (LittleFS.exists(crashTextPath())) {
+    File f = LittleFS.open(crashTextPath(), "r"); if (f) { lastCrash() = f.readString(); f.close(); }
+  }
+  if (lastCrash().length()) { Serial.print(F("[HEALTH] Last restart: ")); Serial.println(lastCrash()); }
+}
+inline uint32_t restartsSincePowerOn() { return rtc().restarts; }
 inline void markUpdateInstalled() { Esg18::flagSet(updatePath()); Esg18::flagClear(crashPath()); }
 inline void begin() {
   State &s = state();
   const rst_info *info = ESP.getResetInfoPtr();
   const uint32_t reason = info ? info->reason : uint32_t(REASON_DEFAULT_RST);
   const bool crashed = reason == REASON_WDT_RST || reason == REASON_EXCEPTION_RST || reason == REASON_SOFT_WDT_RST;
+  recordRestart(info);
   Esg18::FsMount m; if (!m.ok) return;
   s.updated = LittleFS.exists(updatePath());
   if (LittleFS.exists(crashPath())) { File f = LittleFS.open(crashPath(), "r"); if (f) s.crashes = uint8_t(f.read()); }
@@ -128,7 +188,11 @@ inline void sample() {
 inline void tick() {
   State &s = state();
   static uint32_t sampledAt = 0;
-  if (uint32_t(millis() - sampledAt) >= 1000UL) { sampledAt = millis(); sample(); }
+  if (uint32_t(millis() - sampledAt) >= 1000UL) {
+    sampledAt = millis(); sample();
+    static uint8_t seconds = 0;
+    if (++seconds >= 10) { seconds = 0; rtc().uptimeSec = millis() / 1000UL; saveRtc(); } // time running before a crash
+  }
   if (s.healthy || millis() < HealthyAfterMs) return;
   s.healthy = true;
   if (s.safe) return; // stays counted until a new image or a power cycle

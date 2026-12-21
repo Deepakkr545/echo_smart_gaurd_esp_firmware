@@ -3,6 +3,7 @@
 #include "config.h"
 #include "esg_identity_store.h"
 #include "esg_oscore.h"
+#include "mode_sync.h"
 #include "esg_peer_protocol.h"
 #include "event_log.h"
 #include "network_recovery.h"
@@ -135,6 +136,8 @@ String peerDisplayAddress(const String &value) {
 // ---- One authenticated exchange with a Buzzer --------------------------------
 enum class Reply : uint8_t { NoAnswer, Ok, Busy, Paused, Stopped, Refused }; // Busy: a test during an alarm
 static BuzzerState lastPeerState = BuzzerState::Unknown; // from the last Ok reply
+static EsgMode::Stamp lastPeerStamp; // mode stamp in the last reply, if it had one
+static bool havePeerStamp = false;
 
 static String urlEncode(const String &value) {
   static const char hex[] = "0123456789ABCDEF";
@@ -172,7 +175,8 @@ static Reply sendPacket(int index, const IPAddress &destination, const String &p
   const uint32_t started = millis();
   uint32_t sentAt = started, gap = 0; // gap 0: send now
   uint8_t challenges = 0, code = 0;
-  char text[16];
+  char text[32]; // state, "+r"/"+n", "|" and a mode stamp
+  havePeerStamp = false;
   bool answered = false;
   while (!answered && uint32_t(millis() - started) < timeoutMs) {
     if (check && device.movementWaiting()) break; // an alarm may be next
@@ -205,6 +209,11 @@ static Reply sendPacket(int index, const IPAddress &destination, const String &p
   link.stop();
   if (!answered) return Reply::NoAnswer;
   if (code == EsgOscore::Changed) {
+    // Since 1.6.1 a Buzzer adds its mode stamp: "online|a64f1c2d0b7e3".
+    if (char *bar = strchr(text, '|')) {
+      havePeerStamp = EsgMode::decode(bar + 1, strlen(bar + 1), lastPeerStamp);
+      *bar = 0;
+    }
     if (char *router = strchr(text, '+')) {
       if (EsgDirect::active()) WiFiManager::notePeerRouter(router[1] == 'r');
       *router = 0;
@@ -585,8 +594,12 @@ void checkHeartbeat(const Settings &settings) {
       "&longPattern=" + String(settings.longTermBuzzerPattern) + "&longSec=" + String(settings.longTermBuzzerDurationSec) +
       "&thresholdSec=" + String(settings.sustainedThresholdSec) + "&ttl=" +
       String(often && !EsgDirect::active() ? 12UL : stateLifetime(String(), count) / 1000UL);
+  // Mode sync rides on this check (mode_sync.h): no packet of its own.
+  char stamp[14];
+  EsgMode::encode(EsgMode::current(), stamp);
+  const String synced = EsgMode::current().mode ? path + "&ms=" + stamp : path;
   const uint32_t begun = millis();
-  const Reply reply = sendRemote(label, path, often ? 250 : 800, true);
+  const Reply reply = sendRemote(label, synced, often ? 250 : 800, true);
   const uint32_t took = millis() - begun;
   if (reply == Reply::NoAnswer && device.movementWaiting()) { slot.checkAt = millis() + 200UL; return; } // interrupted
   if (reply == Reply::NoAnswer || reply == Reply::Refused) {
@@ -598,6 +611,9 @@ void checkHeartbeat(const Settings &settings) {
     return;
   }
   learn(i, reply);
+  // The Buzzer knows a newer mode, chosen while this Sensor was off or away.
+  if (havePeerStamp && EsgMode::adoptFromPeer(lastPeerStamp)) Control::applyPeerMode(EsgMode::name(lastPeerStamp.mode));
+  havePeerStamp = false;
   slot.checkAt = millis() + (checkedOften(label) ? BUZZER_CHECK_OFTEN_MS : slowCheckMs(count));
   slot.lostToTell = false;
   if (slot.told) { slot.told = false; Notify::sendTextMessage(F("✅ Buzzer back online\n\nThe connection is restored.")); }

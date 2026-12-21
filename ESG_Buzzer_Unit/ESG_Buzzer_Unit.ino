@@ -15,6 +15,19 @@
 #include "config_storage.h"
 #include "alarm_policy.h"
 #include "device_health.h"
+#include "mode_sync.h"
+
+// The Buzzer does not use A0, so the ADC watches its own 3.3 V supply:
+// the lowest value since start tells a supply dip from a firmware fault.
+ADC_MODE(ADC_VCC);
+uint16_t minSupplyMv = 0xffff;
+static void sampleSupply() {
+  static uint32_t at = 0;
+  if (uint32_t(millis() - at) < 1000UL) return;
+  at = millis();
+  const uint16_t mv = ESP.getVcc();
+  if (mv > 1000 && mv < minSupplyMv) minSupplyMv = mv; // ignore impossible readings
+}
 #include "esg_identity_protocol.h"
 #include "esg_identity_store.h"
 #include "esg_oscore.h"
@@ -116,7 +129,7 @@ void serviceSiren() {
 }
 void eraseAndRestart() {
   stopSiren();
-  if (EsgErase::request()) { delay(300); ESP.restart(); }
+  if (EsgErase::request()) { delay(300); EsgHealth::restart("erase"); }
 }
 void serviceButton() {
   static bool led = false;
@@ -192,6 +205,7 @@ void setup() {
 
   loadConfig();
   EsgAccess::begin(cfg.dashUsername, cfg.dashPassword);
+  EsgMode::begin(cfg.currentMode, cfg.id);
   if (!configNeedsRecovery()) { recordPreviousSession(); saveConfig(); }
   testMode = strcmp(cfg.currentMode, "test") == 0;
   beginWifi();
@@ -207,6 +221,7 @@ void loop() {
   serviceButton();
   if (!EsgRuntime::ready()) { delay(10); return; } // erase by button or power still works
   EsgHealth::tick();
+  sampleSupply();
   serviceSiren();
   servicePeerPackets(); // alarms go before the phones
   serviceWifi();

@@ -116,7 +116,7 @@ static void registerRoute(Server &server, Safe safe, Auth auth) {
   });
   server.on(F("/esg/maintenance/reboot"), HTTP_POST, [&server, safe, auth]() {
     if (!auth() || !safe() || !staged) { server.send(403, F("text/plain"), F("Reboot unavailable")); return; }
-    server.send(200, F("text/plain"), F("SIGNED_IMAGE_REBOOTING")); delay(150); ESP.restart();
+    server.send(200, F("text/plain"), F("SIGNED_IMAGE_REBOOTING")); delay(150); EsgHealth::restart("firmware update");
   });
   server.on(F("/esg/maintenance/approval"), HTTP_GET, [&server, safe, auth]() {
     if (!auth() || !safe() || !armed || active || staged || millis() - opened > 120000UL ||

@@ -31,4 +31,6 @@ namespace Control {
   ArmResult arm(bool quiet);
   bool disarm(bool quiet);          // always disarms; false = not saved yet
   void setEmergencyStop(bool on);
+  // Applies a mode that a linked unit reported as newer (mode_sync.h).
+  void applyPeerMode(const char *mode);
 }

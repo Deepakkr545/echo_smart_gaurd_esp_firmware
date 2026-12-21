@@ -1,6 +1,7 @@
 #pragma once
 #include <Arduino.h>
 #include <ESP8266WebServerSecure.h>
+#include "device_health.h"
 #include "esg_identity_protocol.h"
 #include "home_access.h"
 #include "live_config_guard.h"
@@ -53,7 +54,7 @@ inline void reply(int code, const String &text) {
   server->sendHeader(F("Cache-Control"), F("no-store"));
   server->send(code, F("text/plain"), text);
 }
-inline void restartSoon() { delay(500); ESP.restart(); }
+inline void restartSoon() { delay(500); EsgHealth::restart("pairing"); }
 inline bool trustedOrigin() { return Esg06::mutationAllowed(*server, server->client().localIP().toString()); }
 inline String role() { return String(EsgRuntime::roleName()); }
 

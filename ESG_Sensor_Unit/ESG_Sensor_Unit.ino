@@ -12,6 +12,7 @@
 #include "alarm_policy.h"
 #include "calibration.h"
 #include "device_health.h"
+#include "mode_sync.h"
 #include "esg_identity_store.h"
 #include "esg_ota_public_key.h"
 #include "event_log.h"
@@ -121,6 +122,7 @@ void setup() {
 
   Storage::loadInto(settings);
   EsgAccess::begin(settings.dashboardUsername, settings.dashboardPassword);
+  EsgMode::begin(settings.currentMode, settings.deviceId);
   EventLog::begin();
   if (!EsgHealth::safeMode() && !Storage::needsRecovery()) {
     recordPreviousSession();

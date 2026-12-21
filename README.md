@@ -28,6 +28,14 @@ One encrypted UDP packet each way on port 5683: CoAP with OSCORE (RFC 8613). `sh
 A lost packet is repeated after 60 ms, then less often. The Sensor also asks each Buzzer every 2.5 seconds whether it is there; after 3 checks without an answer, about 7 seconds, it reports the Buzzer as offline. The router must let devices on the Wi-Fi talk to each other, as before.
 A new Sensor tries the packet first. A Buzzer that does not know it gets the same command over HTTPS. The event ID makes a Buzzer sound only once.
 
+## Mode sync between units
+Linked units keep the same mode without the phone, the internet or the router (`shared/EsgShared/src/mode_sync.h`).
+- Every mode change gets a stamp: a revision that only goes up (the time of the change when the clock is known) and an origin number from the unit ID for ties.
+- The Sensor adds its stamp to the encrypted check it sends each Buzzer every 2.5 seconds (`ms=`), and the Buzzer answers with its own. The newer stamp wins on both sides, so a unit that was off takes the newest mode at its first check. A Buzzer passes it on to its other Sensors.
+- Only units that share a pair key take part. No extra packet is sent. Flash is written only when the stamp changes; it survives restarts and power cuts, and Erase removes it.
+- The app repeats a missed change with `&rev=`; a unit that already has something newer answers 409 and keeps it. Units with older firmware ignore `ms=` and get the usual reply.
+- A Sensor that cannot arm (not calibrated) keeps the stamp but stays in its mode; the app lists it as not applied.
+
 ## Old alarm link: how to retire it
 The HTTPS link is kept by `ESG_LEGACY_PEER_HTTPS` in `esg_version.h`. Set it to 0 and the version to 1.6.0 only when all of this is true:
 1. On real units with 1.5.x: alarm, long alarm, panic, STOP, test, a restart of each unit, router off, and 72 hours armed without a missed check.

@@ -4,6 +4,7 @@
 #include "esg_identity_record.h"
 #include "esg_oscore.h"
 #include "home_access.h"
+#include "mode_sync.h"
 #include "http_reader.h"
 #include "router_policy.h"
 #include "storage_atomic.h"
@@ -437,9 +438,35 @@ static void homeAccess() {
   setFails(0); state() = State(); begin(user, login); CHECK(waitSeconds() == 0);
 }
 
+// Mode sync between linked units: order, stale commands, ties, storage.
+static void modeSync() {
+  using namespace EsgMode;
+  char text[14];
+  Stamp a; a.mode = 'a'; a.rev = 1700000000UL; a.origin = 0x1234;
+  encode(a, text);
+  Stamp b; CHECK(decode(text, strlen(text), b) && b.rev == a.rev && b.origin == a.origin && b.mode == 'a');
+  CHECK(!decode("x00000001aaaa", 13, b) && !decode("a0000000Gaaaa", 13, b) && !decode("a00000000aaaa", 13, b) && !decode("a1", 2, b));
+  Stamp later = a; later.rev++; CHECK(newer(later, a) && !newer(a, later));
+  Stamp tie = a; tie.origin = 0x2000; tie.mode = 'o'; CHECK(newer(tie, a) && !newer(a, tie)); // same time: one fixed winner
+  CHECK(!newer(Stamp{}, a));
+  current() = Stamp{};
+  begin("home", "ESG-B1"); CHECK(current().mode == 'h' && current().rev == 1);
+  CHECK(stampLocal("red_alert", 0, "ESG-B1") && current().mode == 'a' && current().rev >= 1600000000UL); // clock time
+  const uint32_t r = current().rev;
+  CHECK(stampLocal("off", 0, "ESG-B1") && current().rev == r + 1);   // never backwards, even within a second
+  CHECK(!stampLocal("home", r, "ESG-B1") && current().mode == 'o');  // a repeated older command is refused
+  CHECK(!stampLocal("home", 0xffffffffUL, "ESG-B1"));                // far future is not believed
+  Stamp peer = current(); peer.rev += 5; peer.mode = 't'; peer.origin = 7;
+  CHECK(adoptFromPeer(peer) && current().mode == 't');
+  CHECK(!adoptFromPeer(peer));                                       // the same change twice: nothing to do
+  Stamp old = peer; old.rev -= 10; CHECK(!adoptFromPeer(old) && current().rev == peer.rev);
+  current() = Stamp{}; begin("off", "ESG-B1");                       // after a restart the stored stamp is back
+  CHECK(current().mode == 't' && current().rev == peer.rev);
+}
+
 int main() {
   homeAccess();
-  detection(); distances(); nightSchedule(); delivery(); routerReturn(); http(); storagePowerLoss(); bootPattern(); erase(); safeMode(); identityRecord(); oscoreVectors(); oscoreCommands();
+  detection(); distances(); nightSchedule(); delivery(); routerReturn(); http(); storagePowerLoss(); bootPattern(); erase(); safeMode(); identityRecord(); oscoreVectors(); oscoreCommands(); modeSync();
   printf("%d checks, %d failed\n", checks, failures);
   return failures ? 1 : 0;
 }

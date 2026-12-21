@@ -13,6 +13,7 @@ struct PeerCommand {
   const char *text = "";
 };
 static PeerCommand command;
+void applyPeerMode(const char *mode); // routes.ino
 
 String peerArg(const char *name) {
 #if ESG_LEGACY_PEER_HTTPS
@@ -63,9 +64,16 @@ void peerOk() {
     command.code = EsgOscore::Changed;
     // On the private link "+r" adds that this Buzzer is on the router again, "+n"
     // that it is not. The Sensor leaves the private link only after "+r".
-    static char state[12];
+    static char state[28];
     strcpy(state, siren.estop ? "stopped" : cfg.buzzerPaused ? "paused" : "online");
     if (EsgDirect::active()) strcat(state, EsgConnectivity::hasLease() ? "+r" : "+n");
+    // A Sensor that sends its mode stamp gets this unit's back (mode_sync.h).
+    // Older Sensors send none and get the reply they know.
+    if (peerArg("ms").length() && EsgMode::current().mode) {
+      char stamp[14];
+      EsgMode::encode(EsgMode::current(), stamp);
+      strcat(state, "|"); strcat(state, stamp);
+    }
     command.text = state;
     return;
   }
@@ -174,6 +182,13 @@ void peerAnnounce() {
   s.thresholdSec = peerArg("thresholdSec").toInt();
   const long ttl = peerArg("ttl").toInt(); // the Sensor knows how often it calls
   s.ttlMs = ttl >= 10 && ttl <= 1800 ? uint32_t(ttl) * 1000UL : 400000UL;
+  // The Sensor's mode stamp: a newer one is taken over here, and the reply
+  // tells the Sensor this unit's stamp, so the newer one wins on both sides.
+  const String ms = peerArg("ms");
+  EsgMode::Stamp peer;
+  if (ms.length() && EsgMode::decode(ms.c_str(), ms.length(), peer) && EsgMode::adoptFromPeer(peer)) {
+    applyPeerMode(EsgMode::name(peer.mode));
+  }
   peerOk();
 }
 bool runPeerCommand(const String &path) {

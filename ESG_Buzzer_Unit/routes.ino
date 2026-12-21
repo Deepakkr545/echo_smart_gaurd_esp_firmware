@@ -104,9 +104,13 @@ void writeInfo(JsonStream &j) {
   j.number(F("freeHeapBytes"), ESP.getFreeHeap());
   j.number(F("minFreeHeapBytes"), EsgHealth::state().minHeap);
   j.number(F("minMaxBlockBytes"), EsgHealth::state().minBlock);
+  j.number(F("restartsSincePowerOn"), EsgHealth::restartsSincePowerOn());
+  j.text(F("lastCrash"), EsgHealth::lastCrash());
+  if (minSupplyMv != 0xffff) j.number(F("minSupplyMv"), minSupplyMv);
   j.number(F("rssi"), WiFi.status() == WL_CONNECTED ? WiFi.RSSI() : 0);
   j.text(F("currentSsid"), WiFi.status() == WL_CONNECTED ? WiFi.SSID() : String(F("--")));
   j.text(F("currentMode"), cfg.currentMode);
+  j.number(F("modeRev"), EsgMode::current().rev); // mode sync (mode_sync.h)
   j.flag(F("testMode"), testMode);
   j.flag(F("buzzActive"), siren.active);
   j.text(F("alarmEventKind"), siren.event);
@@ -169,17 +173,39 @@ void handleTest() {
   startTest(pattern >= 1 && pattern <= 4 ? int(pattern) : 1, duration > 0 && duration <= 5000 ? uint32_t(duration) : 5000UL);
   ok();
 }
-void handleApplyMode() {
-  if (!onlyArgs({"value"}, 1)) return;
-  const String mode = server.arg("value");
-  if (mode != "off" && mode != "home" && mode != "red_alert" && mode != "test") { reply(400, F("Unknown mode")); return; }
+// Puts a mode in force. False: not saved (switching off still happened).
+bool setMode(const String &mode, bool &saved) {
   const bool off = mode == "off";
   auto edit = [&]() { cfg.buzzerPaused = off; mode.toCharArray(cfg.currentMode, sizeof(cfg.currentMode)); };
-  bool saved = true;
+  saved = true;
   if (off) { edit(); stopSiren(); saved = saveConfig(); } // switching off must always work
-  else if (!saveSettings(edit)) return;
+  else { // as saveSettings(), without its reply
+    Esg17::LiveConfigGuard<BuzzerConfig> guard(cfg);
+    if (!guard.ready()) return false;
+    edit();
+    if (!saveConfig()) return false;
+    guard.commit();
+  }
   testMode = mode == "test";
   Esg12Buzzer::mute(sirenBlocked());
+  return true;
+}
+// A mode that a linked Sensor reported as newer (mode_sync.h).
+void applyPeerMode(const char *mode) {
+  bool saved = true;
+  const bool done = setMode(String(mode), saved);
+  Serial.print(done ? F("[MODE] Took mode from a linked Sensor: ") : F("[MODE] Could not take mode: ")); Serial.println(mode);
+}
+void handleApplyMode() {
+  if (!onlyArgs({"value", "rev"}, 1)) return;
+  const String mode = server.arg("value");
+  if (mode != "off" && mode != "home" && mode != "red_alert" && mode != "test") { reply(400, F("Unknown mode")); return; }
+  // "rev": the app repeats an earlier change for a unit that missed it.
+  const uint32_t rev = server.hasArg("rev") ? uint32_t(strtoul(server.arg("rev").c_str(), nullptr, 10)) : 0;
+  if (server.hasArg("rev") && (!rev || rev < EsgMode::current().rev)) { reply(409, F("A newer mode is in force")); return; }
+  bool saved = true;
+  if (!setMode(mode, saved)) { reply(503, F("Could not save; nothing changed")); return; }
+  EsgMode::stampLocal(cfg.currentMode, rev, cfg.id);
   okSaved(saved);
 }
 bool handleControl(const String &path) {
@@ -243,20 +269,20 @@ void handleSetWifi() {
   saveShutdownTime();
   reply(200, F("OK - restarting"));
   delay(300);
-  ESP.restart();
+  EsgHealth::restart("new Wi-Fi");
 }
 void handleRestart() {
   saveShutdownTime();
   reply(200, F("Restarting"));
   delay(300);
-  ESP.restart();
+  EsgHealth::restart("restart request");
 }
 void handleFactoryReset() {
   if (!cfg.buzzerPaused || siren.active) { reply(409, F("Pause the Buzzer and stop the siren first")); return; }
   if (!EsgErase::request()) { reply(503, F("Reset could not be stored")); return; }
   reply(200, F("Reset persisted; restarting"));
   delay(500);
-  ESP.restart();
+  EsgHealth::restart("factory reset");
 }
 bool handleSettings(const String &path) {
   struct Route { char path[20]; void (*run)(); };

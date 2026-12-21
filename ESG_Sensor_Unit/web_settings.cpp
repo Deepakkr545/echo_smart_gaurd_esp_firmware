@@ -1,3 +1,4 @@
+#include "device_health.h"
 #include "web_internal.h"
 
 // Settings.
@@ -112,7 +113,7 @@ static void setWifi() {
   saveShutdownTime();
   reply(200, F("OK - restarting"));
   delay(300);
-  ESP.restart();
+  EsgHealth::restart("new Wi-Fi");
 }
 
 bool handleSettings(const String &path) {

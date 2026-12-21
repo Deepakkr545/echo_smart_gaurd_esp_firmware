@@ -29,6 +29,8 @@ struct File {
   int read() { uint8_t b; return read(&b, 1) == 1 ? b : -1; }
   size_t write(const uint8_t *p, size_t n) { LittleFS.step(); data().insert(data().end(), p, p + n); return n; }
   size_t write(uint8_t b) { return write(&b, 1); }
+  size_t print(const std::string &t) { return write(reinterpret_cast<const uint8_t *>(t.data()), t.size()); }
+  String readString() { std::string t(data().begin() + at, data().end()); at = size(); return String(t); }
   void flush() {}
   void close() {}
 };

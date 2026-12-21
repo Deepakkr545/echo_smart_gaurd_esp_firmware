@@ -40,7 +40,11 @@ struct String : std::string {
 };
 struct FakeSerial { template<class... A> void printf(const char *, A...) {} template<class... A> void printf_P(const char *, A...) {} template<class T> void println(T) {} template<class T> void print(T) {} };
 inline FakeSerial Serial;
-struct rst_info { uint32_t reason; };
+struct rst_info { uint32_t reason, exccause = 0, epc1 = 0, epc2 = 0, epc3 = 0, excvaddr = 0, depc = 0; };
+#define snprintf_P snprintf
+inline uint8_t fakeRtc[512];
+inline bool system_rtc_mem_read(uint8_t block, void *p, uint16_t n) { memcpy(p, fakeRtc + (block - 64) * 4, n); return true; }
+inline bool system_rtc_mem_write(uint8_t block, const void *p, uint16_t n) { memcpy(fakeRtc + (block - 64) * 4, p, n); return true; }
 enum { REASON_DEFAULT_RST = 0, REASON_WDT_RST, REASON_EXCEPTION_RST, REASON_SOFT_WDT_RST, REASON_SOFT_RESTART, REASON_DEEP_SLEEP_AWAKE, REASON_EXT_SYS_RST };
 struct FakeEsp {
   rst_info reset{0};
@@ -50,5 +54,6 @@ struct FakeEsp {
   uint32_t getMaxFreeBlockSize() { return 20000; }
   const rst_info *getResetInfoPtr() { return &reset; }
   void random(uint8_t *p, size_t n) { while (n--) *p++ = uint8_t(rand()); }
+  void restart() {}
 };
 inline FakeEsp ESP;
