@@ -23,6 +23,7 @@ inline Zone zoneFor(float cm, float triggerCm, float releaseCm) {
 struct Detection {
   static constexpr uint8_t ClearPings = 7;      // this many free pings end an intrusion, about 0.4 s
   static constexpr float AgreeCm = 15.0f;
+  static constexpr uint8_t InvalidHold = 6;   // pings without an echo, about 0.36 s
   uint8_t count = 0, agree = 0, invalidStreak = 0, clearStreak = 0;
   float low = 0, high = 0;
   bool latched = false, sustained = false, tracking = false;
@@ -31,7 +32,9 @@ struct Detection {
   // True once per new intrusion.
   bool sample(bool enabled, Zone zone, uint8_t required, float cm = 0, uint8_t agreeing = 0, bool quick = false) {
     if (!enabled) { reset(); return false; }
-    if (zone == Zone::Invalid) { if (++invalidStreak >= 3) { invalidStreak = 3; count = agree = 0; tracking = false; } return false; }
+    // A missing echo keeps what was counted for a while: a person far away often
+    // returns an echo only every second or third ping. A longer gap starts over.
+    if (zone == Zone::Invalid) { if (++invalidStreak >= InvalidHold) { invalidStreak = InvalidHold; count = agree = 0; tracking = false; } return false; }
     invalidStreak = 0;
     if (zone == Zone::Clear) {
       if (count) --count; // one stray echo must not hide a person
@@ -87,7 +90,8 @@ inline NightStep nightStep(bool night, bool armed, bool armedByNight, bool owner
 // when the air is 30 C warmer than at calibration, so the margin grows with distance.
 inline float safetyMargin(float wallCm) { const float m = wallCm * 0.055f; return m > 15.0f ? m : 15.0f; }
 inline float releaseDistance(float triggerCm, float wallCm) {
-  const float gap = wallCm > triggerCm ? (wallCm - triggerCm) * 0.4f : 4.0f;
+  // Without a wall (open area) the line has a fixed 10 cm band.
+  const float gap = wallCm > triggerCm ? (wallCm - triggerCm) * 0.4f : 10.0f;
   return triggerCm + (gap > 10.0f ? 10.0f : gap < 1.0f ? 1.0f : gap);
 }
 inline bool unsignedField(const char *s, unsigned max, unsigned &value) {

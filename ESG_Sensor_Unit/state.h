@@ -26,6 +26,16 @@ struct DeviceState {
 extern DeviceState device;
 extern Settings settings;
 
+// The area in front of the Sensor and how well it measures (echo_policy.h).
+#include "echo_policy.h"
+namespace Echo {
+  EsgEcho::Mode mode();
+  float temperatureScale();   // 1 = as at calibration
+  float triggerCm();          // the trigger line now, after temperature compensation
+  float releaseCm();
+  EsgEcho::Fault fault();
+  bool responding();          // no hardware fault in the last pings
+}
 namespace Control {
   enum class ArmResult : uint8_t { Ok, NotCalibrated, Calibrating, SaveFailed };
   ArmResult arm(bool quiet);

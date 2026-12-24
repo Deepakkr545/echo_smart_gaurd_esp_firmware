@@ -14,7 +14,7 @@ import argparse, base64, datetime, hashlib, json, pathlib, re, struct, subproces
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 UNITS = {"sensor": "ESG_Sensor_Unit", "buzzer": "ESG_Buzzer_Unit"}
-REPOSITORY = "https://github.com/Deepakkr545/echo_smart_gaurd_esp_firmware"
+REPOSITORY = "https://github.com/Deepakkr545/esg-firmware-releases"  # public: signed images and manifests only
 VERSION = re.compile(r"(0|[1-9]\d{0,5})(\.(0|[1-9]\d{0,5})){2}")
 MAX_IMAGE = 2097152
 

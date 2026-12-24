@@ -132,7 +132,7 @@ static void sendFullStatusReport() {
   r += F("— Live Status —\n");
   r += String(F("📏 Sensor Reading: ")) + String(distanceCm > 0 ? String(distanceCm,1)+" cm" : "No reading") + "\n";
   r += String(F("🎯 Trigger Distance: ")) + String(calibrated ? String(gSettings->triggerDistanceCm,1)+" cm" : "Not calibrated") + "\n";
-  r += String(F("📐 Baseline Distance: ")) + String(calibrated ? String(gSettings->wallDistanceCm,1)+" cm" : "Not calibrated") + "\n";
+  r += String(F("📐 Baseline Distance: ")) + String(!calibrated ? String("Not calibrated") : gSettings->wallDistanceCm > 0 ? String(gSettings->wallDistanceCm,1)+" cm" : String("Open area (no background)")) + "\n";
   r += String(F("🔢 Total Triggers: ")) + String(Alarm::getTriggerCount()) + "\n\n";
 
   r += F("— Modes —\n");

@@ -17,14 +17,20 @@
 #define SENSOR_MAX_RANGE_CM 450
 #define SENSOR_US_PER_CM    58
 #define SENSOR_TIMEOUT_US   ((unsigned long)(SENSOR_MAX_RANGE_CM * SENSOR_US_PER_CM) + 5000UL)
-#define SENSOR_PING_MS      60  // time between pings, including recovery time
+#define SENSOR_PING_MS      60  // average time between pings, including recovery time
+#define SENSOR_PING_JITTER_MS 5 // each gap varies by up to this, so late echoes of earlier pings jump about
 // After a first echo from inside the zone two pings follow sooner. Their gaps
 // differ, so a late echo of an earlier ping seems to jump and does not count.
-#define SENSOR_QUICK_PING_A_MS 40
-#define SENSOR_QUICK_PING_B_MS 50
+// At least 48 ms, so sound that bounced around a room for 16 m has faded.
+#define SENSOR_QUICK_PING_A_MS 48
+#define SENSOR_QUICK_PING_B_MS 51
+// HW-ASSUMPTION, see echo_policy.h: the module raises its echo line even when
+// no echo returns. Confirm with the bench check in README. A module that does
+// not is reported as "no response" in an open area, never as healthy.
 
 #define SENSOR_FROZEN_THRESHOLD_SEC 30 // the same reading for this long is suspicious
-#define TAMPER_SUSTAINED_SEC        12 // unusable readings for this long are reported
+#define TAMPER_SUSTAINED_SEC        12 // a hardware fault (no response, stuck line) for this long is reported
+#define ECHO_ENV_FAULT_SEC          60 // a covered or wet probe, or a lost wall echo, for this long is reported
 
 // ---- Detection -------------------------------------------------------------
 // Pings inside the zone before an alarm, by sensitivity.
@@ -37,8 +43,11 @@
 #define CONFIRM_PINGS_PET    17 // about one second
 
 // ---- Calibration -----------------------------------------------------------
-#define CALIBRATION_SAMPLE_COUNT    20
-#define CALIBRATION_MIN_VALID_RATIO 0.7f
+#define CALIBRATION_PING_COUNT  100 // single pings, about 6 s
+// Open area: a person reflects far less sound than a wall, so the JSN-SR04T
+// finds people reliably only to about 3 m.
+#define OPEN_DEFAULT_TRIGGER_CM 200
+#define OPEN_MAX_TRIGGER_CM     300
 
 // ---- Buzzers ---------------------------------------------------------------
 #define MAX_BUZZER_UNITS 5

@@ -1,6 +1,7 @@
 // Runs on a PC:  sh tests/run.sh
 #include "alarm_policy.h"
 #include "device_health.h"
+#include "echo_policy.h"
 #include "esg_identity_record.h"
 #include "esg_oscore.h"
 #include "home_access.h"
@@ -34,8 +35,13 @@ static void detection() {
   d.sample(true, Zone::Inside, 2); d.sample(true, Zone::Invalid, 2);
   CHECK(d.sample(true, Zone::Inside, 2));                       // one lost echo does not hide a person
   d.reset();
-  d.sample(true, Zone::Inside, 2); d.sample(true, Zone::Invalid, 2); d.sample(true, Zone::Invalid, 2); d.sample(true, Zone::Invalid, 2);
-  CHECK(!d.sample(true, Zone::Inside, 2));
+  d.sample(true, Zone::Inside, 2);
+  for (int i = 0; i < Detection::InvalidHold - 1; ++i) d.sample(true, Zone::Invalid, 2);
+  CHECK(d.sample(true, Zone::Inside, 2));                       // a far person whose echo comes and goes is still found
+  d.reset();
+  d.sample(true, Zone::Inside, 2);
+  for (int i = 0; i < Detection::InvalidHold; ++i) d.sample(true, Zone::Invalid, 2);
+  CHECK(!d.sample(true, Zone::Inside, 2));                      // a long gap starts over
   CHECK(!d.sample(false, Zone::Inside, 1));                     // disarmed
 
   // Normal: 3 pings that agree, or 4 that do not.
@@ -464,9 +470,81 @@ static void modeSync() {
   CHECK(current().mode == 't' && current().rev == peer.rev);
 }
 
+static void echoPolicy() {
+  using namespace EsgEcho;
+  float cm = 0;
+  CHECK(classify(CodeNoRise, 58, 20, 450, cm) == Ping::NoResponse && cm < 0);
+  CHECK(classify(CodeOpen, 58, 20, 450, cm) == Ping::Open && classify(CodeStuck, 58, 20, 450, cm) == Ping::Stuck);
+  CHECK(classify(58 * 15, 58, 20, 450, cm) == Ping::Blind && classify(58 * 460, 58, 20, 450, cm) == Ping::Far);
+  CHECK(classify(58 * 200, 58, 20, 450, cm) == Ping::Valid && cm > 199.9f && cm < 200.1f);
+  CHECK(modeOf(0) == Mode::Wall && modeOf(1) == Mode::Open && modeOf(2) == Mode::Mixed && modeOf(9) == Mode::Wall);
+
+  auto run = [](float *v, int n, uint16_t valid, uint16_t open, uint16_t none, uint16_t stuck, uint16_t blind) {
+    uint16_t c[PingKinds] = {};
+    c[uint8_t(Ping::Valid)] = valid; c[uint8_t(Ping::Open)] = open; c[uint8_t(Ping::NoResponse)] = none;
+    c[uint8_t(Ping::Stuck)] = stuck; c[uint8_t(Ping::Blind)] = blind;
+    return survey(v, n, c);
+  };
+  float v[100];
+  for (int i = 0; i < 95; ++i) v[i] = 300 + (i % 5);              // a wall at 3 m, a few dropouts
+  Survey s = run(v, 95, 95, 5, 0, 0, 0);
+  CHECK(s.outcome == Outcome::Ok && s.mode == Mode::Wall && s.background > 299 && s.background < 305);
+  s = run(v, 0, 0, 100, 0, 0, 0);                                   // open field: no failure any more
+  CHECK(s.outcome == Outcome::Ok && s.mode == Mode::Open && s.background == 0);
+  s = run(v, 0, 0, 0, 100, 0, 0);                                   // no response is a fault, never an open area
+  CHECK(s.outcome == Outcome::NoResponse);
+  for (int i = 0; i < 5; ++i) v[i] = 150;                          // a few old echoes do not make silence an open area
+  s = run(v, 5, 5, 0, 95, 0, 0);
+  CHECK(s.outcome == Outcome::NoResponse);
+  CHECK(run(v, 0, 0, 0, 0, 100, 0).outcome == Outcome::Stuck && run(v, 0, 0, 60, 0, 0, 40).outcome == Outcome::Blind);
+  for (int i = 0; i < 40; ++i) v[i] = 180 + (i % 3);                // a bin at 1.8 m in 40 %, the wall in 50 %
+  for (int i = 40; i < 90; ++i) v[i] = 320 + (i % 4);
+  s = run(v, 90, 90, 10, 0, 0, 0);
+  CHECK(s.outcome == Outcome::Ok && s.mode == Mode::Mixed && s.background > 179 && s.background < 183);
+  for (int i = 0; i < 30; ++i) v[i] = 100 + i * 9.0f;               // scattered leaves, no group
+  s = run(v, 30, 30, 70, 0, 0, 0);
+  CHECK(s.outcome == Outcome::Ok && s.mode == Mode::Mixed && s.background <= 130);
+
+  Quality q;
+  for (int i = 0; i < 64; ++i) q.add(Ping::Open);
+  CHECK(faultOf(q, Mode::Open) == Fault::None);           // open area: healthy
+  CHECK(faultOf(q, Mode::Wall) == Fault::NoBackground);   // the wall stopped answering
+  for (int i = 0; i < 64; ++i) q.add(Ping::NoResponse);
+  CHECK(q.pct(Ping::NoResponse) == 100 && q.pct(Ping::Open) == 0);
+  CHECK(faultOf(q, Mode::Open) == Fault::NoResponse && faultOf(q, Mode::Mixed) == Fault::NoResponse); // a disconnected Sensor is never healthy
+  q.reset();                                              // a walk test, then the wire comes off: old echoes prove nothing
+  for (int i = 0; i < 20; ++i) q.add(Ping::Valid);
+  for (int i = 0; i < 64; ++i) q.add(Ping::NoResponse);
+  CHECK(faultOf(q, Mode::Open) == Fault::NoResponse);
+  for (int i = 0; i < 64; ++i) q.add(Ping::Stuck);
+  CHECK(faultOf(q, Mode::Open) == Fault::Stuck && hardFault(Fault::Stuck));
+  q.reset(); for (int i = 0; i < 10; ++i) q.add(Ping::NoResponse);
+  CHECK(faultOf(q, Mode::Open) == Fault::None);           // too few pings to judge yet
+  CHECK(healthyWithoutEcho(Ping::Open, Mode::Open) && !healthyWithoutEcho(Ping::Open, Mode::Wall));
+  CHECK(!healthyWithoutEcho(Ping::NoResponse, Mode::Open) && !healthyWithoutEcho(Ping::NoResponse, Mode::Mixed));
+
+  WallTracker t; t.reset(300);
+  for (int i = 0; i < 2000; ++i) t.sample(291, true);               // 3 % closer: warmer air
+  CHECK(t.scale() < 0.975f && t.scale() > 0.965f);
+  for (int i = 0; i < 2000; ++i) t.sample(150, true);               // a person in front of the wall is ignored
+  CHECK(t.scale() > 0.965f);
+  for (int i = 0; i < 2000; ++i) t.sample(320, false);              // not while something happens
+  CHECK(t.scale() < 0.975f);
+  for (int i = 0; i < 4000; ++i) t.sample(317, true);
+  CHECK(t.scale() <= 1.05f && t.scale() > 1.04f);
+  for (float wall = 60; wall <= 440; wall += 20) {                  // compensated, the line still has its margin at 10 to 40 C
+    const float trigger = wall - Esg15::safetyMargin(wall);
+    const float warm = wall * (331.3f + 0.606f * 10) / (331.3f + 0.606f * 40);
+    WallTracker w; w.reset(wall);
+    for (int i = 0; i < 4000; ++i) w.sample(warm, true);
+    CHECK(warm > trigger * w.scale() + 5);
+  }
+  CHECK(Esg15::releaseDistance(200, 0) == 210);                     // open area: a 10 cm band
+}
+
 int main() {
   homeAccess();
-  detection(); distances(); nightSchedule(); delivery(); routerReturn(); http(); storagePowerLoss(); bootPattern(); erase(); safeMode(); identityRecord(); oscoreVectors(); oscoreCommands(); modeSync();
+  detection(); distances(); nightSchedule(); delivery(); routerReturn(); http(); storagePowerLoss(); bootPattern(); erase(); safeMode(); identityRecord(); oscoreVectors(); oscoreCommands(); modeSync(); echoPolicy();
   printf("%d checks, %d failed\n", checks, failures);
   return failures ? 1 : 0;
 }

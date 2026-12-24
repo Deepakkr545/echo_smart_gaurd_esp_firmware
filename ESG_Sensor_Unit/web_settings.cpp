@@ -25,11 +25,22 @@ static void setNotifyOther() {
 }
 static void setTrigger() {
   float cm = 0;
-  if (!onlyArgs({"value"}, 1)) return;
+  if (!onlyArgs({"value", "mode"}, 1)) return;
   if (Calibration::isRunning()) { reply(409, F("Calibration is running; wait")); return; }
-  // Only calibration shows that the Sensor gets steady echoes where it hangs.
-  if (!device.calibrated()) { reply(409, F("Calibrate the Sensor before changing the distance")); return; }
   if (!Esg15::distanceField(server.arg("value").c_str(), cm)) { reply(400, F("Value out of range")); return; }
+  if (server.hasArg("mode") && server.arg("mode") != "open") { reply(400, F("Unknown mode")); return; }
+  // Without a background (never calibrated, an open area, or asked for) the
+  // owner sets the distance. Never accept that from a Sensor that does not respond.
+  const bool open = server.hasArg("mode") || !device.calibrated() || settings.wallDistanceCm <= 0 || Echo::mode() == EsgEcho::Mode::Open;
+  if (open) {
+    if (cm > OPEN_MAX_TRIGGER_CM) { reply(400, F("In an open area people are found reliably up to 3 m; choose 300 cm or less")); return; }
+    if (!Echo::responding()) { reply(409, F("The Sensor does not respond. Check its wiring before setting the distance")); return; }
+    if (saveSettings([&]() { settings.triggerDistanceCm = cm; settings.wallDistanceCm = 0; settings.extra.detectMode = uint8_t(EsgEcho::Mode::Open); })) ok();
+    return;
+  }
+  // In front of a background the line must keep its safety margin.
+  const float limit = settings.wallDistanceCm - Esg15::safetyMargin(settings.wallDistanceCm);
+  if (cm > limit) { reply(400, String(F("Keep the trigger in front of the background: at most ")) + String(limit, 0) + F(" cm")); return; }
   if (saveSettings([&]() { settings.triggerDistanceCm = cm; })) ok();
 }
 static void setBuzzerTimes() {

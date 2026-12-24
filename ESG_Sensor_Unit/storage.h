@@ -9,7 +9,8 @@ struct SettingsExtra {
   char    wifiSSID[33];     // full 32-byte Wi-Fi name
   uint8_t configured;       // setup was completed once
   uint8_t telegramCommands; // this Sensor answers /status for its bot
-  uint8_t reserved[184];
+  uint8_t detectMode;       // EsgEcho::Mode: 0 wall (also every unit set up before), 1 open area, 2 mixed
+  uint8_t reserved[183];
 };
 
 struct Settings {

@@ -12,6 +12,7 @@
 #include "alarm_policy.h"
 #include "calibration.h"
 #include "device_health.h"
+#include "echo_policy.h"
 #include "mode_sync.h"
 #include "esg_identity_store.h"
 #include "esg_ota_public_key.h"
@@ -35,6 +36,24 @@ DeviceState device;
 
 static Esg06::Detection detection;
 static Esg06::FaultStreak echoFault;
+static EsgEcho::WallTracker wallTracker;
+static EsgEcho::Fault currentFault = EsgEcho::Fault::None;
+
+// ---- Echo environment (declared in state.h) -------------------------------------
+// Defined with qualified names, like Control::arm, so the .ino prototype
+// generator leaves them alone.
+EsgEcho::Mode Echo::mode() { return EsgEcho::modeOf(settings.extra.detectMode); }
+// The wall echo follows the air temperature (echo_policy.h); only a steady wall is a reference.
+float Echo::temperatureScale() {
+  if (wallTracker.ref != settings.wallDistanceCm) wallTracker.reset(settings.wallDistanceCm);
+  return mode() == EsgEcho::Mode::Wall && settings.wallDistanceCm > 0 ? wallTracker.scale() : 1.0f;
+}
+float Echo::triggerCm() { return settings.triggerDistanceCm * temperatureScale(); }
+float Echo::releaseCm() { return Esg15::releaseDistance(triggerCm(), settings.wallDistanceCm * temperatureScale()); }
+EsgEcho::Fault Echo::fault() { return currentFault; }
+// Measuring well enough to protect, judged from the current pings only. Used
+// before accepting a manual trigger distance without a calibration.
+bool Echo::responding() { return Sensor::quality().filled >= 16 && !EsgEcho::hardFault(EsgEcho::faultOf(Sensor::quality(), EsgEcho::Mode::Open)); }
 
 static BearSSL::PublicKey otaKey;
 static BearSSL::HashSHA256 otaHash;
@@ -54,7 +73,7 @@ uint32_t DeviceState::exitRemainingSec() const {
   const int32_t left = int32_t(exitUntil - millis());
   return armed && exitUntil && left > 0 ? uint32_t(left + 999) / 1000UL : 0;
 }
-bool DeviceState::movementWaiting() const { return watching() && !detection.latched && Sensor::closerPending(settings.triggerDistanceCm); }
+bool DeviceState::movementWaiting() const { return watching() && !detection.latched && Sensor::closerPending(Echo::triggerCm()); }
 
 Control::ArmResult Control::arm(bool quiet) {
   if (Calibration::isRunning()) return ArmResult::Calibrating;
@@ -171,7 +190,7 @@ static void serviceDelays() {
 }
 static Esg06::Zone zoneOf(float cm) {
   return device.calibrated()
-      ? Esg06::zoneFor(cm, settings.triggerDistanceCm, Esg15::releaseDistance(settings.triggerDistanceCm, settings.wallDistanceCm))
+      ? Esg06::zoneFor(cm, Echo::triggerCm(), Echo::releaseCm())
       : cm > 0 ? Esg06::Zone::Clear : Esg06::Zone::Invalid;
 }
 // Decides about an alarm with every single ping.
@@ -196,12 +215,31 @@ static void handleReading(float cm, bool watching) {
     Alarm::triggerSustained(settings);
     if (settings.alarmEnabled) Notify::sendTextMessage(F("🚨 Someone is still in the protected zone"), false, true);
   }
-  Stats::recordSensorReading(cm, cm > 0);
+  // Only echoes near the wall while nothing is happening follow the temperature.
+  if (Echo::mode() == EsgEcho::Mode::Wall) wallTracker.sample(cm, zone == Esg06::Zone::Clear && !detection.count && !detection.latched);
 
+  const auto mode = Echo::mode();
   const auto kind = Sensor::lastReadingKind();
-  if (echoFault.sample(static_cast<uint8_t>(kind), watching, millis(), uint32_t(TAMPER_SUSTAINED_SEC) * 1000UL)) {
+  const EsgEcho::Ping majority = kind == Sensor::ReadingKind::Open ? EsgEcho::Ping::Open
+      : kind == Sensor::ReadingKind::Timeout ? EsgEcho::Ping::NoResponse : EsgEcho::Ping::Stuck;
+  const bool healthy = cm > 0 || EsgEcho::healthyWithoutEcho(majority, mode);
+  Stats::recordSensorReading(cm, healthy);
+
+  // Faults come from the last 64 pings, never from Open Area Mode alone.
+  currentFault = EsgEcho::faultOf(Sensor::quality(), mode);
+  Stats::setEchoFault(currentFault != EsgEcho::Fault::None);
+  const bool reported = echoFault.sent && echoFault.kind != 0;
+  const uint32_t limit = uint32_t(EsgEcho::hardFault(currentFault) ? TAMPER_SUSTAINED_SEC : ECHO_ENV_FAULT_SEC) * 1000UL;
+  if (echoFault.sample(uint8_t(currentFault), watching, millis(), limit)) {
+    using EsgEcho::Fault;
     Notify::sendTextMessage(String(F("⚠️ The Sensor cannot measure properly\n\n")) +
-        (kind == Sensor::ReadingKind::BlindZone ? F("Something may be covering it.") : F("No usable echo returns. Check the wiring and what it points at.")), false, true);
+        (currentFault == Fault::Stuck ? F("Its echo line stays high. Check the wiring and the module.")
+       : currentFault == Fault::NoResponse ? F("It does not respond. Check its wiring and 5 V supply.")
+       : currentFault == Fault::Blind ? F("The probe seems covered, wet or blocked. Clean it and clear the space in front.")
+       : F("The wall no longer returns an echo. Something may absorb the sound, or the Sensor has moved. Calibrate again.")) +
+        F("\n\nUntil this clears, it may miss intruders."), false, true);
+  } else if (reported && watching && currentFault == EsgEcho::Fault::None) {
+    Notify::sendTextMessage(F("✅ The Sensor is measuring normally again"), false, true);
   }
 }
 static void watchForFrozenSensor() {
@@ -224,7 +262,7 @@ static void serviceDetection() {
     handlePing(ping, sentAt, early, watching);
     if (Sensor::addToReading(ping, cm)) handleReading(cm, watching);
   }
-  Sensor::watchZone(watching && !detection.latched && settings.sensitivityProfile ? settings.triggerDistanceCm : 0);
+  Sensor::watchZone(watching && !detection.latched && settings.sensitivityProfile ? Echo::triggerCm() : 0);
   watchForFrozenSensor();
 }
 // The longest time the Sensor stored echoes without looking at them. An alarm

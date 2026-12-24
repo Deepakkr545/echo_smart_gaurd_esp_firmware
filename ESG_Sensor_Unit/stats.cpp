@@ -25,6 +25,7 @@ static uint64_t protectionMs = 0, pauseMs = 0, estopMs = 0;
 static uint64_t armedDurationMs = 0, longestArmedMs = 0, eligibleMs=0;
 static bool wasEligible=false;
 static bool wasArmed = false;
+static bool echoFault = false;
 
 static void checkDayRollover() {
   time_t t = time(nullptr);
@@ -56,6 +57,8 @@ void recordSensorReading(float distanceCm, bool valid) {
   if (valid) {
     if(validStreak<INT_MAX) ++validStreak;
     invalidStreak = 0;
+    // An open area is healthy without a distance; only real distances go into the figures.
+    if (distanceCm > 0) {
     if (minDist < 0 || distanceCm < minDist) minDist = distanceCm;
     if (maxDist < 0 || distanceCm > maxDist) maxDist = distanceCm;
     avgAccum += distanceCm; avgCount++;
@@ -67,6 +70,7 @@ void recordSensorReading(float distanceCm, bool valid) {
       frozenFlag = false;
     } else if (!frozenFlag && (now - sameValueStreakStart) >= (unsigned long)SENSOR_FROZEN_THRESHOLD_SEC * 1000UL) {
       frozenFlag = true;
+    }
     }
   } else {
     if(invalidStreak<INT_MAX) ++invalidStreak;
@@ -80,7 +84,7 @@ void recordState(bool armed, bool muted, bool estopActive, bool detectionEligibl
   lastTickMillis = now;
 
   if (armed) protectionMs += dt; // legacy armed-time field
-  const bool eligible=detectionEligible && Esg15::fresh(seenReading,now,lastReadingMillis,3000UL) && !frozenFlag && invalidStreak==0 && validStreak>=3;
+  const bool eligible=detectionEligible && !echoFault && Esg15::fresh(seenReading,now,lastReadingMillis,3000UL) && !frozenFlag && invalidStreak==0 && validStreak>=3;
   if (wasEligible && eligible && dt<=3000UL) eligibleMs+=dt;
   wasEligible=eligible;
   if (muted) pauseMs += dt;
@@ -102,7 +106,7 @@ float getAvgDistanceToday() { return avgCount > 0 ? avgAccum / avgCount : -1; }
 String getSensorHealth() {
   if (!seenReading) return "Unknown";
   if (!Esg15::fresh(seenReading,millis(),lastReadingMillis,3000UL)) return "Stale";
-  if (invalidStreak >= 8) return "Error";
+  if (echoFault || invalidStreak >= 8) return "Error";
   if (frozenFlag) return "Frozen";
   if (invalidStreak > 0 || validStreak < 3) return "Warning";
   return "Good";
@@ -110,6 +114,7 @@ String getSensorHealth() {
 
 float getSensorUpdateRateHz() { return readingRateHz; }
 bool isSensorFrozen() { return frozenFlag; }
+void setEchoFault(bool faulty) { echoFault = faulty; }
 uint32_t getTodayIntrusions() { return todayIntrusions; }
 uint32_t getTodayAlerts() { return todayAlerts; }
 uint64_t getProtectionTimeMs() { return protectionMs; }

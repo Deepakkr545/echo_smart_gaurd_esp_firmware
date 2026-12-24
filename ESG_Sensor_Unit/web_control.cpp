@@ -92,7 +92,11 @@ static void calibrate() {
   if (!Calibration::start(settings, [](bool done) {
         Esg06::broadcastStateHint();
         Notify::sendTextMessage(done
-            ? "📐 Calibration complete\n\nWall: " + String(settings.wallDistanceCm, 1) + F(" cm\nTrigger: ") + String(settings.triggerDistanceCm, 1) + " cm"
+            ? (Calibration::lastMode() == EsgEcho::Mode::Open
+                ? String(F("📐 Open area found\n\nNo background returns an echo, which is normal here.\nTrigger: ")) + String(settings.triggerDistanceCm, 0) +
+                  F(" cm. Adjust it in the app and walk in front of the Sensor to test.")
+                : String(Calibration::lastMode() == EsgEcho::Mode::Mixed ? F("📐 Calibration complete\n\nNearest steady object: ") : F("📐 Calibration complete\n\nWall: ")) +
+                  String(settings.wallDistanceCm, 1) + F(" cm\nTrigger: ") + String(settings.triggerDistanceCm, 1) + " cm")
             : "📐 Calibration failed\n\n" + String(Calibration::resultText()));
       })) { reply(409, F("Calibration is already running")); return; }
   reply(202, F("Calibration started"));

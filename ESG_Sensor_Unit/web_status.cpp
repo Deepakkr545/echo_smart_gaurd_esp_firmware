@@ -86,6 +86,25 @@ static void writeSensor(JsonStream &j) {
   j.decimal(F("maxDistToday"), Stats::getMaxDistanceToday(), 1);
   j.decimal(F("avgDistToday"), Stats::getAvgDistanceToday(), 1);
   j.number(F("sensorDropped"), Sensor::droppedSamples());
+  // Open-area support (echo_policy.h). Older apps ignore these.
+  const auto mode = Echo::mode();
+  j.text(F("detectMode"), String(EsgEcho::modeName(mode)));
+  j.decimal(F("effectiveTriggerCm"), Echo::triggerCm(), 1);
+  j.decimal(F("temperatureScale"), Echo::temperatureScale(), 3);
+  j.decimal(F("triggerLimitCm"), mode == EsgEcho::Mode::Open || settings.wallDistanceCm <= 0
+      ? float(OPEN_MAX_TRIGGER_CM) : settings.wallDistanceCm - Esg15::safetyMargin(settings.wallDistanceCm), 0);
+  j.text(F("echoFault"), String(EsgEcho::faultName(Echo::fault())));
+  const auto &q = Sensor::quality();
+  using EsgEcho::Ping;
+  j.number(F("echoValidPct"), q.pct(Ping::Valid));
+  j.number(F("echoOpenPct"), q.pct(Ping::Open) + q.pct(Ping::Far));
+  j.number(F("echoNoResponsePct"), q.pct(Ping::NoResponse));
+  j.number(F("echoStuckPct"), q.pct(Ping::Stuck));
+  j.number(F("echoBlindPct"), q.pct(Ping::Blind));
+  const uint32_t age = Sensor::lastEchoAgeMs();
+  j.number(F("lastEchoAgeSec"), age == UINT32_MAX ? int64_t(-1) : int64_t(age / 1000UL));
+  j.number(F("riseLatencyUs"), Sensor::riseLatencyUs());
+  j.number(F("noEchoPulseUs"), Sensor::noEchoPulseUs());
 }
 static void writeNetwork(JsonStream &j) {
   j.text(F("ipAddress"), WiFiManager::getIPAddress());

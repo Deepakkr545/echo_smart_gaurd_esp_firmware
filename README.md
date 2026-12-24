@@ -68,9 +68,11 @@ Open the serial monitor at 115200 baud on a new unit, send `SETUPCODE`, and prin
 From then on, setup asks for this code, so a fake device cannot take the place of the real one. Units without a label work without it.
 
 ## Release
-1. Raise `FIRMWARE_VERSION` in `shared/EsgShared/src/esg_version.h` and build both units.
-2. `python tools/make_release.py --help` shows how to sign the image and write the manifest. The private key stays outside this folder.
-3. Create a GitHub release `sensor-v<version>` or `buzzer-v<version>` with the signed image, then publish the manifest.
+Signed images and their manifests go to the public repo `Deepakkr545/esg-firmware-releases`; this source stays private. One command does it all:
+```
+powershell -ExecutionPolicy Bypass -File tools\release.ps1 -New "What is new" -Fix "What was fixed"
+```
+It builds both units, signs each image and manifest, creates the GitHub releases `sensor-v<version>` and `buzzer-v<version>`, and pushes the manifests that the app reads. First raise `FIRMWARE_VERSION` in `shared/EsgShared/src/esg_version.h`. Needs PlatformIO, Python, openssl and `gh auth login`. The private keys stay outside this folder: pass `-SensorKey`/`-BuzzerKey`, or set `ESG_SENSOR_KEY` and `ESG_BUZZER_KEY` once. `-Units buzzer` releases one unit only.
 
 The signature key must match `esg_ota_<unit>_public.der` in the app. A unit never installs an older version.
 
@@ -82,3 +84,28 @@ The signature key must match `esg_ota_<unit>_public.der` in the app. A unit neve
 - The Telegram connection needs about 6 KB of memory. A phone goes first when there is too little for both.
 - Times use UTC+5:30. Change `ESG_GMT_OFFSET_SEC` in `esg_version.h` for another zone.
 - Telegram accepts one program that reads messages for each bot, so one Sensor answers `/status`.
+
+## Open areas and echo quality (Sensor)
+
+Calibration now surveys 100 single pings (about 6 s) and decides by itself:
+
+| Result | Meaning | Trigger line |
+|---|---|---|
+| Wall | one steady background in most pings | background minus the safety margin; follows the air temperature through the wall's own echo (±5 % at most) |
+| Mixed | several objects, or scattered clutter | in front of the nearest recurring object |
+| Open | the Sensor answers, but nothing returns an echo | chosen by the owner, 20–300 cm (default 200), then a walk test |
+
+Faults come from the last 64 pings and are never hidden by Open Area Mode: *no response* and *stuck line* are reported after 12 s, a covered or wet probe and a lost wall echo after 60 s. A recovery message follows when it clears. Units calibrated before keep their settings (detectMode 0 = wall). Pings are 60 ± 5 ms apart at random, quick follow-up pings 48–54 ms, so late echoes of earlier pings do not agree and are not taken for a person.
+
+### Ultrasonic bench check (Step 0, hardware assumption)
+
+The firmware assumes (`SENSOR_SILENT_WHEN_NO_ECHO 0`) that the JSN-SR04T raises its echo line after every trigger even when no echo returns. Until checked on the real module, treat that as unverified:
+
+1. Flash a Sensor with this firmware (only with permission), open the app's Diagnostics → Echo quality.
+2. Point the probe at the open sky or across an empty field for 10 s. Expected: *No echo, Sensor answering* near 100 %, *No response* near 0 %, *No-echo pulse* a few tens of ms, *Echo line rises after* a few hundred µs.
+3. Unplug the echo wire (power off first). Expected: *No response* near 100 % and the status *Sensor problem*.
+4. Hold a hand 10 cm in front: *Too close or covered* rises.
+
+If step 2 shows *No response* instead, that module stays silent without an echo and cannot prove in an open area that it is connected. It is then reported as a fault there, never as healthy; give it a background (aim it at a wall, a post or the ground) so it calibrates as Wall or Mixed. An old echo is never taken as proof of current health.
+
+Mounting outdoors: probe face vertical or up to 10° down, never facing up; a drip hood 2–3 cm beyond the face but outside the beam; no tube around the probe; about 1–1.2 m high, aimed horizontally (3–5° up over grass); shade from direct sun; 100 µF + 100 nF at the module's 5 V pins; probe cable away from siren and mains wires.

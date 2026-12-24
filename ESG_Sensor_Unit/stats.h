@@ -11,7 +11,11 @@ namespace Stats {
   void begin();
 
   // Call every loop with the latest reading (valid=false if no reading).
+  // valid: a healthy reading. In an open area a reading without an echo is
+  // healthy; distanceCm is then negative and stays out of the figures.
   void recordSensorReading(float distanceCm, bool valid);
+  // A sensor fault (echo_policy.h) is active: health shows Error.
+  void setEchoFault(bool faulty);
 
   // Call every loop with current armed/muted/estop state (accumulates durations).
   void recordState(bool armed, bool muted, bool estopActive, bool detectionEligible);
