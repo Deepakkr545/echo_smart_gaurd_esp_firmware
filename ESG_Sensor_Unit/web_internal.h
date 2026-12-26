@@ -19,6 +19,8 @@ bool allowed();  // checks the login; answers the request itself when refused
 bool loginValid();
 
 void reply(int code, const __FlashStringHelper *text);
+// For text built at run time (with a number in it).
+inline void reply(int code, const String &text) { server.send(code, F("text/plain"), text); }
 inline void ok() { reply(200, F("OK")); }
 
 // Every listed argument may appear once; the first `required` must be present.

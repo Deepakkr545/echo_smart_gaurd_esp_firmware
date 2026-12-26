@@ -65,15 +65,20 @@ static void applyMode() {
   okSaved(saved);
 }
 
+} // namespace Web
+
+// Control is declared in state.h, so its member is defined outside Web.
 void Control::applyPeerMode(const char *mode) {
   const __FlashStringHelper *refusal = nullptr;
   bool saved = true;
-  if (setMode(String(mode), refusal, saved)) {
+  if (Web::setMode(String(mode), refusal, saved)) {
     Serial.print(F("[MODE] Linked unit chose ")); Serial.print(mode); Serial.print(F("; not applied: ")); Serial.println(refusal);
   } else {
     Serial.print(F("[MODE] Took mode from a linked unit: ")); Serial.println(mode);
   }
 }
+
+namespace Web {
 
 static void deliveryReply() {
   const bool pending = Alarm::deliveryPending();
